@@ -959,6 +959,8 @@ mod tests {
         .unwrap();
 
         assert_eq!(process_task_handle(pid), Some(handle));
+        assert_eq!(process_thread(pid, 1).unwrap().user_entry, 0x2000);
+        assert_eq!(process_thread(pid, 1).unwrap().user_stack, 0x3000);
         assert_eq!(process_for_task_handle(handle), Some(pid));
         assert_eq!(process_for_task_id(handle.task_id()), Some(pid));
         assert_eq!(process_state(pid), Some(ProcessState::Prepared));
