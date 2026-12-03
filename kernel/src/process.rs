@@ -294,16 +294,26 @@ pub fn reserve_process_task(pid: u32) -> Result<Ring3TaskHandle, ProcessError> {
 /// Publish only after the caller has built the complete initial interrupt frame
 /// on the reserved task's pinned kernel stack.
 pub fn publish_process_task(pid: u32, saved_rsp: usize) -> Result<(), ProcessError> {
-    let handle = {
+    let (handle, address_space_root) = {
         let mut table = PROCESS_TABLE.lock();
         let process = table.get_mut(pid).ok_or(ProcessError::NotFound)?;
         if process.state != ProcessState::Prepared {
             return Err(ProcessError::InvalidState);
         }
         let handle = process.task.ok_or(ProcessError::TaskNotReserved)?;
+        let root = process.address_space_root().ok_or(ProcessError::InvalidState)?;
         process.state = ProcessState::Publishing;
-        handle
+        (handle, root)
     };
+
+    if let Err(error) = scheduler::set_ring3_task_address_space(handle, address_space_root) {
+        if let Some(process) = PROCESS_TABLE.lock().get_mut(pid) {
+            if process.task == Some(handle) && process.state == ProcessState::Publishing {
+                process.state = ProcessState::Prepared;
+            }
+        }
+        return Err(ProcessError::Scheduler(error));
+    }
 
     if let Err(error) = scheduler::publish_ring3_task(handle, saved_rsp) {
         if let Some(process) = PROCESS_TABLE.lock().get_mut(pid) {
