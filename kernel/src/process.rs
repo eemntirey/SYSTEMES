@@ -829,6 +829,26 @@ mod tests {
     }
 
     #[test]
+    fn deferred_task_reservation_registers_the_initial_thread() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        prepare_scheduler();
+        let pid = create_prepared_process(
+            AddressSpace::for_test(0xD000),
+            0xE000,
+            0xF000,
+            ProcessFileTable::new(),
+        ).unwrap();
+        let handle = reserve_process_task(pid).unwrap();
+        let threads = process_threads(pid).unwrap();
+        assert_eq!(threads.iter().flatten().count(), 1);
+        assert_eq!(threads[0].unwrap().task, handle);
+        assert_eq!(threads[0].unwrap().user_stack, 0xF000);
+        cancel_process_task(pid).unwrap();
+        assert_eq!(process_threads(pid).unwrap().iter().flatten().count(), 0);
+        scheduler::reset_for_process_test();
+    }
+
+    #[test]
     fn process_starts_with_one_owned_thread_and_reaps_only_after_final_exit() {
         let _guard = TEST_LOCK.lock().unwrap();
         prepare_scheduler();
