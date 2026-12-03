@@ -1194,8 +1194,8 @@ pub extern "C" fn systemes_task_exit_handler() -> usize {
 
     let marked = crate::scheduler::mark_current_exited(reason).is_ok();
     if marked {
-        if let Some(task_id) = crate::scheduler::current_task_id() {
-            if let Some(pid) = crate::process::process_for_task_id(task_id) {
+        if let Some(handle) = crate::scheduler::current_ring3_task_handle() {
+            if let Some(pid) = crate::process::process_for_task_handle(handle) {
                 let cpu_index = crate::scheduler::current_cpu_index();
                 let _ = crate::process::mark_process_exited(cpu_index, pid, status as u32);
                 // P0-D: hand the process to the CPU-affine reaper instead of
