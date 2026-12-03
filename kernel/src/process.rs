@@ -271,6 +271,13 @@ pub fn reserve_process_task(pid: u32) -> Result<Ring3TaskHandle, ProcessError> {
                 if process.state == ProcessState::Prepared && process.task.is_none() =>
             {
                 process.task = Some(handle);
+                process.threads[0] = Some(ProcessThread {
+                    tid: 1,
+                    state: ThreadState::Prepared,
+                    task: handle,
+                    user_stack: process.user_stack,
+                    exit_code: None,
+                });
                 true
             }
             _ => false,
@@ -336,6 +343,9 @@ pub fn cancel_process_task(pid: u32) -> Result<(), ProcessError> {
         return Err(ProcessError::InvalidState);
     }
     process.task = None;
+    for slot in process.threads.iter_mut() {
+        if slot.is_some_and(|thread| thread.task == handle) { *slot = None; }
+    }
     Ok(())
 }
 
