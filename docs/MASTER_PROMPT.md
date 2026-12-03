@@ -191,7 +191,7 @@ Fournis les preuves à chaque étape.
 
 ---
 
-## ADDENDUM v2.1 — ÉTAT ET ORDRE D'EXÉCUTION (27 novembre 2026)
+## ADDENDUM v2.1 — ÉTAT ET ORDRE D'EXÉCUTION (3 décembre 2026)
 
 Cet addendum prévaut sur les indications historiques contradictoires du corps v2.
 
@@ -201,11 +201,11 @@ Cet addendum prévaut sur les indications historiques contradictoires du corps v
 
 Si l'agent ne peut pas exécuter localement build, tests ou QEMU, il le dit explicitement. Il ne revendique que les résultats réellement fournis par GitHub Actions.
 
-### État vérifié du dépôt au 27 novembre 2026
+### État vérifié du dépôt au 3 décembre 2026
 
 - PR #103 est **fusionnée** dans `main` sous `0eea6f4945581c9a47c4b9add70bb8d17988260b` ; run CI `45634843926`, 14/14 contrôles réussis sur le SHA validé.
 - WP1.1 : travail réel sur AP démontré (compteurs privés par AP, 250 itérations par CPU) et protocole IPI/ACK distant observé sous QEMU 2/4 CPU. Limite restante : aucune preuve qu'un AP invalide une traduction d'un espace Ring 3 réellement actif sur cet AP.
-- WP1.2 : PR #107 ouverte ; run CI #615 (`45959244242`), 14/14 contrôles réussis sur HEAD `ad6aec9d7b50bc16525dc8def779546b4adc3f4d`. La PR n'est pas livrée tant qu'elle n'est pas fusionnée.
+- WP1.2 : PR #107 fusionnée en squash sous `1767fe3eae40b00f3fb3286c70b8bf40b279e26a` ; run CI #615 (`45959244242`) réussi sur le HEAD source `ad6aec9d7b50bc16525dc8def779546b4adc3f4d`. La migration répétée et les contrôles de contexte/stack/CR3/traduction sont désormais dans `main`.
 - PR #101 est fusionnée ; elle ne fournit pas encore les primitives complètes de threads, join/wait, zombies et réparentage demandées par WP1.3.
 
 ### Ordre de livraison impératif actualisé
