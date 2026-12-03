@@ -344,7 +344,9 @@ pub fn cancel_process_task(pid: u32) -> Result<(), ProcessError> {
     }
     process.task = None;
     for slot in process.threads.iter_mut() {
-        if slot.is_some_and(|thread| thread.task == handle) { *slot = None; }
+        if let Some(thread) = *slot {
+            if thread.task == handle { *slot = None; }
+        }
     }
     Ok(())
 }
