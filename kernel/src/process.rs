@@ -17,6 +17,21 @@ use crate::{
 };
 
 pub const MAX_PROCESSES: usize = 8;
+pub const MAX_THREADS_PER_PROCESS: usize = 8;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum ThreadState { Prepared = 0, Runnable = 1, Running = 2, Exited = 3 }
+
+/// Process-owned identity and lifecycle record for one scheduler task.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProcessThread {
+    pub tid: u32,
+    pub state: ThreadState,
+    pub task: Ring3TaskHandle,
+    pub user_stack: u64,
+    pub exit_code: Option<u32>,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -42,6 +57,7 @@ pub struct Process {
     entry: u64,
     user_stack: u64,
     task: Option<Ring3TaskHandle>,
+    threads: [Option<ProcessThread>; MAX_THREADS_PER_PROCESS],
     file_table: ProcessFileTable,
     exit_code: Option<u32>,
     /// Readers increment this before dereferencing a terminating process.
@@ -69,6 +85,13 @@ impl Process {
             entry,
             user_stack,
             task,
+            threads: {
+                let mut threads = [None; MAX_THREADS_PER_PROCESS];
+                if let Some(handle) = task {
+                    threads[0] = Some(ProcessThread { tid: 1, state: ThreadState::Prepared, task: handle, user_stack, exit_code: None });
+                }
+                threads
+            },
             file_table,
             exit_code: None,
             pin_count: AtomicUsize::new(0),
@@ -82,6 +105,8 @@ impl Process {
     pub const fn entry(&self) -> u64 { self.entry }
     pub const fn user_stack(&self) -> u64 { self.user_stack }
     pub const fn task_handle(&self) -> Option<Ring3TaskHandle> { self.task }
+    pub fn threads(&self) -> &[Option<ProcessThread>; MAX_THREADS_PER_PROCESS] { &self.threads }
+    pub fn thread_count(&self) -> usize { self.threads.iter().flatten().count() }
     pub const fn exit_code(&self) -> Option<u32> { self.exit_code }
 
     pub fn address_space_root(&self) -> Option<u64> {
@@ -246,6 +271,13 @@ pub fn reserve_process_task(pid: u32) -> Result<Ring3TaskHandle, ProcessError> {
                 if process.state == ProcessState::Prepared && process.task.is_none() =>
             {
                 process.task = Some(handle);
+                process.threads[0] = Some(ProcessThread {
+                    tid: 1,
+                    state: ThreadState::Prepared,
+                    task: handle,
+                    user_stack: process.user_stack,
+                    exit_code: None,
+                });
                 true
             }
             _ => false,
@@ -285,6 +317,7 @@ pub fn publish_process_task(pid: u32, saved_rsp: usize) -> Result<(), ProcessErr
     if let Some(process) = PROCESS_TABLE.lock().get_mut(pid) {
         if process.task == Some(handle) && process.state == ProcessState::Publishing {
             process.state = ProcessState::Runnable;
+            if let Some(thread) = process.threads.iter_mut().flatten().find(|thread| thread.task == handle) { thread.state = ThreadState::Runnable; }
             return Ok(());
         }
     }
@@ -310,6 +343,11 @@ pub fn cancel_process_task(pid: u32) -> Result<(), ProcessError> {
         return Err(ProcessError::InvalidState);
     }
     process.task = None;
+    for slot in process.threads.iter_mut() {
+        if let Some(thread) = *slot {
+            if thread.task == handle { *slot = None; }
+        }
+    }
     Ok(())
 }
 
@@ -329,6 +367,7 @@ pub fn activate_process(cpu_index: usize, pid: u32) -> Result<(), ProcessError> 
         return Err(ProcessError::WrongCpu);
     }
     process.state = ProcessState::Running;
+    if let Some(thread) = process.threads.iter_mut().flatten().find(|thread| thread.task == handle) { thread.state = ThreadState::Running; }
     CURRENT_PID[cpu_index].store(pid, Ordering::Release);
     Ok(())
 }
@@ -350,12 +389,50 @@ pub fn mark_process_exited(cpu_index: usize, pid: u32, exit_code: u32) -> Result
     if handle.cpu_index() != cpu_index {
         return Err(ProcessError::WrongCpu);
     }
+    for thread in process.threads.iter_mut().flatten() {
+        if thread.task == handle {
+            thread.state = ThreadState::Exited;
+            thread.exit_code = Some(exit_code);
+        }
+    }
     process.state = ProcessState::Exited;
     process.exit_code = Some(exit_code);
     if CURRENT_PID[cpu_index].load(Ordering::Acquire) == pid {
         CURRENT_PID[cpu_index].store(0, Ordering::Release);
     }
     Ok(())
+}
+
+/// Mark one thread exited. Returns true only when every registered thread has
+/// exited and the process can enter the deferred-reaping lifecycle.
+pub fn mark_thread_exited(
+    cpu_index: usize,
+    pid: u32,
+    handle: Ring3TaskHandle,
+    exit_code: u32,
+) -> Result<bool, ProcessError> {
+    if cpu_index >= scheduler::MAX_CPUS { return Err(ProcessError::WrongCpu); }
+    if handle.cpu_index() != cpu_index { return Err(ProcessError::WrongCpu); }
+    let mut table = PROCESS_TABLE.lock();
+    let process = table.get_mut(pid).ok_or(ProcessError::NotFound)?;
+    if process.state != ProcessState::Running && process.state != ProcessState::Runnable {
+        return Err(if process.state == ProcessState::Exited { ProcessError::AlreadyExited } else { ProcessError::InvalidState });
+    }
+    let thread = process.threads.iter_mut().flatten()
+        .find(|thread| thread.task == handle)
+        .ok_or(ProcessError::TaskNotReserved)?;
+    if thread.state == ThreadState::Exited { return Err(ProcessError::AlreadyExited); }
+    thread.state = ThreadState::Exited;
+    thread.exit_code = Some(exit_code);
+    let all_exited = process.threads.iter().flatten().all(|thread| thread.state == ThreadState::Exited);
+    if all_exited {
+        process.state = ProcessState::Exited;
+        process.exit_code = Some(exit_code);
+    }
+    if CURRENT_PID[cpu_index].load(Ordering::Acquire) == pid {
+        CURRENT_PID[cpu_index].store(0, Ordering::Release);
+    }
+    Ok(all_exited)
 }
 
 /// Reap an exited process: close its descriptors and destroy its private space.
@@ -661,6 +738,12 @@ pub fn process_task_handle(pid: u32) -> Option<Ring3TaskHandle> {
     PROCESS_TABLE.lock().get(pid).and_then(|process| process.task)
 }
 
+/// Snapshot the process-owned thread records for diagnostics and lifecycle tests.
+pub fn process_threads(pid: u32) -> Option<[Option<ProcessThread>; MAX_THREADS_PER_PROCESS]> {
+    PROCESS_TABLE.lock().get(pid).map(|process| process.threads)
+}
+
+
 /// Reverse lookup: which process owns a CPU-qualified scheduler handle?
 pub fn process_for_task_handle(handle: Ring3TaskHandle) -> Option<u32> {
     PROCESS_TABLE
@@ -668,7 +751,7 @@ pub fn process_for_task_handle(handle: Ring3TaskHandle) -> Option<u32> {
         .get_slots()
         .iter()
         .flatten()
-        .find(|process| process.task == Some(handle))
+        .find(|process| process.threads.iter().flatten().any(|thread| thread.task == handle))
         .map(|process| process.pid)
 }
 
@@ -742,6 +825,54 @@ mod tests {
         assert_eq!(process_for_task_handle(handle), Some(pid));
         assert_eq!(current_process(0), None);
         assert_eq!(mark_process_exited(0, pid, 43), Err(ProcessError::AlreadyExited));
+        scheduler::reset_for_process_test();
+    }
+
+    #[test]
+    fn deferred_task_reservation_registers_the_initial_thread() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        prepare_scheduler();
+        let pid = create_prepared_process(
+            AddressSpace::for_test(0xD000),
+            0xE000,
+            0xF000,
+            ProcessFileTable::new(),
+        ).unwrap();
+        let handle = reserve_process_task(pid).unwrap();
+        let threads = process_threads(pid).unwrap();
+        assert_eq!(threads.iter().flatten().count(), 1);
+        assert_eq!(threads[0].unwrap().task, handle);
+        assert_eq!(threads[0].unwrap().user_stack, 0xF000);
+        cancel_process_task(pid).unwrap();
+        assert_eq!(process_threads(pid).unwrap().iter().flatten().count(), 0);
+        scheduler::reset_for_process_test();
+    }
+
+    #[test]
+    fn process_starts_with_one_owned_thread_and_reaps_only_after_final_exit() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        prepare_scheduler();
+
+        let (pid, handle) = create_process_with_task(
+            AddressSpace::for_test(0xA000),
+            0xB000,
+            0xC000,
+            ProcessFileTable::new(),
+        ).unwrap();
+        let threads = process_threads(pid).unwrap();
+        assert_eq!(threads.iter().flatten().count(), 1);
+        let initial = threads[0].unwrap();
+        assert_eq!(initial.tid, 1);
+        assert_eq!(initial.state, ThreadState::Prepared);
+        assert_eq!(initial.task, handle);
+        assert_eq!(initial.user_stack, 0xC000);
+
+        let saved_rsp = scheduler::prepare_ring3_task(handle, noop_task).unwrap();
+        publish_process_task(pid, saved_rsp).unwrap();
+        activate_process(0, pid).unwrap();
+        assert_eq!(mark_thread_exited(0, pid, handle, 9), Ok(true));
+        assert_eq!(process_state(pid), Some(ProcessState::Exited));
+        assert_eq!(process_threads(pid).unwrap()[0].unwrap().state, ThreadState::Exited);
         scheduler::reset_for_process_test();
     }
 

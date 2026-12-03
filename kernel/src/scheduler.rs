@@ -1395,6 +1395,28 @@ pub fn current_task_id() -> Option<TaskId> {
     Some(TaskId(current))
 }
 
+/// Return the CPU-qualified identity of the current scheduler-owned Ring 3 task.
+///
+/// A bare TaskId is only unique inside one CPU queue. Process ownership lookups
+/// must use this handle so two CPUs may safely own the same local slot index.
+pub fn current_ring3_task_handle() -> Option<Ring3TaskHandle> {
+    let cpu_index = current_cpu_index();
+    if cpu_index >= MAX_CPUS { return None; }
+    let sched = cpu_scheduler(cpu_index);
+    if !unsafe { (*sched).initialized.load(Ordering::Acquire) } { return None; }
+    let current = unsafe { (*sched).current_task.load(Ordering::Acquire) };
+    let count = unsafe { (*sched).task_count.load(Ordering::Acquire) };
+    if current == 0 || current >= count { return None; }
+    let task = task_ptr(cpu_index, current);
+    let context_id = unsafe { (*task).ring3_context_id.load(Ordering::Acquire) };
+    if context_id == usize::MAX { return None; }
+    Some(Ring3TaskHandle {
+        cpu_index,
+        task_id: TaskId(current),
+        context: Ring3TaskContextRef::new(context_id),
+    })
+}
+
 /// Attach an owner-managed Ring 3 context to an initialized, non-current task slot.
 pub fn attach_ring3_context(task_id: TaskId, context: Ring3TaskContextRef) -> Result<(), SchedulerError> {
     let cpu_index = current_cpu_index();
