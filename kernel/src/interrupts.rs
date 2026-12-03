@@ -1197,10 +1197,13 @@ pub extern "C" fn systemes_task_exit_handler() -> usize {
         if let Some(handle) = crate::scheduler::current_ring3_task_handle() {
             if let Some(pid) = crate::process::process_for_task_handle(handle) {
                 let cpu_index = crate::scheduler::current_cpu_index();
-                let _ = crate::process::mark_process_exited(cpu_index, pid, status as u32);
-                // P0-D: hand the process to the CPU-affine reaper instead of
-                // destroying its private address space on the exit path.
-                let _ = crate::process::queue_process_for_reap(pid);
+                // A thread exit is not a process exit while sibling threads remain.
+                if crate::process::mark_thread_exited(cpu_index, pid, handle, status as u32)
+                    .unwrap_or(false)
+                {
+                    // P0-D: only the final thread hands the process to the CPU-affine reaper.
+                    let _ = crate::process::queue_process_for_reap(pid);
+                }
             }
         }
     }
