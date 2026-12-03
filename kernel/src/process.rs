@@ -58,7 +58,6 @@ pub struct Process {
     user_stack: u64,
     task: Option<Ring3TaskHandle>,
     threads: [Option<ProcessThread>; MAX_THREADS_PER_PROCESS],
-    next_tid: u32,
     file_table: ProcessFileTable,
     exit_code: Option<u32>,
     /// Readers increment this before dereferencing a terminating process.
@@ -93,7 +92,6 @@ impl Process {
                 }
                 threads
             },
-            next_tid: if task.is_some() { 2 } else { 1 },
             file_table,
             exit_code: None,
             pin_count: AtomicUsize::new(0),
@@ -728,6 +726,12 @@ pub fn process_task_handle(pid: u32) -> Option<Ring3TaskHandle> {
     PROCESS_TABLE.lock().get(pid).and_then(|process| process.task)
 }
 
+/// Snapshot the process-owned thread records for diagnostics and lifecycle tests.
+pub fn process_threads(pid: u32) -> Option<[Option<ProcessThread>; MAX_THREADS_PER_PROCESS]> {
+    PROCESS_TABLE.lock().get(pid).map(|process| process.threads)
+}
+
+
 /// Reverse lookup: which process owns a CPU-qualified scheduler handle?
 pub fn process_for_task_handle(handle: Ring3TaskHandle) -> Option<u32> {
     PROCESS_TABLE
@@ -809,6 +813,34 @@ mod tests {
         assert_eq!(process_for_task_handle(handle), Some(pid));
         assert_eq!(current_process(0), None);
         assert_eq!(mark_process_exited(0, pid, 43), Err(ProcessError::AlreadyExited));
+        scheduler::reset_for_process_test();
+    }
+
+    #[test]
+    fn process_starts_with_one_owned_thread_and_reaps_only_after_final_exit() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        prepare_scheduler();
+
+        let (pid, handle) = create_process_with_task(
+            AddressSpace::for_test(0xA000),
+            0xB000,
+            0xC000,
+            ProcessFileTable::new(),
+        ).unwrap();
+        let threads = process_threads(pid).unwrap();
+        assert_eq!(threads.iter().flatten().count(), 1);
+        let initial = threads[0].unwrap();
+        assert_eq!(initial.tid, 1);
+        assert_eq!(initial.state, ThreadState::Prepared);
+        assert_eq!(initial.task, handle);
+        assert_eq!(initial.user_stack, 0xC000);
+
+        let saved_rsp = scheduler::prepare_ring3_task(handle, noop_task).unwrap();
+        publish_process_task(pid, saved_rsp).unwrap();
+        activate_process(0, pid).unwrap();
+        assert_eq!(mark_thread_exited(0, pid, handle, 9), Ok(true));
+        assert_eq!(process_state(pid), Some(ProcessState::Exited));
+        assert_eq!(process_threads(pid).unwrap()[0].unwrap().state, ThreadState::Exited);
         scheduler::reset_for_process_test();
     }
 
