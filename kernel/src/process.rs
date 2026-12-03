@@ -193,6 +193,7 @@ static NEXT_CONTEXT_ID: AtomicUsize = AtomicUsize::new(1);
 pub enum ProcessError {
     TableFull,
     PidExhausted,
+    ThreadIdExhausted,
     NotFound,
     InvalidState,
     TaskAlreadyReserved,
@@ -327,7 +328,7 @@ pub fn reserve_process_thread(
         return Err(ProcessError::Scheduler(error));
     }
 
-    let result = {
+    let result = (|| -> Result<(u32, Ring3TaskHandle, u64), ProcessError> {
         let mut table = PROCESS_TABLE.lock();
         let process = table.get_mut(pid).ok_or(ProcessError::NotFound)?;
         if !matches!(process.state, ProcessState::Prepared | ProcessState::Runnable | ProcessState::Running)
@@ -336,7 +337,7 @@ pub fn reserve_process_thread(
             Err(ProcessError::InvalidState)
         } else if let Some(slot) = process.threads.iter().position(Option::is_none) {
             let tid = process.next_tid;
-            let next_tid = tid.checked_add(1).ok_or(ProcessError::PidExhausted)?;
+            let next_tid = tid.checked_add(1).ok_or(ProcessError::ThreadIdExhausted)?;
             let address_space = process.address_space.as_mut().ok_or(ProcessError::InvalidState)?;
             // SAFETY: The process owns this address space; allocator frames and
             // page tables are identity-mapped by the active kernel root.
@@ -356,7 +357,7 @@ pub fn reserve_process_thread(
         } else {
             Err(ProcessError::TableFull)
         }
-    };
+    })();
 
     if result.is_err() {
         let _ = scheduler::cancel_ring3_reservation(handle);
