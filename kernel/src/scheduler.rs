@@ -364,6 +364,10 @@ pub fn reserve_ring3_task(context: Ring3TaskContextRef) -> Result<Ring3TaskHandl
             (*task).ring3_state.task_exit_enabled = true;
         }
         (*task).entry.store(0, Ordering::Relaxed);
+        (*task).saved_cr3.store(
+            if cfg!(test) { 0 } else { crate::address_space::read_cr3() },
+            Ordering::Relaxed,
+        );
         (*task).wake_at.store(0, Ordering::Relaxed);
         (*task).switches.store(0, Ordering::Relaxed);
         (*task).migrations.store(0, Ordering::Relaxed);
@@ -375,6 +379,58 @@ pub fn reserve_ring3_task(context: Ring3TaskContextRef) -> Result<Ring3TaskHandl
     unlock_run_queue(cpu_index);
     irq_restore(flags);
     Ok(Ring3TaskHandle { cpu_index, task_id: TaskId(index), context })
+}
+
+/// Bind a reserved Ring 3 task to its process page-table root before publication.
+///
+/// Every thread in one process receives the same root; its user stack and CPU
+/// continuation remain task-local. The reservation must still be unpublished.
+pub fn set_ring3_task_address_space(
+    handle: Ring3TaskHandle,
+    root: u64,
+) -> Result<(), SchedulerError> {
+    let cpu_index = current_cpu_index();
+    if cpu_index >= MAX_CPUS || handle.cpu_index != cpu_index {
+        return Err(SchedulerError::InvalidTask);
+    }
+    if root % crate::memory::PAGE_SIZE != 0 {
+        return Err(SchedulerError::InvalidContext);
+    }
+    let task_id = handle.task_id;
+    if task_id.0 == 0 || task_id.0 >= MAX_TASKS {
+        return Err(SchedulerError::InvalidTask);
+    }
+
+    let flags = irq_save_disable();
+    let sched = cpu_scheduler(cpu_index);
+    if !unsafe { (*sched).initialized.load(Ordering::Acquire) } {
+        irq_restore(flags);
+        return Err(SchedulerError::NotInitialized);
+    }
+    lock_run_queue(cpu_index);
+    let count = unsafe { (*sched).task_count.load(Ordering::Acquire) };
+    if task_id.0 >= count {
+        unlock_run_queue(cpu_index);
+        irq_restore(flags);
+        return Err(SchedulerError::InvalidTask);
+    }
+    let task = task_ptr(cpu_index, task_id.0);
+    if unsafe { (*task).state.load(Ordering::Acquire) } != TaskState::Empty as u8
+        || !handle_matches_reservation(
+            unsafe { (*task).ring3_context_id.load(Ordering::Acquire) },
+            handle,
+        )
+        || unsafe { (*task).saved_rsp.load(Ordering::Acquire) } != 0
+    {
+        unlock_run_queue(cpu_index);
+        irq_restore(flags);
+        return Err(SchedulerError::NotReserved);
+    }
+
+    unsafe { (*task).saved_cr3.store(root, Ordering::Release) };
+    unlock_run_queue(cpu_index);
+    irq_restore(flags);
+    Ok(())
 }
 
 /// Build the initial kernel continuation for a reserved Ring 3 slot.
