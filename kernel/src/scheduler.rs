@@ -365,7 +365,7 @@ pub fn reserve_ring3_task(context: Ring3TaskContextRef) -> Result<Ring3TaskHandl
         }
         (*task).entry.store(0, Ordering::Relaxed);
         (*task).saved_cr3.store(
-            if cfg!(test) { 0 } else { crate::address_space::read_cr3() },
+            if cfg!(test) { 0 } else { unsafe { crate::address_space::read_cr3() } },
             Ordering::Relaxed,
         );
         (*task).wake_at.store(0, Ordering::Relaxed);
