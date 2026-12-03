@@ -206,6 +206,66 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// Allocate, zero, and map one private user stack page.
+    ///
+    /// Returns an initial user RSP near the top of the page, leaving the
+    /// architectural red-zone below it available to user code.
+    ///
+    /// # Safety
+    ///
+    /// The allocator and all allocated physical frames must remain reachable
+    /// through the active kernel identity mapping.
+    pub unsafe fn allocate_user_stack_page(
+        &mut self,
+        allocator: &mut PhysicalFrameAllocator,
+        virtual_address: u64,
+    ) -> Result<u64, AddressSpaceError> {
+        if virtual_address % PAGE_SIZE != 0 {
+            return Err(AddressSpaceError::UnalignedAddress);
+        }
+        if !is_user_address(virtual_address) {
+            return Err(AddressSpaceError::InvalidUserAddress);
+        }
+        let stack_end = virtual_address
+            .checked_add(PAGE_SIZE)
+            .ok_or(AddressSpaceError::InvalidUserAddress)?;
+
+        let frame = allocator
+            .allocate_frame()
+            .ok_or(AddressSpaceError::OutOfFrames)?;
+        if frame % PAGE_SIZE != 0 || frame >= IDENTITY_MAP_BYTES {
+            allocator
+                .free_frame(frame)
+                .map_err(|_| AddressSpaceError::FrameReleaseFailed)?;
+            return Err(if frame % PAGE_SIZE != 0 {
+                AddressSpaceError::InvalidFrameAlignment
+            } else {
+                AddressSpaceError::FrameOutsideIdentityWindow
+            });
+        }
+
+        // SAFETY: The newly allocated frame is page-aligned and identity-mapped.
+        unsafe { core::ptr::write_bytes(frame as *mut u8, 0, PAGE_SIZE as usize) };
+
+        // SAFETY: The allocator and frame satisfy map_user_page's identity-map
+        // contract. On failure the new leaf frame has not been retained.
+        if let Err(error) = unsafe {
+            self.map_user_page(
+                allocator,
+                virtual_address,
+                frame,
+                UserPagePermissions::ReadWriteNoExecute,
+            )
+        } {
+            allocator
+                .free_frame(frame)
+                .map_err(|_| AddressSpaceError::FrameReleaseFailed)?;
+            return Err(error);
+        }
+
+        Ok(stack_end - 16)
+    }
+
     fn record_owned_frame(&mut self, frame: u64) -> Result<(), AddressSpaceError> {
         if self.owned_frames.contains(&frame) {
             return Ok(());
