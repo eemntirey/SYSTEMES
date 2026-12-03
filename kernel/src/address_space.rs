@@ -206,6 +206,61 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// Allocate and map one writable, non-executable user stack page.
+    ///
+    /// Returns the exclusive stack top; callers should reserve their ABI red-zone
+    /// and alignment space below it before entering user mode. The physical frame
+    /// becomes owned by this address space and is reclaimed during destruction.
+    ///
+    /// # Safety
+    ///
+    /// The allocator and this address space must remain valid under the active
+    /// kernel identity mapping. virtual_address must be an unused user page.
+    pub unsafe fn allocate_user_stack_page(
+        &mut self,
+        allocator: &mut PhysicalFrameAllocator,
+        virtual_address: u64,
+    ) -> Result<u64, AddressSpaceError> {
+        let stack_top = user_stack_page_top(virtual_address)?;
+        let frame = allocator
+            .allocate_frame()
+            .ok_or(AddressSpaceError::OutOfFrames)?;
+        if frame % PAGE_SIZE != 0 || frame >= IDENTITY_MAP_BYTES {
+            allocator
+                .free_frame(frame)
+                .map_err(|_| AddressSpaceError::FrameReleaseFailed)?;
+            return Err(if frame % PAGE_SIZE != 0 {
+                AddressSpaceError::InvalidFrameAlignment
+            } else {
+                AddressSpaceError::FrameOutsideIdentityWindow
+            });
+        }
+
+        // SAFETY: The allocator returned a fresh frame inside the identity map.
+        unsafe { core::ptr::write_bytes(frame as *mut u8, 0, PAGE_SIZE as usize) };
+        // SAFETY: The caller guarantees a valid allocator and unused user mapping.
+        match unsafe {
+            self.map_user_page(
+                allocator,
+                virtual_address,
+                frame,
+                UserPagePermissions::ReadWriteNoExecute,
+            )
+        } {
+            Ok(()) => Ok(stack_top),
+            Err(error) => {
+                // map_user_page records the frame only after page-table allocation
+                // and leaf validation succeed. Otherwise the allocator still owns it.
+                if !self.owned_frames.contains(&frame) {
+                    allocator
+                        .free_frame(frame)
+                        .map_err(|_| AddressSpaceError::FrameReleaseFailed)?;
+                }
+                Err(error)
+            }
+        }
+    }
+
     fn record_owned_frame(&mut self, frame: u64) -> Result<(), AddressSpaceError> {
         if self.owned_frames.contains(&frame) {
             return Ok(());
@@ -328,6 +383,19 @@ impl AddressSpace {
         }
         Ok(())
     }
+}
+
+fn user_stack_page_top(virtual_address: u64) -> Result<u64, AddressSpaceError> {
+    if virtual_address % PAGE_SIZE != 0 {
+        return Err(AddressSpaceError::UnalignedAddress);
+    }
+    if !is_user_address(virtual_address) {
+        return Err(AddressSpaceError::InvalidUserAddress);
+    }
+    virtual_address
+        .checked_add(PAGE_SIZE)
+        .filter(|top| *top <= USER_LIMIT)
+        .ok_or(AddressSpaceError::InvalidUserAddress)
 }
 
 fn validate_user_mapping(
@@ -1996,6 +2064,24 @@ mod tests {
         assert_eq!(
             validate_user_mapping(USER_BASE, PAGE_SIZE),
             Ok([1, 0, 0, 0])
+        );
+    }
+
+    #[test]
+    fn user_stack_page_top_requires_one_aligned_page_inside_user_window() {
+        assert_eq!(user_stack_page_top(USER_BASE), Ok(USER_BASE + PAGE_SIZE));
+        assert_eq!(user_stack_page_top(USER_LIMIT - PAGE_SIZE), Ok(USER_LIMIT));
+        assert_eq!(
+            user_stack_page_top(USER_BASE + 1),
+            Err(AddressSpaceError::UnalignedAddress)
+        );
+        assert_eq!(
+            user_stack_page_top(USER_BASE - PAGE_SIZE),
+            Err(AddressSpaceError::InvalidUserAddress)
+        );
+        assert_eq!(
+            user_stack_page_top(USER_LIMIT),
+            Err(AddressSpaceError::InvalidUserAddress)
         );
     }
 
