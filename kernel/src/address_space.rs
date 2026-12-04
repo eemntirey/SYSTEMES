@@ -2349,17 +2349,37 @@ unsafe fn run_qemu_same_process_threads_preemption_test(
     let user_irqs = scheduler::ring3_user_timer_irq_count().saturating_sub(user_irqs_before);
     let sibling_switches = scheduler::ring3_timer_thread_switch_count().saturating_sub(thread_switches_before);
 
-    if first.state != ThreadState::Exited
-        || second.state != ThreadState::Exited
-        || first.exit_code != Some(FIRST_EXIT)
-        || second.exit_code != Some(SECOND_EXIT)
+    let first_exited = first.state == ThreadState::Exited;
+    let second_exited = second.state == ThreadState::Exited;
+    let first_code = first.exit_code.unwrap_or(0) as u64;
+    let second_code = second.exit_code.unwrap_or(0) as u64;
+    let first_task_exited = scheduler::task_state(first_handle.task_id()) == Some(TaskState::Exited);
+    let second_task_exited = scheduler::task_state(second_handle.task_id()) == Some(TaskState::Exited);
+    let process_reaping = process::process_state(pid) == Some(ProcessState::Reaping);
+    unsafe {
+        crate::console::debug_write(b"SYSTEMES_DIAG: timer-preemption assertion values ");
+        for value in [
+            first_exited as u64, second_exited as u64, first_code, second_code,
+            first_counter, second_counter, user_irqs, sibling_switches,
+            first_task_exited as u64, second_task_exited as u64, process_reaping as u64,
+        ] {
+            crate::console::debug_hex(value);
+            crate::console::debug_write(b" ");
+        }
+        crate::console::debug_write(b"\\r\\n");
+    }
+
+    if !first_exited
+        || !second_exited
+        || first_code != FIRST_EXIT as u64
+        || second_code != SECOND_EXIT as u64
         || first_counter == 0
         || second_counter == 0
         || user_irqs == 0
         || sibling_switches == 0
-        || scheduler::task_state(first_handle.task_id()) != Some(TaskState::Exited)
-        || scheduler::task_state(second_handle.task_id()) != Some(TaskState::Exited)
-        || process::process_state(pid) != Some(ProcessState::Reaping)
+        || !first_task_exited
+        || !second_task_exited
+        || !process_reaping
     {
         return Err(AddressSpaceError::Ring3TaskStateMismatch);
     }
