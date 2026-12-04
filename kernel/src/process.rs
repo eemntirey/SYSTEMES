@@ -430,6 +430,66 @@ pub fn process_thread(pid: u32, tid: u32) -> Option<ProcessThread> {
         .find(|thread| thread.tid == tid).copied()
 }
 
+/// Build the scheduler continuation for a prepared process thread.
+/// The returned stack pointer must be passed to publish_process_thread.
+pub fn prepare_process_thread(
+    pid: u32,
+    handle: Ring3TaskHandle,
+) -> Result<usize, ProcessError> {
+    let allowed = {
+        let table = PROCESS_TABLE.lock();
+        let process = table.get(pid).ok_or(ProcessError::NotFound)?;
+        matches!(process.state, ProcessState::Prepared | ProcessState::Runnable | ProcessState::Running)
+            && process.threads.iter().flatten().any(|thread| {
+                thread.task == handle && thread.state == ThreadState::Prepared
+            })
+    };
+    if !allowed {
+        return Err(ProcessError::TaskNotReserved);
+    }
+    scheduler::prepare_ring3_task(handle, process_thread_entry)
+        .map_err(ProcessError::Scheduler)
+}
+
+/// First kernel continuation for every process-owned user thread.
+/// It resolves identity from the scheduler's CPU-qualified current handle,
+/// activates the matching process thread, then performs the CPL3 IRETQ entry.
+extern "C" fn process_thread_entry() {
+    let Some(handle) = scheduler::current_ring3_task_handle() else {
+        halt_invalid_process_thread();
+    };
+    let Some(pid) = process_for_task_handle(handle) else {
+        halt_invalid_process_thread();
+    };
+    let Some(thread) = process_thread_for_task_handle(pid, handle) else {
+        halt_invalid_process_thread();
+    };
+    let cpu_index = scheduler::current_cpu_index();
+    if activate_process_thread(cpu_index, pid, handle).is_err() {
+        halt_invalid_process_thread();
+    }
+
+    // The allocator returns an exclusive page top. Keep the SysV entry stack
+    // 16-byte aligned; the user entry point is an ELF-style process entry, not
+    // a Rust/C function reached through CALL, so no synthetic return address
+    // is pushed here.
+    let user_rsp = thread.user_stack & !0x0F;
+    // SAFETY: The process owns the mapped executable entry and writable stack;
+    // the scheduler restored this task's CR3, GS continuation, TSS and SYSCALL stack.
+    unsafe { crate::interrupts::enter_user_mode(thread.user_entry, user_rsp); }
+    // Scheduler-owned Ring 3 exits use the non-returning task-exit handoff.
+    // Reaching this point indicates an invalid/legacy return path; never return
+    // into task_bootstrap and mark a still-owned process thread exited implicitly.
+    halt_invalid_process_thread();
+}
+
+fn halt_invalid_process_thread() -> ! {
+    loop {
+        // SAFETY: This is a terminal kernel invariant failure; do not resume user code.
+        unsafe { core::arch::asm!("cli", "hlt", options(nomem, nostack)); }
+    }
+}
+
 /// Publish only after the caller has built the complete initial interrupt frame
 /// on the reserved task's pinned kernel stack.
 pub fn publish_process_task(pid: u32, saved_rsp: usize) -> Result<(), ProcessError> {
@@ -902,6 +962,12 @@ pub fn process_for_task_handle(handle: Ring3TaskHandle) -> Option<u32> {
         .flatten()
         .find(|process| process.threads.iter().flatten().any(|thread| thread.task == handle))
         .map(|process| process.pid)
+}
+
+/// Resolve immutable metadata for the thread owning a CPU-qualified handle.
+fn process_thread_for_task_handle(pid: u32, handle: Ring3TaskHandle) -> Option<ProcessThread> {
+    PROCESS_TABLE.lock().get(pid)?.threads.iter().flatten()
+        .find(|thread| thread.task == handle).copied()
 }
 
 /// Reverse lookup by the scheduler's local task id.
