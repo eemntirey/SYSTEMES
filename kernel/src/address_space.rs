@@ -2074,24 +2074,31 @@ unsafe fn run_qemu_same_process_threads_test(
         unsafe { core::ptr::write_bytes(frame as *mut u8, 0, PAGE_SIZE as usize) };
     }
 
-    fn thread_exit_code(exit_code: u32) -> [u8; 24] {
-        let mut code = [0x90; 24];
-        code[0..7].copy_from_slice(&[
-            0xB8, 0x04, 0x00, 0x00, 0x00, // mov eax, SYS_YIELD
-            0x0F, 0x05,                   // syscall
-        ]);
-        code[7..12].copy_from_slice(&[
-            0xB8, 0x03, 0x00, 0x00, 0x00, // mov eax, SYS_EXIT
-        ]);
-        code[12..17].copy_from_slice(&[
+    fn thread_exit_code(exit_code: u32, yield_twice: bool) -> [u8; 28] {
+        let mut code = [0x90; 28];
+        let yield_instruction = [0xB8, 0x04, 0x00, 0x00, 0x00, 0x0F, 0x05];
+        let mut offset = 0;
+        code[offset..offset + yield_instruction.len()].copy_from_slice(&yield_instruction);
+        offset += yield_instruction.len();
+        if yield_twice {
+            code[offset..offset + yield_instruction.len()].copy_from_slice(&yield_instruction);
+            offset += yield_instruction.len();
+        }
+        code[offset..offset + 5].copy_from_slice(&[0xB8, 0x03, 0x00, 0x00, 0x00]); // SYS_EXIT
+        offset += 5;
+        code[offset..offset + 5].copy_from_slice(&[
             0xBF, exit_code as u8, 0x00, 0x00, 0x00, // mov edi, exit code
         ]);
-        code[17..19].copy_from_slice(&[0x0F, 0x05]); // syscall
-        code[19..21].copy_from_slice(&[0x0F, 0x0B]); // ud2 if exit returns
+        offset += 5;
+        code[offset..offset + 2].copy_from_slice(&[0x0F, 0x05]); // syscall
+        offset += 2;
+        code[offset..offset + 2].copy_from_slice(&[0x0F, 0x0B]); // ud2 if exit returns
         code
     }
-    let first_code = thread_exit_code(FIRST_EXIT);
-    let second_code = thread_exit_code(SECOND_EXIT);
+    let first_code = thread_exit_code(FIRST_EXIT, false);
+    // The second thread yields once more after the first thread exits, giving
+    // the observer a deterministic scheduling point to verify the live process.
+    let second_code = thread_exit_code(SECOND_EXIT, true);
     // SAFETY: Code frames are fresh identity-mapped allocations.
     unsafe {
         core::ptr::copy_nonoverlapping(first_code.as_ptr(), first_code_frame as *mut u8, first_code.len());
