@@ -2039,10 +2039,10 @@ unsafe fn run_qemu_same_process_threads_test(
 
     let free_pages_before = allocator.free_pages();
     if !scheduler::reset_after_all_tasks_exit() {
-        unsafe { crate::console::debug_write(b\"THREAD_TEST_STAGE: scheduler reset failed\\r\\n\"); }
+        unsafe { crate::console::debug_write(b"THREAD_TEST_STAGE: scheduler reset failed\r\n"); }
         return Err(AddressSpaceError::Ring3TaskStateMismatch);
     }
-    unsafe { crate::console::debug_write(b\"THREAD_TEST_STAGE: scheduler reset ok\\r\\n\"); }
+    unsafe { crate::console::debug_write(b"THREAD_TEST_STAGE: scheduler reset ok\r\n"); }
     PROCESS_THREAD_TEST_PID.store(0, Ordering::Release);
     PROCESS_THREAD_TEST_OBSERVER_RAN.store(false, Ordering::Release);
     PROCESS_THREAD_TEST_SINGLE_EXIT_OBSERVED.store(false, Ordering::Release);
@@ -2051,7 +2051,7 @@ unsafe fn run_qemu_same_process_threads_test(
         &[process_thread_test_observer],
     )
     .map_err(|_| AddressSpaceError::Ring3TransitionFailed)?;
-    unsafe { crate::console::debug_write(b\"THREAD_TEST_STAGE: observer scheduler initialized\\r\\n\"); }
+    unsafe { crate::console::debug_write(b"THREAD_TEST_STAGE: observer scheduler initialized\r\n"); }
 
     const FIRST_CODE: u64 = USER_BASE + 0x2_8000;
     const SECOND_CODE: u64 = USER_BASE + 0x2_9000;
@@ -2116,7 +2116,7 @@ unsafe fn run_qemu_same_process_threads_test(
     )
     .map_err(|_| AddressSpaceError::Ring3TransitionFailed)?;
     PROCESS_THREAD_TEST_PID.store(pid, Ordering::Release);
-    unsafe { crate::console::debug_write(b\"THREAD_TEST_STAGE: process and initial thread created\\r\\n\"); }
+    unsafe { crate::console::debug_write(b"THREAD_TEST_STAGE: process and initial thread created\r\n"); }
 
     let (second_tid, second_handle, second_stack_top) = process::reserve_process_thread(
         pid,
@@ -2125,7 +2125,7 @@ unsafe fn run_qemu_same_process_threads_test(
         allocator,
     )
     .map_err(|_| AddressSpaceError::Ring3TransitionFailed)?;
-    unsafe { crate::console::debug_write(b\"THREAD_TEST_STAGE: second thread reserved\\r\\n\"); }
+    unsafe { crate::console::debug_write(b"THREAD_TEST_STAGE: second thread reserved\r\n"); }
     if second_tid != 2 || second_stack_top == first_stack_top {
         return Err(AddressSpaceError::Ring3TaskStackMismatch);
     }
@@ -2138,7 +2138,7 @@ unsafe fn run_qemu_same_process_threads_test(
         .map_err(|_| AddressSpaceError::Ring3TransitionFailed)?;
     process::publish_process_thread(pid, second_handle, second_saved_rsp)
         .map_err(|_| AddressSpaceError::Ring3TransitionFailed)?;
-    unsafe { crate::console::debug_write(b\"THREAD_TEST_STAGE: both threads published\\r\\n\"); }
+    unsafe { crate::console::debug_write(b"THREAD_TEST_STAGE: both threads published\r\n"); }
 
     // Both user entries execute SYS_YIELD before SYS_EXIT. The observer is
     // repeatedly rescheduled between exits and may return only after it sees
@@ -2150,27 +2150,27 @@ unsafe fn run_qemu_same_process_threads_test(
         scheduler::yield_now();
     }
 
-    unsafe { crate::console::debug_write(b\"THREAD_TEST_STAGE: observer wait finished\\r\\n\"); }
+    unsafe { crate::console::debug_write(b"THREAD_TEST_STAGE: observer wait finished\r\n"); }
     let threads = process::process_threads(pid).ok_or(AddressSpaceError::Ring3TaskStateMismatch)?;
     let first = threads.iter().flatten().find(|thread| thread.tid == 1)
         .ok_or(AddressSpaceError::Ring3TaskStateMismatch)?;
     let second = threads.iter().flatten().find(|thread| thread.tid == 2)
         .ok_or(AddressSpaceError::Ring3TaskStateMismatch)?;
     unsafe {
-        if first.state != ThreadState::Exited { crate::console::debug_write(b"THREAD_TEST_FAIL: first thread state\\r\\n"); }
-        if second.state != ThreadState::Exited { crate::console::debug_write(b"THREAD_TEST_FAIL: second thread state\\r\\n"); }
-        if first.exit_code != Some(FIRST_EXIT) { crate::console::debug_write(b"THREAD_TEST_FAIL: first exit code\\r\\n"); }
-        if second.exit_code != Some(SECOND_EXIT) { crate::console::debug_write(b"THREAD_TEST_FAIL: second exit code\\r\\n"); }
-        if first.user_stack == second.user_stack { crate::console::debug_write(b"THREAD_TEST_FAIL: stacks equal\\r\\n"); }
-        if first.user_entry != FIRST_CODE || second.user_entry != SECOND_CODE { crate::console::debug_write(b"THREAD_TEST_FAIL: entry mismatch\\r\\n"); }
-        if first.task != first_handle || second.task != second_handle { crate::console::debug_write(b"THREAD_TEST_FAIL: handle mismatch\\r\\n"); }
-        if scheduler::task_state(first_handle.task_id()) != Some(TaskState::Exited) { crate::console::debug_write(b"THREAD_TEST_FAIL: first scheduler state\\r\\n"); }
-        if scheduler::task_state(second_handle.task_id()) != Some(TaskState::Exited) { crate::console::debug_write(b"THREAD_TEST_FAIL: second scheduler state\\r\\n"); }
-        if scheduler::task_exit_reason(first_handle.task_id()) != Some(TaskExitReason::VoluntaryExit { code: FIRST_EXIT as i32 }) { crate::console::debug_write(b"THREAD_TEST_FAIL: first exit reason\\r\\n"); }
-        if scheduler::task_exit_reason(second_handle.task_id()) != Some(TaskExitReason::VoluntaryExit { code: SECOND_EXIT as i32 }) { crate::console::debug_write(b"THREAD_TEST_FAIL: second exit reason\\r\\n"); }
-        if process::process_state(pid) != Some(ProcessState::Reaping) { crate::console::debug_write(b"THREAD_TEST_FAIL: process state\\r\\n"); }
-        if !PROCESS_THREAD_TEST_OBSERVER_RAN.load(Ordering::Acquire) { crate::console::debug_write(b"THREAD_TEST_FAIL: observer did not finish\\r\\n"); }
-        if !PROCESS_THREAD_TEST_SINGLE_EXIT_OBSERVED.load(Ordering::Acquire) { crate::console::debug_write(b"THREAD_TEST_FAIL: intermediate exit not observed\\r\\n"); }
+        if first.state != ThreadState::Exited { crate::console::debug_write(b"THREAD_TEST_FAIL: first thread state\r\n"); }
+        if second.state != ThreadState::Exited { crate::console::debug_write(b"THREAD_TEST_FAIL: second thread state\r\n"); }
+        if first.exit_code != Some(FIRST_EXIT) { crate::console::debug_write(b"THREAD_TEST_FAIL: first exit code\r\n"); }
+        if second.exit_code != Some(SECOND_EXIT) { crate::console::debug_write(b"THREAD_TEST_FAIL: second exit code\r\n"); }
+        if first.user_stack == second.user_stack { crate::console::debug_write(b"THREAD_TEST_FAIL: stacks equal\r\n"); }
+        if first.user_entry != FIRST_CODE || second.user_entry != SECOND_CODE { crate::console::debug_write(b"THREAD_TEST_FAIL: entry mismatch\r\n"); }
+        if first.task != first_handle || second.task != second_handle { crate::console::debug_write(b"THREAD_TEST_FAIL: handle mismatch\r\n"); }
+        if scheduler::task_state(first_handle.task_id()) != Some(TaskState::Exited) { crate::console::debug_write(b"THREAD_TEST_FAIL: first scheduler state\r\n"); }
+        if scheduler::task_state(second_handle.task_id()) != Some(TaskState::Exited) { crate::console::debug_write(b"THREAD_TEST_FAIL: second scheduler state\r\n"); }
+        if scheduler::task_exit_reason(first_handle.task_id()) != Some(TaskExitReason::VoluntaryExit { code: FIRST_EXIT as i32 }) { crate::console::debug_write(b"THREAD_TEST_FAIL: first exit reason\r\n"); }
+        if scheduler::task_exit_reason(second_handle.task_id()) != Some(TaskExitReason::VoluntaryExit { code: SECOND_EXIT as i32 }) { crate::console::debug_write(b"THREAD_TEST_FAIL: second exit reason\r\n"); }
+        if process::process_state(pid) != Some(ProcessState::Reaping) { crate::console::debug_write(b"THREAD_TEST_FAIL: process state\r\n"); }
+        if !PROCESS_THREAD_TEST_OBSERVER_RAN.load(Ordering::Acquire) { crate::console::debug_write(b"THREAD_TEST_FAIL: observer did not finish\r\n"); }
+        if !PROCESS_THREAD_TEST_SINGLE_EXIT_OBSERVED.load(Ordering::Acquire) { crate::console::debug_write(b"THREAD_TEST_FAIL: intermediate exit not observed\r\n"); }
     }
     if first.state != ThreadState::Exited || second.state != ThreadState::Exited
         || first.exit_code != Some(FIRST_EXIT) || second.exit_code != Some(SECOND_EXIT)
