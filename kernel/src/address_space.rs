@@ -2180,7 +2180,7 @@ unsafe fn run_qemu_same_process_threads_test(
         crate::console::debug_write(b"SYSTEMES_TEST: two Ring 3 threads executed inside one process\r\n");
         crate::console::debug_write(b"SYSTEMES_TEST: process threads used distinct user stacks and TIDs\r\n");
         crate::console::debug_write(b"SYSTEMES_TEST: both threads yielded and exited independently with their own status\r\n");
-        crate::console::debug_write(b"SYSTEMES_TEST: process remained Running after the first thread exited\\r\\n");
+        crate::console::debug_write(b"SYSTEMES_TEST: process remained Running after the first thread exited\r\n");
         crate::console::debug_write(b"SYSTEMES_TEST: process reaped only after its final thread exited; all frames reclaimed\r\n");
     }
     Ok(())
