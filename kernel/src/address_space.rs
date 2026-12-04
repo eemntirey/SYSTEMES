@@ -2377,7 +2377,7 @@ unsafe fn run_qemu_same_process_threads_preemption_test(
             crate::console::debug_write(b"SYSTEMES_DIAG: timer-preemption assertion values ");
             for value in [
                 first_exited as u64, second_exited as u64, first_code, second_code,
-                first_counter, second_counter, user_irqs, sibling_switches,
+                first_counter, second_counter, user_irqs as u64, sibling_switches as u64,
                 first_task_exited as u64, second_task_exited as u64, process_reaping as u64,
             ] {
                 crate::console::debug_hex(value);
