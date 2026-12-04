@@ -2383,10 +2383,8 @@ unsafe fn run_qemu_same_process_threads_preemption_test(
                 crate::console::debug_hex(value);
                 crate::console::debug_write(b" ");
             }
-            crate::console::debug_write(b"\\r\\n");
+            crate::console::debug_write(b"\r\n");
         }
-    
-    
         return Err(AddressSpaceError::Ring3TaskStateMismatch);
     }
 
