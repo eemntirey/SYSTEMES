@@ -869,6 +869,11 @@ jobs:
             grep -q 'SYSTEMES_TEST: repeated create/exit/reap bursts completed count=3' "$log"
             grep -q 'SYSTEMES_TEST: multiple runnable Ring 3 tasks per CPU verified' "$log"
             grep -q 'SYSTEMES_TEST: Ring 3 task exit matrix complete' "$log"
+            grep -q 'SYSTEMES_TEST: two Ring 3 threads executed inside one process' "$log"
+            grep -q 'SYSTEMES_TEST: process threads used distinct user stacks and TIDs' "$log"
+            grep -q 'SYSTEMES_TEST: both threads yielded and exited independently with their own status' "$log"
+            grep -q 'SYSTEMES_TEST: process remained Running after the first thread exited' "$log"
+            grep -q 'SYSTEMES_TEST: process reaped only after its final thread exited; all frames reclaimed' "$log"
             if [ "$cpus" -gt 1 ]; then
               # With APs online the test must prove the remote IPI/ACK path.
               grep -q 'SYSTEMES_TEST: remote TLB shootdown acknowledged by all APs' "$log"

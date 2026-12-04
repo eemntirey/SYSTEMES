@@ -29,6 +29,7 @@ pub struct ProcessThread {
     pub tid: u32,
     pub state: ThreadState,
     pub task: Ring3TaskHandle,
+    pub user_entry: u64,
     pub user_stack: u64,
     pub exit_code: Option<u32>,
 }
@@ -58,6 +59,7 @@ pub struct Process {
     user_stack: u64,
     task: Option<Ring3TaskHandle>,
     threads: [Option<ProcessThread>; MAX_THREADS_PER_PROCESS],
+    next_tid: u32,
     file_table: ProcessFileTable,
     exit_code: Option<u32>,
     /// Readers increment this before dereferencing a terminating process.
@@ -88,10 +90,11 @@ impl Process {
             threads: {
                 let mut threads = [None; MAX_THREADS_PER_PROCESS];
                 if let Some(handle) = task {
-                    threads[0] = Some(ProcessThread { tid: 1, state: ThreadState::Prepared, task: handle, user_stack, exit_code: None });
+                    threads[0] = Some(ProcessThread { tid: 1, state: ThreadState::Prepared, task: handle, user_entry: entry, user_stack, exit_code: None });
                 }
                 threads
             },
+            next_tid: 2,
             file_table,
             exit_code: None,
             pin_count: AtomicUsize::new(0),
@@ -190,6 +193,7 @@ static NEXT_CONTEXT_ID: AtomicUsize = AtomicUsize::new(1);
 pub enum ProcessError {
     TableFull,
     PidExhausted,
+    ThreadIdExhausted,
     NotFound,
     InvalidState,
     TaskAlreadyReserved,
@@ -275,6 +279,7 @@ pub fn reserve_process_task(pid: u32) -> Result<Ring3TaskHandle, ProcessError> {
                     tid: 1,
                     state: ThreadState::Prepared,
                     task: handle,
+                    user_entry: process.entry,
                     user_stack: process.user_stack,
                     exit_code: None,
                 });
@@ -289,6 +294,200 @@ pub fn reserve_process_task(pid: u32) -> Result<Ring3TaskHandle, ProcessError> {
         return Err(ProcessError::TaskAlreadyReserved);
     }
     Ok(handle)
+}
+
+/// Reserve an additional thread in an existing process.
+///
+/// The new task receives a distinct user stack mapping in the process's existing
+/// address space and a CPU-affine scheduler reservation bound to the same CR3.
+/// The caller must prepare its kernel continuation and publish it separately.
+pub fn reserve_process_thread(
+    pid: u32,
+    user_entry: u64,
+    stack_virtual_address: u64,
+    allocator: &mut crate::memory::PhysicalFrameAllocator,
+) -> Result<(u32, Ring3TaskHandle, u64), ProcessError> {
+    let root = {
+        let table = PROCESS_TABLE.lock();
+        let process = table.get(pid).ok_or(ProcessError::NotFound)?;
+        if !matches!(process.state, ProcessState::Prepared | ProcessState::Runnable | ProcessState::Running)
+            || process.closing.load(Ordering::Acquire)
+        {
+            return Err(ProcessError::InvalidState);
+        }
+        if !process.threads.iter().any(Option::is_none) {
+            return Err(ProcessError::TableFull);
+        }
+        process.address_space_root().ok_or(ProcessError::InvalidState)?
+    };
+
+    let handle = scheduler::reserve_ring3_task(next_context_ref())
+        .map_err(ProcessError::Scheduler)?;
+    if let Err(error) = scheduler::set_ring3_task_address_space(handle, root) {
+        let _ = scheduler::cancel_ring3_reservation(handle);
+        return Err(ProcessError::Scheduler(error));
+    }
+
+    let result = (|| -> Result<(u32, Ring3TaskHandle, u64), ProcessError> {
+        let mut table = PROCESS_TABLE.lock();
+        let process = table.get_mut(pid).ok_or(ProcessError::NotFound)?;
+        if !matches!(process.state, ProcessState::Prepared | ProcessState::Runnable | ProcessState::Running)
+            || process.closing.load(Ordering::Acquire)
+        {
+            Err(ProcessError::InvalidState)
+        } else if let Some(slot) = process.threads.iter().position(Option::is_none) {
+            let tid = process.next_tid;
+            let next_tid = tid.checked_add(1).ok_or(ProcessError::ThreadIdExhausted)?;
+            let address_space = process.address_space.as_mut().ok_or(ProcessError::InvalidState)?;
+            // SAFETY: The process owns this address space; allocator frames and
+            // page tables are identity-mapped by the active kernel root.
+            let user_stack = unsafe {
+                address_space.allocate_user_stack_page(allocator, stack_virtual_address)
+            }.map_err(ProcessError::AddressSpace)?;
+            process.threads[slot] = Some(ProcessThread {
+                tid,
+                state: ThreadState::Prepared,
+                task: handle,
+                user_entry,
+                user_stack,
+                exit_code: None,
+            });
+            process.next_tid = next_tid;
+            Ok((tid, handle, user_stack))
+        } else {
+            Err(ProcessError::TableFull)
+        }
+    })();
+
+    if result.is_err() {
+        let _ = scheduler::cancel_ring3_reservation(handle);
+    }
+    result
+}
+
+/// Publish a non-initial thread after its independent kernel continuation exists.
+pub fn publish_process_thread(
+    pid: u32,
+    handle: Ring3TaskHandle,
+    saved_rsp: usize,
+) -> Result<(), ProcessError> {
+    let allowed = {
+        let table = PROCESS_TABLE.lock();
+        let process = table.get(pid).ok_or(ProcessError::NotFound)?;
+        matches!(process.state, ProcessState::Prepared | ProcessState::Runnable | ProcessState::Running)
+            && process.threads.iter().flatten().any(|thread| {
+                thread.task == handle && thread.state == ThreadState::Prepared
+            })
+    };
+    if !allowed {
+        return Err(ProcessError::TaskNotReserved);
+    }
+    scheduler::publish_ring3_task(handle, saved_rsp).map_err(ProcessError::Scheduler)?;
+    let mut table = PROCESS_TABLE.lock();
+    let process = table.get_mut(pid).ok_or(ProcessError::NotFound)?;
+    let thread = process.threads.iter_mut().flatten()
+        .find(|thread| thread.task == handle)
+        .ok_or(ProcessError::TaskNotReserved)?;
+    if thread.state != ThreadState::Prepared {
+        return Err(ProcessError::InvalidState);
+    }
+    thread.state = ThreadState::Runnable;
+    if process.state == ProcessState::Prepared {
+        process.state = ProcessState::Runnable;
+    }
+    Ok(())
+}
+
+/// Mark a specific process thread as executing on its owning CPU.
+pub fn activate_process_thread(
+    cpu_index: usize,
+    pid: u32,
+    handle: Ring3TaskHandle,
+) -> Result<(), ProcessError> {
+    if cpu_index >= scheduler::MAX_CPUS || handle.cpu_index() != cpu_index {
+        return Err(ProcessError::WrongCpu);
+    }
+    let mut table = PROCESS_TABLE.lock();
+    let process = table.get_mut(pid).ok_or(ProcessError::NotFound)?;
+    if !matches!(process.state, ProcessState::Runnable | ProcessState::Running) {
+        return Err(ProcessError::InvalidState);
+    }
+    let thread = process.threads.iter_mut().flatten()
+        .find(|thread| thread.task == handle)
+        .ok_or(ProcessError::TaskNotReserved)?;
+    if thread.state != ThreadState::Runnable && thread.state != ThreadState::Running {
+        return Err(ProcessError::InvalidState);
+    }
+    thread.state = ThreadState::Running;
+    process.state = ProcessState::Running;
+    CURRENT_PID[cpu_index].store(pid, Ordering::Release);
+    Ok(())
+}
+
+/// Retrieve one thread's immutable user entry and stack metadata.
+pub fn process_thread(pid: u32, tid: u32) -> Option<ProcessThread> {
+    PROCESS_TABLE.lock().get(pid)?.threads.iter().flatten()
+        .find(|thread| thread.tid == tid).copied()
+}
+
+/// Build the scheduler continuation for a prepared process thread.
+/// The returned stack pointer must be passed to publish_process_thread.
+pub fn prepare_process_thread(
+    pid: u32,
+    handle: Ring3TaskHandle,
+) -> Result<usize, ProcessError> {
+    let allowed = {
+        let table = PROCESS_TABLE.lock();
+        let process = table.get(pid).ok_or(ProcessError::NotFound)?;
+        matches!(process.state, ProcessState::Prepared | ProcessState::Runnable | ProcessState::Running)
+            && process.threads.iter().flatten().any(|thread| {
+                thread.task == handle && thread.state == ThreadState::Prepared
+            })
+    };
+    if !allowed {
+        return Err(ProcessError::TaskNotReserved);
+    }
+    scheduler::prepare_ring3_task(handle, process_thread_entry)
+        .map_err(ProcessError::Scheduler)
+}
+
+/// First kernel continuation for every process-owned user thread.
+/// It resolves identity from the scheduler's CPU-qualified current handle,
+/// activates the matching process thread, then performs the CPL3 IRETQ entry.
+extern "C" fn process_thread_entry() {
+    let Some(handle) = scheduler::current_ring3_task_handle() else {
+        halt_invalid_process_thread();
+    };
+    let Some(pid) = process_for_task_handle(handle) else {
+        halt_invalid_process_thread();
+    };
+    let Some(thread) = process_thread_for_task_handle(pid, handle) else {
+        halt_invalid_process_thread();
+    };
+    let cpu_index = scheduler::current_cpu_index();
+    if activate_process_thread(cpu_index, pid, handle).is_err() {
+        halt_invalid_process_thread();
+    }
+
+    // The allocator returns an exclusive page top. Keep the SysV entry stack
+    // 16-byte aligned; the user entry point is an ELF-style process entry, not
+    // a Rust/C function reached through CALL, so no synthetic return address
+    // is pushed here.
+    let user_rsp = thread.user_stack & !0x0F;
+    // SAFETY: The process owns the mapped executable entry and writable stack;
+    // the scheduler restored this task's CR3, GS continuation, TSS and SYSCALL stack.
+    unsafe { crate::interrupts::enter_user_mode(thread.user_entry, user_rsp); }
+    // Scheduler-owned Ring 3 exits use the non-returning task-exit handoff.
+    // Reaching this point indicates an invalid/legacy return path; never return
+    // into task_bootstrap and mark a still-owned process thread exited implicitly.
+    halt_invalid_process_thread();
+}
+
+fn halt_invalid_process_thread() -> ! {
+    loop {
+        // SAFETY: This is a terminal kernel invariant failure; do not resume user code.
+        unsafe { core::arch::asm!("cli", "hlt", options(nomem, nostack)); }
+    }
 }
 
 /// Publish only after the caller has built the complete initial interrupt frame
@@ -765,6 +964,12 @@ pub fn process_for_task_handle(handle: Ring3TaskHandle) -> Option<u32> {
         .map(|process| process.pid)
 }
 
+/// Resolve immutable metadata for the thread owning a CPU-qualified handle.
+fn process_thread_for_task_handle(pid: u32, handle: Ring3TaskHandle) -> Option<ProcessThread> {
+    PROCESS_TABLE.lock().get(pid)?.threads.iter().flatten()
+        .find(|thread| thread.task == handle).copied()
+}
+
 /// Reverse lookup by the scheduler's local task id.
 pub fn process_for_task_id(task_id: TaskId) -> Option<u32> {
     PROCESS_TABLE
@@ -772,7 +977,7 @@ pub fn process_for_task_id(task_id: TaskId) -> Option<u32> {
         .get_slots()
         .iter()
         .flatten()
-        .find(|process| process.task.is_some_and(|handle| handle.task_id() == task_id))
+        .find(|process| process.threads.iter().flatten().any(|thread| thread.task.task_id() == task_id))
         .map(|process| process.pid)
 }
 
@@ -820,6 +1025,8 @@ mod tests {
         .unwrap();
 
         assert_eq!(process_task_handle(pid), Some(handle));
+        assert_eq!(process_thread(pid, 1).unwrap().user_entry, 0x2000);
+        assert_eq!(process_thread(pid, 1).unwrap().user_stack, 0x3000);
         assert_eq!(process_for_task_handle(handle), Some(pid));
         assert_eq!(process_for_task_id(handle.task_id()), Some(pid));
         assert_eq!(process_state(pid), Some(ProcessState::Prepared));
