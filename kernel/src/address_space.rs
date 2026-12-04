@@ -2325,6 +2325,10 @@ unsafe fn run_qemu_same_process_threads_preemption_test(
         return Err(AddressSpaceError::Ring3TransitionFailed);
     }
 
+    // The test harness entered with IF=0. Timer preemption cannot occur until
+    // interrupts are enabled; keep them enabled while the CPU-bound Ring 3
+    // threads run, then mask them before inspecting their final state.
+    unsafe { core::arch::asm!("sti", options(nomem, nostack)); }
     // Boot task remains the coordinator. The two user loops can only make
     // progress by being interrupted and rescheduled; neither invokes SYS_YIELD.
     for _ in 0..10_000_000usize {
@@ -2338,6 +2342,7 @@ unsafe fn run_qemu_same_process_threads_preemption_test(
         }
         scheduler::yield_now();
     }
+    unsafe { core::arch::asm!("cli", options(nomem, nostack)); }
 
     let threads = process::process_threads(pid).ok_or(AddressSpaceError::Ring3TaskStateMismatch)?;
     let first = threads.iter().flatten().find(|thread| thread.tid == 1)
@@ -2356,19 +2361,6 @@ unsafe fn run_qemu_same_process_threads_preemption_test(
     let first_task_exited = scheduler::task_state(first_handle.task_id()) == Some(TaskState::Exited);
     let second_task_exited = scheduler::task_state(second_handle.task_id()) == Some(TaskState::Exited);
     let process_reaping = process::process_state(pid) == Some(ProcessState::Reaping);
-    unsafe {
-        crate::console::debug_write(b"SYSTEMES_DIAG: timer-preemption assertion values ");
-        for value in [
-            first_exited as u64, second_exited as u64, first_code, second_code,
-            first_counter, second_counter, user_irqs, sibling_switches,
-            first_task_exited as u64, second_task_exited as u64, process_reaping as u64,
-        ] {
-            crate::console::debug_hex(value);
-            crate::console::debug_write(b" ");
-        }
-        crate::console::debug_write(b"\\r\\n");
-    }
-
     if !first_exited
         || !second_exited
         || first_code != FIRST_EXIT as u64
@@ -2381,6 +2373,20 @@ unsafe fn run_qemu_same_process_threads_preemption_test(
         || !second_task_exited
         || !process_reaping
     {
+        unsafe {
+            crate::console::debug_write(b"SYSTEMES_DIAG: timer-preemption assertion values ");
+            for value in [
+                first_exited as u64, second_exited as u64, first_code, second_code,
+                first_counter, second_counter, user_irqs, sibling_switches,
+                first_task_exited as u64, second_task_exited as u64, process_reaping as u64,
+            ] {
+                crate::console::debug_hex(value);
+                crate::console::debug_write(b" ");
+            }
+            crate::console::debug_write(b"\\r\\n");
+        }
+    
+    
         return Err(AddressSpaceError::Ring3TaskStateMismatch);
     }
 
