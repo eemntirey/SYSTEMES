@@ -2009,7 +2009,7 @@ extern "C" fn process_thread_test_observer() {
             let mut exited_count = 0;
             for thread in threads.iter().flatten() {
                 count += 1;
-                exited_count += usize::from(thread.state == ThreadState::Exited);
+                if thread.state == ThreadState::Exited { exited_count += 1; }
             }
             if count == 2 && exited_count == 1
                 && crate::process::process_state(pid) == Some(crate::process::ProcessState::Running)
