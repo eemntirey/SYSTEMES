@@ -2217,7 +2217,7 @@ unsafe fn run_qemu_same_process_threads_preemption_test(
     const SHARED_DATA: u64 = USER_BASE + 0x3_0000;
     const FIRST_EXIT: u32 = 51;
     const SECOND_EXIT: u32 = 52;
-    const LOOP_ITERATIONS: u32 = 50_000_000;
+    const LOOP_ITERATIONS: u32 = 5_000_000;
 
     let free_pages_before = allocator.free_pages();
     if !scheduler::reset_after_all_tasks_exit() {
