@@ -1476,6 +1476,8 @@ static RING3_TASK_PIDS: [AtomicU32; RING3_TASK_COUNT] =
 static PROCESS_THREAD_TEST_PID: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "qemu-ring3-task-test")]
 static PROCESS_THREAD_TEST_OBSERVER_RAN: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "qemu-ring3-task-test")]
+static PROCESS_THREAD_TEST_SINGLE_EXIT_OBSERVED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(feature = "qemu-ring3-task-test")]
 static RING3_TASK_WAVES_COMPLETED: AtomicUsize = AtomicUsize::new(0);
@@ -2004,12 +2006,17 @@ extern "C" fn process_thread_test_observer() {
     for _ in 0..1_000_000usize {
         let all_exited = crate::process::process_threads(pid).is_some_and(|threads| {
             let mut count = 0;
-            let mut exited = true;
+            let mut exited_count = 0;
             for thread in threads.iter().flatten() {
                 count += 1;
-                exited &= thread.state == ThreadState::Exited;
+                exited_count += usize::from(thread.state == ThreadState::Exited);
             }
-            count == 2 && exited
+            if count == 2 && exited_count == 1
+                && crate::process::process_state(pid) == Some(crate::process::ProcessState::Running)
+            {
+                PROCESS_THREAD_TEST_SINGLE_EXIT_OBSERVED.store(true, Ordering::Release);
+            }
+            count == 2 && exited_count == 2
         });
         if all_exited {
             PROCESS_THREAD_TEST_OBSERVER_RAN.store(true, Ordering::Release);
@@ -2036,6 +2043,7 @@ unsafe fn run_qemu_same_process_threads_test(
     }
     PROCESS_THREAD_TEST_PID.store(0, Ordering::Release);
     PROCESS_THREAD_TEST_OBSERVER_RAN.store(false, Ordering::Release);
+    PROCESS_THREAD_TEST_SINGLE_EXIT_OBSERVED.store(false, Ordering::Release);
     scheduler::initialize_cpu_pinned(
         crate::interrupts::bootstrap_cpu_index(),
         &[process_thread_test_observer],
@@ -2144,6 +2152,7 @@ unsafe fn run_qemu_same_process_threads_test(
     if first.state != ThreadState::Exited || second.state != ThreadState::Exited
         || first.exit_code != Some(FIRST_EXIT) || second.exit_code != Some(SECOND_EXIT)
         || first.user_stack == second.user_stack
+        || first.user_entry != FIRST_CODE || second.user_entry != SECOND_CODE
         || first.task != first_handle || second.task != second_handle
         || scheduler::task_state(first_handle.task_id()) != Some(TaskState::Exited)
         || scheduler::task_state(second_handle.task_id()) != Some(TaskState::Exited)
@@ -2153,6 +2162,7 @@ unsafe fn run_qemu_same_process_threads_test(
             != Some(TaskExitReason::VoluntaryExit { code: SECOND_EXIT as i32 })
         || process::process_state(pid) != Some(ProcessState::Reaping)
         || !PROCESS_THREAD_TEST_OBSERVER_RAN.load(Ordering::Acquire)
+        || !PROCESS_THREAD_TEST_SINGLE_EXIT_OBSERVED.load(Ordering::Acquire)
     {
         return Err(AddressSpaceError::Ring3TaskStateMismatch);
     }
@@ -2170,6 +2180,7 @@ unsafe fn run_qemu_same_process_threads_test(
         crate::console::debug_write(b"SYSTEMES_TEST: two Ring 3 threads executed inside one process\r\n");
         crate::console::debug_write(b"SYSTEMES_TEST: process threads used distinct user stacks and TIDs\r\n");
         crate::console::debug_write(b"SYSTEMES_TEST: both threads yielded and exited independently with their own status\r\n");
+        crate::console::debug_write(b"SYSTEMES_TEST: process remained Running after the first thread exited\\r\\n");
         crate::console::debug_write(b"SYSTEMES_TEST: process reaped only after its final thread exited; all frames reclaimed\r\n");
     }
     Ok(())
