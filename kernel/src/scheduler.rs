@@ -269,6 +269,8 @@ fn cpu_scheduler(cpu_index: usize) -> *mut CpuScheduler {
 
 static MIGRATION_COUNT: AtomicUsize = AtomicUsize::new(0);
 static MIGRATED_TASK_EXECUTIONS: AtomicUsize = AtomicUsize::new(0);
+static RING3_USER_TIMER_IRQ_COUNT: AtomicUsize = AtomicUsize::new(0);
+static RING3_TIMER_THREAD_SWITCH_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 fn lock_run_queue(cpu_index: usize) {
     let sched = unsafe { cpu_scheduler(cpu_index) };
@@ -1144,6 +1146,15 @@ fn schedule(cpu_index: usize, saved_rsp: usize, count_preemption: bool) -> usize
         if next_rsp != 0 && unsafe { (*next_task).state.compare_exchange(TaskState::Runnable as u8, TaskState::Running as u8, Ordering::AcqRel, Ordering::Acquire) }.is_ok() {
             if count_preemption && next_index != current {
                 unsafe { (*sched).preemption_count.fetch_add(1, Ordering::Relaxed); }
+                let outgoing_ring3 = unsafe {
+                    (*task_ptr(cpu_index, current)).ring3_context_id.load(Ordering::Acquire) != usize::MAX
+                };
+                let incoming_ring3 = unsafe {
+                    (*next_task).ring3_context_id.load(Ordering::Acquire) != usize::MAX
+                };
+                if outgoing_ring3 && incoming_ring3 {
+                    RING3_TIMER_THREAD_SWITCH_COUNT.fetch_add(1, Ordering::AcqRel);
+                }
             }
             if cpu_index == current_cpu_index() {
                 unsafe { restore_ring3_cpu_state(next_task) };
@@ -1175,8 +1186,33 @@ pub fn on_timer(saved_rsp: usize) -> usize {
     if !unsafe { (*sched).preemptive_enabled.load(Ordering::Acquire) } {
         return saved_rsp;
     }
+    // The common Local APIC frame stores the interrupted CS at RSP + 18
+    // qwords (15 saved registers, vector and error-code slots). Count only
+    // timer IRQs that interrupted a scheduler-owned Ring 3 process thread.
+    let saved_cs = unsafe { *((saved_rsp as *const u64).add(18)) };
+    if saved_cs & 3 == 3 {
+        let current = unsafe { (*sched).current_task.load(Ordering::Acquire) };
+        let count = unsafe { (*sched).task_count.load(Ordering::Acquire) };
+        if current < count
+            && unsafe { (*task_ptr(cpu_index, current)).ring3_context_id.load(Ordering::Acquire) != usize::MAX }
+        {
+            RING3_USER_TIMER_IRQ_COUNT.fetch_add(1, Ordering::AcqRel);
+        }
+    }
     wake_sleepers(cpu_index, crate::clock::ticks());
     schedule(cpu_index, saved_rsp, true)
+}
+
+/// Number of enabled Local APIC timer interrupts received while a process
+/// thread was executing at CPL3 on this CPU.
+pub fn ring3_user_timer_irq_count() -> usize {
+    RING3_USER_TIMER_IRQ_COUNT.load(Ordering::Acquire)
+}
+
+/// Number of timer-driven switches directly from one process-owned Ring 3
+/// thread to another on the same CPU.
+pub fn ring3_timer_thread_switch_count() -> usize {
+    RING3_TIMER_THREAD_SWITCH_COUNT.load(Ordering::Acquire)
 }
 
 /// Wake every blocked task whose monotonic deadline has elapsed on the given CPU.
