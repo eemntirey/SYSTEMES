@@ -1994,6 +1994,9 @@ pub unsafe fn run_qemu_ring3_task_exit_test(
             b"SYSTEMES_TEST: Ring 3 task exit matrix complete\r\n",
         );
     }
+    // Keep the final handoff to main's QEMU debug-exit atomic with respect to
+    // the Local APIC timer after the test scheduler has been torn down.
+    unsafe { core::arch::asm!("cli", options(nomem, nostack)); }
     Ok(())
 }
 
