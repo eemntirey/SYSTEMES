@@ -1473,6 +1473,11 @@ static RING3_TASK_OBSERVER_RAN: AtomicBool = AtomicBool::new(false);
 static RING3_TASK_PIDS: [AtomicU32; RING3_TASK_COUNT] =
     [const { AtomicU32::new(0) }; RING3_TASK_COUNT];
 #[cfg(feature = "qemu-ring3-task-test")]
+static PROCESS_THREAD_TEST_PID: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "qemu-ring3-task-test")]
+static PROCESS_THREAD_TEST_OBSERVER_RAN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "qemu-ring3-task-test")]
 static RING3_TASK_WAVES_COMPLETED: AtomicUsize = AtomicUsize::new(0);
 
 /// Entry of a schedulable Ring 3 task.
@@ -1971,6 +1976,8 @@ pub unsafe fn run_qemu_ring3_task_exit_test(
     // P0-D: the non-CPU-affine part of the protocol (IPI, CR3 reload, ACK) is
     // only observable when at least one AP is online.
     verify_remote_tlb_shootdown()?;
+    // WP1.3e: validate two independently exiting threads owned by one process.
+    unsafe { run_qemu_same_process_threads_test(allocator, kernel_root)?; }
 
     unsafe {
         crate::console::debug_write(
@@ -1982,6 +1989,188 @@ pub unsafe fn run_qemu_ring3_task_exit_test(
         crate::console::debug_write(
             b"SYSTEMES_TEST: Ring 3 task exit matrix complete\r\n",
         );
+    }
+    Ok(())
+}
+
+
+/// Kernel observer for the same-process, two-thread Ring 3 integration test.
+#[cfg(feature = "qemu-ring3-task-test")]
+extern "C" fn process_thread_test_observer() {
+    use crate::process::ThreadState;
+    use crate::scheduler::yield_now;
+
+    let pid = PROCESS_THREAD_TEST_PID.load(Ordering::Acquire);
+    for _ in 0..1_000_000usize {
+        let all_exited = crate::process::process_threads(pid).is_some_and(|threads| {
+            let mut count = 0;
+            let mut exited = true;
+            for thread in threads.iter().flatten() {
+                count += 1;
+                exited &= thread.state == ThreadState::Exited;
+            }
+            count == 2 && exited
+        });
+        if all_exited {
+            PROCESS_THREAD_TEST_OBSERVER_RAN.store(true, Ordering::Release);
+            return;
+        }
+        yield_now();
+    }
+}
+
+/// Exercise two independently scheduled Ring 3 threads sharing one Process
+/// and one CR3, but owning distinct user stacks and exit records.
+#[cfg(feature = "qemu-ring3-task-test")]
+unsafe fn run_qemu_same_process_threads_test(
+    allocator: &mut PhysicalFrameAllocator,
+    kernel_root: u64,
+) -> Result<(), AddressSpaceError> {
+    use crate::file_descriptors::ProcessFileTable;
+    use crate::process::{self, ProcessState, ThreadState};
+    use crate::scheduler::{self, TaskExitReason, TaskId, TaskState};
+
+    let free_pages_before = allocator.free_pages();
+    if !scheduler::reset_after_all_tasks_exit() {
+        return Err(AddressSpaceError::Ring3TaskStateMismatch);
+    }
+    PROCESS_THREAD_TEST_PID.store(0, Ordering::Release);
+    PROCESS_THREAD_TEST_OBSERVER_RAN.store(false, Ordering::Release);
+    scheduler::initialize_cpu_pinned(
+        crate::interrupts::bootstrap_cpu_index(),
+        &[process_thread_test_observer],
+    )
+    .map_err(|_| AddressSpaceError::Ring3TransitionFailed)?;
+
+    const FIRST_CODE: u64 = USER_BASE + 0x2_8000;
+    const SECOND_CODE: u64 = USER_BASE + 0x2_9000;
+    const FIRST_STACK: u64 = USER_BASE + 0x2_A000;
+    const SECOND_STACK: u64 = USER_BASE + 0x2_B000;
+    const FIRST_EXIT: u32 = 41;
+    const SECOND_EXIT: u32 = 42;
+
+    let first_code_frame = allocator.allocate_frame().ok_or(AddressSpaceError::OutOfFrames)?;
+    let second_code_frame = allocator.allocate_frame().ok_or(AddressSpaceError::OutOfFrames)?;
+    let first_stack_frame = allocator.allocate_frame().ok_or(AddressSpaceError::OutOfFrames)?;
+    for frame in [first_code_frame, second_code_frame, first_stack_frame] {
+        if frame % PAGE_SIZE != 0 {
+            return Err(AddressSpaceError::InvalidFrameAlignment);
+        }
+        if frame >= IDENTITY_MAP_BYTES {
+            return Err(AddressSpaceError::FrameOutsideIdentityWindow);
+        }
+        // SAFETY: These frames were freshly allocated and lie in the identity map.
+        unsafe { core::ptr::write_bytes(frame as *mut u8, 0, PAGE_SIZE as usize) };
+    }
+
+    fn thread_exit_code(exit_code: u32) -> [u8; 24] {
+        let mut code = [0x90; 24];
+        code[0..7].copy_from_slice(&[
+            0xB8, 0x04, 0x00, 0x00, 0x00, // mov eax, SYS_YIELD
+            0x0F, 0x05,                   // syscall
+        ]);
+        code[7..12].copy_from_slice(&[
+            0xB8, 0x03, 0x00, 0x00, 0x00, // mov eax, SYS_EXIT
+        ]);
+        code[12..17].copy_from_slice(&[
+            0xBF, exit_code as u8, 0x00, 0x00, 0x00, // mov edi, exit code
+        ]);
+        code[17..19].copy_from_slice(&[0x0F, 0x05]); // syscall
+        code[19..21].copy_from_slice(&[0x0F, 0x0B]); // ud2 if exit returns
+        code
+    }
+    let first_code = thread_exit_code(FIRST_EXIT);
+    let second_code = thread_exit_code(SECOND_EXIT);
+    // SAFETY: Code frames are fresh identity-mapped allocations.
+    unsafe {
+        core::ptr::copy_nonoverlapping(first_code.as_ptr(), first_code_frame as *mut u8, first_code.len());
+        core::ptr::copy_nonoverlapping(second_code.as_ptr(), second_code_frame as *mut u8, second_code.len());
+    }
+
+    // SAFETY: The kernel root is active and the allocator owns all three frames.
+    let mut space = unsafe { AddressSpace::create(allocator, kernel_root)? };
+    // SAFETY: All virtual addresses are page-aligned and the backing frames are fresh.
+    unsafe {
+        space.map_user_page(allocator, FIRST_CODE, first_code_frame, UserPagePermissions::ReadOnlyExecute)?;
+        space.map_user_page(allocator, SECOND_CODE, second_code_frame, UserPagePermissions::ReadOnlyExecute)?;
+        space.map_user_page(allocator, FIRST_STACK, first_stack_frame, UserPagePermissions::ReadWriteNoExecute)?;
+    }
+
+    let first_stack_top = FIRST_STACK + PAGE_SIZE - 16;
+    let (pid, first_handle) = process::create_process_with_task(
+        space,
+        FIRST_CODE,
+        first_stack_top,
+        ProcessFileTable::new(),
+    )
+    .map_err(|_| AddressSpaceError::Ring3TransitionFailed)?;
+    PROCESS_THREAD_TEST_PID.store(pid, Ordering::Release);
+
+    let (second_tid, second_handle, second_stack_top) = process::reserve_process_thread(
+        pid,
+        SECOND_CODE,
+        SECOND_STACK,
+        allocator,
+    )
+    .map_err(|_| AddressSpaceError::Ring3TransitionFailed)?;
+    if second_tid != 2 || second_stack_top == first_stack_top {
+        return Err(AddressSpaceError::Ring3TaskStackMismatch);
+    }
+
+    let first_saved_rsp = process::prepare_process_thread(pid, first_handle)
+        .map_err(|_| AddressSpaceError::Ring3TransitionFailed)?;
+    process::publish_process_task(pid, first_saved_rsp)
+        .map_err(|_| AddressSpaceError::Ring3TransitionFailed)?;
+    let second_saved_rsp = process::prepare_process_thread(pid, second_handle)
+        .map_err(|_| AddressSpaceError::Ring3TransitionFailed)?;
+    process::publish_process_thread(pid, second_handle, second_saved_rsp)
+        .map_err(|_| AddressSpaceError::Ring3TransitionFailed)?;
+
+    // Both user entries execute SYS_YIELD before SYS_EXIT. The observer is
+    // repeatedly rescheduled between exits and may return only after it sees
+    // both process-owned thread records in Exited state.
+    for _ in 0..1_000_000usize {
+        if scheduler::task_state(TaskId(1)) == Some(TaskState::Exited) {
+            break;
+        }
+        scheduler::yield_now();
+    }
+
+    let threads = process::process_threads(pid).ok_or(AddressSpaceError::Ring3TaskStateMismatch)?;
+    let first = threads.iter().flatten().find(|thread| thread.tid == 1)
+        .ok_or(AddressSpaceError::Ring3TaskStateMismatch)?;
+    let second = threads.iter().flatten().find(|thread| thread.tid == 2)
+        .ok_or(AddressSpaceError::Ring3TaskStateMismatch)?;
+    if first.state != ThreadState::Exited || second.state != ThreadState::Exited
+        || first.exit_code != Some(FIRST_EXIT) || second.exit_code != Some(SECOND_EXIT)
+        || first.user_stack == second.user_stack
+        || first.task != first_handle || second.task != second_handle
+        || scheduler::task_state(first_handle.task_id()) != Some(TaskState::Exited)
+        || scheduler::task_state(second_handle.task_id()) != Some(TaskState::Exited)
+        || scheduler::task_exit_reason(first_handle.task_id())
+            != Some(TaskExitReason::VoluntaryExit { code: FIRST_EXIT as i32 })
+        || scheduler::task_exit_reason(second_handle.task_id())
+            != Some(TaskExitReason::VoluntaryExit { code: SECOND_EXIT as i32 })
+        || process::process_state(pid) != Some(ProcessState::Reaping)
+        || !PROCESS_THREAD_TEST_OBSERVER_RAN.load(Ordering::Acquire)
+    {
+        return Err(AddressSpaceError::Ring3TaskStateMismatch);
+    }
+
+    let reaped = process::drain_reaper(scheduler::current_cpu_index(), allocator)
+        .map_err(|_| AddressSpaceError::FrameReclaimMismatch)?;
+    if reaped != 1 || process::process_state(pid).is_some() {
+        return Err(AddressSpaceError::Ring3TaskStateMismatch);
+    }
+    if allocator.free_pages() != free_pages_before {
+        return Err(AddressSpaceError::FrameReclaimMismatch);
+    }
+
+    unsafe {
+        crate::console::debug_write(b"SYSTEMES_TEST: two Ring 3 threads executed inside one process\r\n");
+        crate::console::debug_write(b"SYSTEMES_TEST: process threads used distinct user stacks and TIDs\r\n");
+        crate::console::debug_write(b"SYSTEMES_TEST: both threads yielded and exited independently with their own status\r\n");
+        crate::console::debug_write(b"SYSTEMES_TEST: process reaped only after its final thread exited; all frames reclaimed\r\n");
     }
     Ok(())
 }
