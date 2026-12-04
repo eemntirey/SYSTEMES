@@ -2148,8 +2148,8 @@ unsafe fn run_qemu_same_process_threads_test(
     unsafe { crate::console::debug_write(b"THREAD_TEST_STAGE: both threads published\r\n"); }
 
     // Diagnostic stage markers isolate setup and lifecycle failures in QEMU.
-    // Both user entries still execute SYS_YIELD before SYS_EXIT; the observer
-    // may return only after both process-owned thread records reach Exited.
+    // The second thread yields a second time so the observer can inspect the
+    // one-exited/one-running interval before the final SYS_EXIT.
     for _ in 0..1_000_000usize {
         if scheduler::task_state(TaskId(1)) == Some(TaskState::Exited) {
             break;
