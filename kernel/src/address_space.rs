@@ -2140,9 +2140,9 @@ unsafe fn run_qemu_same_process_threads_test(
         .map_err(|_| AddressSpaceError::Ring3TransitionFailed)?;
     unsafe { crate::console::debug_write(b"THREAD_TEST_STAGE: both threads published\r\n"); }
 
-    // Both user entries execute SYS_YIELD before SYS_EXIT. The observer is
-    // repeatedly rescheduled between exits and may return only after it sees
-    // both process-owned thread records in Exited state.
+    // Diagnostic stage markers isolate setup and lifecycle failures in QEMU.
+    // Both user entries still execute SYS_YIELD before SYS_EXIT; the observer
+    // may return only after both process-owned thread records reach Exited.
     for _ in 0..1_000_000usize {
         if scheduler::task_state(TaskId(1)) == Some(TaskState::Exited) {
             break;
