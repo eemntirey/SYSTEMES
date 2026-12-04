@@ -869,6 +869,7 @@ jobs:
             grep -q 'SYSTEMES_TEST: repeated create/exit/reap bursts completed count=3' "$log"
             grep -q 'SYSTEMES_TEST: multiple runnable Ring 3 tasks per CPU verified' "$log"
             grep -q 'SYSTEMES_TEST: Ring 3 task exit matrix complete' "$log"
+            grep -q 'SYSTEMES_TEST: Ring 3 test requested QEMU debug-exit' "$log"
             grep -q 'SYSTEMES_TEST: two Ring 3 threads executed inside one process' "$log"
             grep -q 'SYSTEMES_TEST: process threads used distinct user stacks and TIDs' "$log"
             grep -q 'SYSTEMES_TEST: both threads yielded and exited independently with their own status' "$log"
