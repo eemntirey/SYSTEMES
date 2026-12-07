@@ -141,6 +141,7 @@ enum VirtioVfsTestError {
     VfsRead,
     VfsClose,
     SectorWrite,
+    SectorFlush,
     SectorWriteReadback,
 }
 
@@ -205,6 +206,8 @@ fn run_qemu_virtio_vfs_test(
     let reserved_sector = sectors as u64;
     unsafe { device.write_sector(reserved_sector, &write_pattern, allocator) }
         .map_err(|_| VirtioVfsTestError::SectorWrite)?;
+    unsafe { device.flush() }.map_err(|_| VirtioVfsTestError::SectorFlush)?;
+    unsafe { debug_write(b"SYSTEMES_TEST: virtio-blk flush completed\r\n"); }
     let mut readback = [0u8; 512];
     unsafe { device.read_sector(reserved_sector, &mut readback, allocator) }
         .map_err(|_| VirtioVfsTestError::SectorWriteReadback)?;
@@ -657,6 +660,8 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
                 b"SYSTEMES_KERNEL_FAIL: SYSFS VFS close failed\r\n",
             VirtioVfsTestError::SectorWrite =>
                 b"SYSTEMES_KERNEL_FAIL: virtio-blk reserved-sector write failed\r\n",
+            VirtioVfsTestError::SectorFlush =>
+                b"SYSTEMES_KERNEL_FAIL: virtio-blk FLUSH request failed or unsupported\r\n",
             VirtioVfsTestError::SectorWriteReadback =>
                 b"SYSTEMES_KERNEL_FAIL: virtio-blk write readback mismatch\r\n",
         };

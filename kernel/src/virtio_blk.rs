@@ -11,6 +11,8 @@ const DESC_F_NEXT: u16 = 1;
 const DESC_F_WRITE: u16 = 2;
 const REQUEST_IN: u32 = 0;
 const REQUEST_OUT: u32 = 1;
+const REQUEST_FLUSH: u32 = 4;
+const FEATURE_FLUSH: u32 = 1 << 9;
 const STATUS_OK: u8 = 0;
 const STATUS_IOERR: u8 = 1;
 const STATUS_UNSUPP: u8 = 2;
@@ -70,6 +72,7 @@ pub struct VirtioBlk {
     available_index: u16,
     used_index: u16,
     capacity_sectors: u64,
+    flush_supported: bool,
 }
 
 impl VirtioBlk {
@@ -100,7 +103,8 @@ impl VirtioBlk {
         unsafe { crate::console::outb(io_base + reg::STATUS, 3) };
 
         let offered_features = unsafe { crate::console::inl(io_base + reg::HOST_FEATURES) };
-        let supported_features = 0u32;
+        let supported_features = offered_features & FEATURE_FLUSH;
+        let flush_supported = supported_features & FEATURE_FLUSH != 0;
         if supported_features & !offered_features != 0 {
             return Err(VirtioBlkError::DeviceNotReady);
         }
@@ -180,6 +184,7 @@ impl VirtioBlk {
             available_index: 0,
             used_index: 0,
             capacity_sectors,
+            flush_supported,
         })
     }
 
@@ -269,6 +274,100 @@ impl VirtioBlk {
             .free_frame(data_frame)
             .map_err(|_| VirtioBlkError::InvalidFrame)?;
         result
+    }
+
+    /// Flush completed block writes to the device's stable-storage boundary.
+    ///
+    /// Returns UnsupportedRequest when the device did not negotiate VIRTIO_BLK_F_FLUSH.
+    pub unsafe fn flush(&mut self) -> Result<(), VirtioBlkError> {
+        if !self.flush_supported {
+            return Err(VirtioBlkError::UnsupportedRequest);
+        }
+        unsafe { self.submit_flush() }
+    }
+
+    unsafe fn submit_flush(&mut self) -> Result<(), VirtioBlkError> {
+        let request = BlkRequest {
+            request_type: REQUEST_FLUSH,
+            reserved: 0,
+            sector: 0,
+        };
+        unsafe {
+            core::ptr::write_unaligned(self.request_frame as *mut BlkRequest, request);
+            core::ptr::write_volatile(self.status_frame as *mut u8, 0xFF);
+        }
+        let descriptors = [
+            VirtqDesc {
+                address: self.request_frame,
+                length: core::mem::size_of::<BlkRequest>() as u32,
+                flags: DESC_F_NEXT,
+                next: 1,
+            },
+            VirtqDesc {
+                address: self.status_frame,
+                length: 1,
+                flags: DESC_F_WRITE,
+                next: 0,
+            },
+        ];
+        let descriptor_table = self.queue_memory as *mut u8;
+        for (index, descriptor) in descriptors.iter().enumerate() {
+            unsafe {
+                core::ptr::write_unaligned(
+                    descriptor_table.add(index * core::mem::size_of::<VirtqDesc>()) as *mut VirtqDesc,
+                    *descriptor,
+                );
+            }
+        }
+        let avail_offset = core::mem::size_of::<VirtqDesc>() * self.queue_size as usize;
+        let avail_index = self.available_index;
+        let avail_slot = (avail_index % self.queue_size) as usize;
+        unsafe {
+            core::ptr::write_volatile(
+                (self.queue_memory + avail_offset as u64 + 4 + (avail_slot * 2) as u64) as *mut u16,
+                0,
+            );
+            core::ptr::write_volatile(
+                (self.queue_memory + avail_offset as u64 + 2) as *mut u16,
+                avail_index.wrapping_add(1),
+            );
+        }
+        self.available_index = avail_index.wrapping_add(1);
+        compiler_fence(Ordering::Release);
+        unsafe { crate::console::outw(self.io_base + reg::QUEUE_NOTIFY, 0) };
+
+        let used_offset = used_ring_offset(self.queue_size);
+        for _ in 0..DMA_POLL_LIMIT {
+            let current_used = unsafe {
+                core::ptr::read_volatile((self.queue_memory + used_offset as u64 + 2) as *const u16)
+            };
+            if current_used != self.used_index {
+                if current_used != self.used_index.wrapping_add(1) {
+                    return Err(VirtioBlkError::RequestFailed);
+                }
+                compiler_fence(Ordering::Acquire);
+                let used_element_offset = used_offset + 4 + (self.used_index % self.queue_size) as usize * 8;
+                let used_id = unsafe {
+                    core::ptr::read_volatile((self.queue_memory + used_element_offset as u64) as *const u32)
+                };
+                let used_length = unsafe {
+                    core::ptr::read_volatile((self.queue_memory + used_element_offset as u64 + 4) as *const u32)
+                };
+                self.used_index = current_used;
+                if used_id != 0 || used_length < 1 {
+                    return Err(VirtioBlkError::RequestFailed);
+                }
+                let status = unsafe { core::ptr::read_volatile(self.status_frame as *const u8) };
+                return match status {
+                    STATUS_OK => Ok(()),
+                    STATUS_IOERR => Err(VirtioBlkError::IoError),
+                    STATUS_UNSUPP => Err(VirtioBlkError::UnsupportedRequest),
+                    _ => Err(VirtioBlkError::RequestFailed),
+                };
+            }
+            core::hint::spin_loop();
+        }
+        Err(VirtioBlkError::DmaTimeout)
     }
 
     unsafe fn submit_write(&mut self, sector: u64, data_frame: u64) -> Result<(), VirtioBlkError> {
@@ -509,5 +608,9 @@ mod tests {
         assert_eq!(flags, [1, 1, 2]);
         assert_eq!(REQUEST_IN, 0);
         assert_eq!(REQUEST_OUT, 1);
+        assert_eq!(REQUEST_FLUSH, 4);
+        assert_eq!(FEATURE_FLUSH, 1 << 9);
+        let flush_flags = [DESC_F_NEXT, DESC_F_WRITE];
+        assert_eq!(flush_flags, [1, 2]);
     }
 }
