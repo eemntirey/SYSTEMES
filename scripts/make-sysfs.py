@@ -76,8 +76,10 @@ def main() -> None:
     args = parser.parse_args()
     image = make_image()
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_bytes(image)
-    print(f"SYSFS image created: {args.output} ({len(image)} bytes)")
+    # Keep one sector beyond the filesystem image for destructive I/O tests.
+    disk_image = image + bytes(BLOCK_SIZE)
+    args.output.write_bytes(disk_image)
+    print(f"SYSFS disk created: {args.output} ({len(disk_image)} bytes; filesystem={len(image)} bytes)")
 
 
 if __name__ == "__main__":

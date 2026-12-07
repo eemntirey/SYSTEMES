@@ -140,6 +140,8 @@ enum VirtioVfsTestError {
     VfsOpen,
     VfsRead,
     VfsClose,
+    SectorWrite,
+    SectorWriteReadback,
 }
 
 #[cfg(feature = "qemu-virtio-vfs-test")]
@@ -195,6 +197,21 @@ fn run_qemu_virtio_vfs_test(
         let offset = sector * 512;
         image[offset..offset + 512].copy_from_slice(&contents);
     }
+
+    let mut write_pattern = [0u8; 512];
+    for (index, byte) in write_pattern.iter_mut().enumerate() {
+        *byte = (index as u8).wrapping_mul(37).wrapping_add(0x5A);
+    }
+    let reserved_sector = sectors as u64;
+    unsafe { device.write_sector(reserved_sector, &write_pattern, allocator) }
+        .map_err(|_| VirtioVfsTestError::SectorWrite)?;
+    let mut readback = [0u8; 512];
+    unsafe { device.read_sector(reserved_sector, &mut readback, allocator) }
+        .map_err(|_| VirtioVfsTestError::SectorWriteReadback)?;
+    if readback != write_pattern {
+        return Err(VirtioVfsTestError::SectorWriteReadback);
+    }
+    unsafe { debug_write(b"SYSTEMES_TEST: virtio-blk sector write/readback verified\r\n"); }
 
     let filesystem = systemes_kernel::simple_fs::SimpleFs::parse(&image)
         .map_err(|_| VirtioVfsTestError::Filesystem)?;
@@ -638,6 +655,10 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
                 b"SYSTEMES_KERNEL_FAIL: SYSFS VFS read returned invalid content\r\n",
             VirtioVfsTestError::VfsClose =>
                 b"SYSTEMES_KERNEL_FAIL: SYSFS VFS close failed\r\n",
+            VirtioVfsTestError::SectorWrite =>
+                b"SYSTEMES_KERNEL_FAIL: virtio-blk reserved-sector write failed\r\n",
+            VirtioVfsTestError::SectorWriteReadback =>
+                b"SYSTEMES_KERNEL_FAIL: virtio-blk write readback mismatch\r\n",
         };
         unsafe { debug_write(message); }
         halt();
