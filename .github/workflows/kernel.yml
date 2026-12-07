@@ -398,7 +398,7 @@ jobs:
       - name: Create shared SYSFS virtio-blk test disk
         run: |
           python3 scripts/make-sysfs.py --output build/uefi/sysfs.img
-          test "$(stat -c %s build/uefi/sysfs.img)" -eq 3584
+          test "$(stat -c %s build/uefi/sysfs.img)" -eq 4096
       - name: Boot production kernel and drive the shell over serial
         shell: bash
         run: |
