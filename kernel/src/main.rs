@@ -63,6 +63,8 @@ fn halt() -> ! {
 fn qemu_debug_exit(code: u32) -> ! {
     // Do not let a local APIC tick preempt the final test/exit sequence.
     unsafe { asm!("cli", options(nomem, nostack)); }
+    #[cfg(feature = "qemu-ring3-task-test")]
+    unsafe { debug_write(b"SYSTEMES_TEST: Ring 3 test requested QEMU debug-exit\\r\\n"); }
     // QEMU isa-debug-exit maps the value to (code << 1) | 1 and requests VM termination.
     // The I/O instruction may retire before QEMU stops the vCPU, so never execute
     // diagnostic code after it: park the CPU until the host terminates the VM.

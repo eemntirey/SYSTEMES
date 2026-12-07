@@ -424,6 +424,12 @@ systemes_task_exit_trampoline:
     pop rbx
     pop rax
     add rsp, 16
+    /* The handoff runs with kernel GS active. Restore user GS before
+       returning to a Ring 3 task; a later SYSCALL performs its own SWAPGS. */
+    test byte ptr [rsp + 8], 3
+    jz .Lsystemes_task_exit_gs_ready
+    swapgs
+.Lsystemes_task_exit_gs_ready:
     iretq
 
 .global systemes_isr0

@@ -1980,6 +1980,8 @@ pub unsafe fn run_qemu_ring3_task_exit_test(
     verify_remote_tlb_shootdown()?;
     // WP1.3e: validate two independently exiting threads owned by one process.
     unsafe { run_qemu_same_process_threads_test(allocator, kernel_root)?; }
+    // WP1.3f: prove involuntary Local APIC timer preemption between sibling Ring 3 threads.
+    unsafe { run_qemu_same_process_threads_preemption_test(allocator, kernel_root)?; }
 
     unsafe {
         crate::console::debug_write(
@@ -1992,6 +1994,9 @@ pub unsafe fn run_qemu_ring3_task_exit_test(
             b"SYSTEMES_TEST: Ring 3 task exit matrix complete\r\n",
         );
     }
+    // Keep the final handoff to main's QEMU debug-exit atomic with respect to
+    // the Local APIC timer after the test scheduler has been torn down.
+    unsafe { core::arch::asm!("cli", options(nomem, nostack)); }
     Ok(())
 }
 
@@ -2188,6 +2193,220 @@ unsafe fn run_qemu_same_process_threads_test(
         crate::console::debug_write(b"SYSTEMES_TEST: both threads yielded and exited independently with their own status\r\n");
         crate::console::debug_write(b"SYSTEMES_TEST: process remained Running after the first thread exited\r\n");
         crate::console::debug_write(b"SYSTEMES_TEST: process reaped only after its final thread exited; all frames reclaimed\r\n");
+    }
+    Ok(())
+}
+
+
+/// Prove timer-driven, involuntary preemption between two Ring 3 threads
+/// sharing one process address space. Both user loops are CPU-bound and contain
+/// no syscall/yield until their independent exit paths.
+#[cfg(feature = "qemu-ring3-task-test")]
+unsafe fn run_qemu_same_process_threads_preemption_test(
+    allocator: &mut PhysicalFrameAllocator,
+    kernel_root: u64,
+) -> Result<(), AddressSpaceError> {
+    use crate::file_descriptors::ProcessFileTable;
+    use crate::process::{self, ProcessState, ThreadState};
+    use crate::scheduler::{self, TaskState};
+
+    const FIRST_CODE: u64 = USER_BASE + 0x2_C000;
+    const SECOND_CODE: u64 = USER_BASE + 0x2_D000;
+    const FIRST_STACK: u64 = USER_BASE + 0x2_E000;
+    const SECOND_STACK: u64 = USER_BASE + 0x2_F000;
+    const SHARED_DATA: u64 = USER_BASE + 0x3_0000;
+    const FIRST_EXIT: u32 = 51;
+    const SECOND_EXIT: u32 = 52;
+    const LOOP_ITERATIONS: u32 = 5_000_000;
+
+    let free_pages_before = allocator.free_pages();
+    if !scheduler::reset_after_all_tasks_exit() {
+        return Err(AddressSpaceError::Ring3TaskStateMismatch);
+    }
+    scheduler::initialize_cpu_pinned(crate::interrupts::bootstrap_cpu_index(), &[])
+        .map_err(|_| AddressSpaceError::Ring3TransitionFailed)?;
+
+    let first_code_frame = allocator.allocate_frame().ok_or(AddressSpaceError::OutOfFrames)?;
+    let second_code_frame = allocator.allocate_frame().ok_or(AddressSpaceError::OutOfFrames)?;
+    let first_stack_frame = allocator.allocate_frame().ok_or(AddressSpaceError::OutOfFrames)?;
+    let data_frame = allocator.allocate_frame().ok_or(AddressSpaceError::OutOfFrames)?;
+    for frame in [first_code_frame, second_code_frame, first_stack_frame, data_frame] {
+        if frame % PAGE_SIZE != 0 {
+            return Err(AddressSpaceError::InvalidFrameAlignment);
+        }
+        if frame >= IDENTITY_MAP_BYTES {
+            return Err(AddressSpaceError::FrameOutsideIdentityWindow);
+        }
+        // SAFETY: These are newly allocated, identity-mapped physical frames.
+        unsafe { core::ptr::write_bytes(frame as *mut u8, 0, PAGE_SIZE as usize) };
+    }
+
+    fn cpu_bound_thread_code(counter_address: u64, exit_code: u32) -> [u8; 40] {
+        let mut code = [0x90; 40];
+        let mut offset = 0;
+        code[offset] = 0xB9; // mov ecx, imm32
+        offset += 1;
+        code[offset..offset + 4].copy_from_slice(&LOOP_ITERATIONS.to_le_bytes());
+        offset += 4;
+        code[offset..offset + 2].copy_from_slice(&[0x48, 0xB8]); // movabs rax, counter
+        offset += 2;
+        code[offset..offset + 8].copy_from_slice(&counter_address.to_le_bytes());
+        offset += 8;
+        let loop_start = offset;
+        code[offset..offset + 3].copy_from_slice(&[0x48, 0xFF, 0x00]); // inc qword [rax]
+        offset += 3;
+        code[offset..offset + 2].copy_from_slice(&[0xFF, 0xC9]); // dec ecx
+        offset += 2;
+        code[offset..offset + 2].copy_from_slice(&[0x75, 0xF9]); // jnz loop_start
+        offset += 2;
+        let _ = loop_start;
+        code[offset..offset + 5].copy_from_slice(&[0xB8, 0x03, 0x00, 0x00, 0x00]); // SYS_EXIT
+        offset += 5;
+        code[offset..offset + 5].copy_from_slice(&[
+            0xBF, exit_code as u8, 0x00, 0x00, 0x00, // mov edi, exit code
+        ]);
+        offset += 5;
+        code[offset..offset + 2].copy_from_slice(&[0x0F, 0x05]); // syscall
+        offset += 2;
+        code[offset..offset + 2].copy_from_slice(&[0x0F, 0x0B]); // ud2 if exit returns
+        code
+    }
+
+    let first_code = cpu_bound_thread_code(SHARED_DATA, FIRST_EXIT);
+    let second_code = cpu_bound_thread_code(SHARED_DATA + 8, SECOND_EXIT);
+    // SAFETY: The code frames are fresh identity-mapped allocations.
+    unsafe {
+        core::ptr::copy_nonoverlapping(first_code.as_ptr(), first_code_frame as *mut u8, first_code.len());
+        core::ptr::copy_nonoverlapping(second_code.as_ptr(), second_code_frame as *mut u8, second_code.len());
+    }
+
+    // SAFETY: The kernel root is active and all frames are owned by this allocator.
+    let mut space = unsafe { AddressSpace::create(allocator, kernel_root)? };
+    // SAFETY: Every mapping is page-aligned, in the user window, and backed by a fresh frame.
+    unsafe {
+        space.map_user_page(allocator, FIRST_CODE, first_code_frame, UserPagePermissions::ReadOnlyExecute)?;
+        space.map_user_page(allocator, SECOND_CODE, second_code_frame, UserPagePermissions::ReadOnlyExecute)?;
+        space.map_user_page(allocator, FIRST_STACK, first_stack_frame, UserPagePermissions::ReadWriteNoExecute)?;
+        space.map_user_page(allocator, SHARED_DATA, data_frame, UserPagePermissions::ReadWriteNoExecute)?;
+    }
+
+    let first_stack_top = FIRST_STACK + PAGE_SIZE - 16;
+    let (pid, first_handle) = process::create_process_with_task(
+        space,
+        FIRST_CODE,
+        first_stack_top,
+        ProcessFileTable::new(),
+    )
+    .map_err(|_| AddressSpaceError::Ring3TransitionFailed)?;
+    let (second_tid, second_handle, second_stack_top) = process::reserve_process_thread(
+        pid,
+        SECOND_CODE,
+        SECOND_STACK,
+        allocator,
+    )
+    .map_err(|_| AddressSpaceError::Ring3TransitionFailed)?;
+    if second_tid != 2 || second_stack_top == first_stack_top {
+        return Err(AddressSpaceError::Ring3TaskStackMismatch);
+    }
+
+    let first_saved_rsp = process::prepare_process_thread(pid, first_handle)
+        .map_err(|_| AddressSpaceError::Ring3TransitionFailed)?;
+    process::publish_process_task(pid, first_saved_rsp)
+        .map_err(|_| AddressSpaceError::Ring3TransitionFailed)?;
+    let second_saved_rsp = process::prepare_process_thread(pid, second_handle)
+        .map_err(|_| AddressSpaceError::Ring3TransitionFailed)?;
+    process::publish_process_thread(pid, second_handle, second_saved_rsp)
+        .map_err(|_| AddressSpaceError::Ring3TransitionFailed)?;
+
+    let cpu_index = scheduler::current_cpu_index();
+    let user_irqs_before = scheduler::ring3_user_timer_irq_count();
+    let thread_switches_before = scheduler::ring3_timer_thread_switch_count();
+    if !scheduler::enable_preemption_for_cpu(cpu_index) {
+        return Err(AddressSpaceError::Ring3TransitionFailed);
+    }
+
+    // The test harness entered with IF=0. Timer preemption cannot occur until
+    // interrupts are enabled; keep them enabled while the CPU-bound Ring 3
+    // threads run, then mask them before inspecting their final state.
+    unsafe { core::arch::asm!("sti", options(nomem, nostack)); }
+    // Boot task remains the coordinator. The two user loops can only make
+    // progress by being interrupted and rescheduled; neither invokes SYS_YIELD.
+    for _ in 0..10_000_000usize {
+        let threads = process::process_threads(pid);
+        let all_exited = threads.is_some_and(|items| {
+            items.iter().flatten().count() == 2
+                && items.iter().flatten().all(|thread| thread.state == ThreadState::Exited)
+        });
+        if all_exited {
+            break;
+        }
+        scheduler::yield_now();
+    }
+    unsafe { core::arch::asm!("cli", options(nomem, nostack)); }
+
+    let threads = process::process_threads(pid).ok_or(AddressSpaceError::Ring3TaskStateMismatch)?;
+    let first = threads.iter().flatten().find(|thread| thread.tid == 1)
+        .ok_or(AddressSpaceError::Ring3TaskStateMismatch)?;
+    let second = threads.iter().flatten().find(|thread| thread.tid == 2)
+        .ok_or(AddressSpaceError::Ring3TaskStateMismatch)?;
+    let first_counter = unsafe { core::ptr::read_volatile(data_frame as *const u64) };
+    let second_counter = unsafe { core::ptr::read_volatile((data_frame + 8) as *const u64) };
+    let user_irqs = scheduler::ring3_user_timer_irq_count().saturating_sub(user_irqs_before);
+    let sibling_switches = scheduler::ring3_timer_thread_switch_count().saturating_sub(thread_switches_before);
+
+    let first_exited = first.state == ThreadState::Exited;
+    let second_exited = second.state == ThreadState::Exited;
+    let first_code = first.exit_code.unwrap_or(0) as u64;
+    let second_code = second.exit_code.unwrap_or(0) as u64;
+    let first_task_exited = scheduler::task_state(first_handle.task_id()) == Some(TaskState::Exited);
+    let second_task_exited = scheduler::task_state(second_handle.task_id()) == Some(TaskState::Exited);
+    let process_reaping = process::process_state(pid) == Some(ProcessState::Reaping);
+    if !first_exited
+        || !second_exited
+        || first_code != FIRST_EXIT as u64
+        || second_code != SECOND_EXIT as u64
+        || first_counter == 0
+        || second_counter == 0
+        || user_irqs == 0
+        || sibling_switches == 0
+        || !first_task_exited
+        || !second_task_exited
+        || !process_reaping
+    {
+        unsafe {
+            crate::console::debug_write(b"SYSTEMES_DIAG: timer-preemption assertion values ");
+            for value in [
+                first_exited as u64, second_exited as u64, first_code, second_code,
+                first_counter, second_counter, user_irqs as u64, sibling_switches as u64,
+                first_task_exited as u64, second_task_exited as u64, process_reaping as u64,
+            ] {
+                crate::console::debug_hex(value);
+                crate::console::debug_write(b" ");
+            }
+            crate::console::debug_write(b"\r\n");
+        }
+        return Err(AddressSpaceError::Ring3TaskStateMismatch);
+    }
+
+    let reaped = process::drain_reaper(cpu_index, allocator)
+        .map_err(|_| AddressSpaceError::FrameReclaimMismatch)?;
+    if reaped != 1
+        || process::process_state(pid).is_some()
+        || allocator.free_pages() != free_pages_before
+    {
+        return Err(AddressSpaceError::FrameReclaimMismatch);
+    }
+    if !scheduler::reset_after_all_tasks_exit() {
+        return Err(AddressSpaceError::Ring3TaskStateMismatch);
+    }
+
+    unsafe {
+        crate::console::debug_write(b"SYSTEMES_TEST: Local APIC timer interrupted a Ring 3 process thread
+");
+        crate::console::debug_write(b"SYSTEMES_TEST: timer preempted directly between sibling Ring 3 threads
+");
+        crate::console::debug_write(b"SYSTEMES_TEST: both CPU-bound Ring 3 threads resumed, updated shared data and exited independently
+");
     }
     Ok(())
 }
