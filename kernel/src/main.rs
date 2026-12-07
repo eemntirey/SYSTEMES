@@ -141,6 +141,7 @@ enum VirtioVfsTestError {
     VfsRead,
     VfsClose,
     SectorWrite,
+    SectorFlush,
     SectorWriteReadback,
 }
 
@@ -205,6 +206,8 @@ fn run_qemu_virtio_vfs_test(
     let reserved_sector = sectors as u64;
     unsafe { device.write_sector(reserved_sector, &write_pattern, allocator) }
         .map_err(|_| VirtioVfsTestError::SectorWrite)?;
+    unsafe { device.flush() }.map_err(|_| VirtioVfsTestError::SectorFlush)?;
+    unsafe { debug_write(b"SYSTEMES_TEST: virtio-blk flush completed\r\n"); }
     let mut readback = [0u8; 512];
     unsafe { device.read_sector(reserved_sector, &mut readback, allocator) }
         .map_err(|_| VirtioVfsTestError::SectorWriteReadback)?;
