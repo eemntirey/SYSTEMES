@@ -660,6 +660,8 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
                 b"SYSTEMES_KERNEL_FAIL: SYSFS VFS close failed\r\n",
             VirtioVfsTestError::SectorWrite =>
                 b"SYSTEMES_KERNEL_FAIL: virtio-blk reserved-sector write failed\r\n",
+            VirtioVfsTestError::SectorFlush =>
+                b"SYSTEMES_KERNEL_FAIL: virtio-blk FLUSH request failed or unsupported\r\n",
             VirtioVfsTestError::SectorWriteReadback =>
                 b"SYSTEMES_KERNEL_FAIL: virtio-blk write readback mismatch\r\n",
         };
