@@ -718,6 +718,14 @@ impl ProcessPin {
         let mut guard = table.lock();
         f(&mut guard)
     }
+
+    #[cfg(test)]
+    fn try_with_file_table<R>(&self, f: impl FnOnce(&mut ProcessFileTable) -> R) -> Option<R> {
+        // SAFETY: This is the same pinned pointer invariant as with_file_table.
+        let table = unsafe { &*self.file_table };
+        let mut guard = table.try_lock()?;
+        Some(f(&mut guard))
+    }
 }
 
 impl Drop for ProcessPin {
@@ -1094,9 +1102,54 @@ mod tests {
         assert_eq!(second_fd, crate::file_descriptors::FIRST_FILE_DESCRIPTOR);
         assert_eq!(first.with_file_table(|table| table.get(first_fd)), Ok(crate::vfs::FileHandle(41)));
         assert_eq!(second.with_file_table(|table| table.get(second_fd)), Ok(crate::vfs::FileHandle(99)));
+        assert_eq!(first.with_file_table(|table| table.remove(first_fd)), Ok(crate::vfs::FileHandle(41)));
+        assert_eq!(first.with_file_table(|table| table.get(first_fd)), Err(FileTableError::BadDescriptor));
+        assert_eq!(second.with_file_table(|table| table.get(second_fd)), Ok(crate::vfs::FileHandle(99)));
 
         drop(first);
         drop(second);
+        scheduler::reset_for_process_test();
+    }
+
+    #[test]
+    fn read_and_close_on_one_process_are_serialized() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        prepare_scheduler();
+        let pid = create_prepared_process(
+            AddressSpace::for_test(0xD300), 0xE300, 0xF300, ProcessFileTable::new(),
+        ).unwrap();
+        let initial_pin = pin_process(pid).unwrap();
+        let fd = initial_pin.with_file_table(|table| {
+            table.insert(crate::vfs::FileHandle(123)).unwrap()
+        });
+        drop(initial_pin);
+
+        let (read_started_tx, read_started_rx) = std::sync::mpsc::channel();
+        let (release_read_tx, release_read_rx) = std::sync::mpsc::channel();
+        let read_thread = std::thread::spawn(move || {
+            let pin = pin_process(pid).unwrap();
+            pin.with_file_table(|table| {
+                let handle = table.get(fd).unwrap();
+                read_started_tx.send(handle).unwrap();
+                release_read_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+                assert_eq!(table.get(fd), Ok(handle));
+                handle
+            })
+        });
+
+        let read_handle = read_started_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        assert_eq!(read_handle, crate::vfs::FileHandle(123));
+        let close_pin = pin_process(pid).unwrap();
+        assert!(close_pin.try_with_file_table(|table| table.remove(fd)).is_none());
+
+        release_read_tx.send(()).unwrap();
+        assert_eq!(read_thread.join().unwrap(), read_handle);
+        assert_eq!(close_pin.with_file_table(|table| table.remove(fd)), Ok(read_handle));
+        assert_eq!(
+            close_pin.with_file_table(|table| table.get(fd)),
+            Err(FileTableError::BadDescriptor),
+        );
+        drop(close_pin);
         scheduler::reset_for_process_test();
     }
 
