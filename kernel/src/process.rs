@@ -969,6 +969,10 @@ pub fn process_state(pid: u32) -> Option<ProcessState> {
     PROCESS_TABLE.lock().get(pid).map(|process| process.state)
 }
 
+pub fn process_exit_code(pid: u32) -> Option<u32> {
+    PROCESS_TABLE.lock().get(pid).and_then(|process| process.exit_code)
+}
+
 pub fn process_task_handle(pid: u32) -> Option<Ring3TaskHandle> {
     PROCESS_TABLE.lock().get(pid).and_then(|process| process.task)
 }
