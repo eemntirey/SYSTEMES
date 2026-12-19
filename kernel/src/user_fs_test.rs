@@ -122,13 +122,13 @@ pub fn run(
         CODE_ADDRESS,
         user_rsp,
         systemes_kernel::file_descriptors::ProcessFileTable::new(),
-    ).map_err(|_| b"SYSTEMES_KERNEL_FAIL: user FS process creation failed\\r\\n" as &'static [u8])?;
+    ).map_err(|_| b"SYSTEMES_KERNEL_FAIL: user FS process creation failed\r\n" as &'static [u8])?;
     let saved_rsp = systemes_kernel::process::prepare_process_thread(pid, handle)
-        .map_err(|_| b"SYSTEMES_KERNEL_FAIL: user FS task preparation failed\\r\\n" as &'static [u8])?;
+        .map_err(|_| b"SYSTEMES_KERNEL_FAIL: user FS task preparation failed\r\n" as &'static [u8])?;
     systemes_kernel::process::publish_process_task(pid, saved_rsp)
-        .map_err(|_| b"SYSTEMES_KERNEL_FAIL: user FS task publication failed\\r\\n" as &'static [u8])?;
+        .map_err(|_| b"SYSTEMES_KERNEL_FAIL: user FS task publication failed\r\n" as &'static [u8])?;
 
-    unsafe { debug_write(b"SYSTEMES_TEST: entering scheduler-owned Ring 3 file syscall test\\r\\n"); }
+    unsafe { debug_write(b"SYSTEMES_TEST: entering scheduler-owned Ring 3 file syscall test\r\n"); }
     // The boot continuation remains runnable as the synchronous observer. The
     // process exits through the non-returning task handoff and resumes this loop.
     unsafe { asm!("sti", options(nomem, nostack)); }
@@ -137,12 +137,12 @@ pub fn run(
             Some(systemes_kernel::process::ProcessState::Exited)
             | Some(systemes_kernel::process::ProcessState::Reaping) => break,
             Some(_) => systemes_kernel::scheduler::yield_now(),
-            None => return Err(b"SYSTEMES_KERNEL_FAIL: user FS process disappeared before exit\\r\\n"),
+            None => return Err(b"SYSTEMES_KERNEL_FAIL: user FS process disappeared before exit\r\n"),
         }
     }
-    unsafe { debug_write(b"SYSTEMES_TEST: Ring 3 file syscall task returned to observer\\r\\n"); }
+    unsafe { debug_write(b"SYSTEMES_TEST: Ring 3 file syscall task returned to observer\r\n"); }
     let exit_status = systemes_kernel::process::process_exit_code(pid)
-        .ok_or(b"SYSTEMES_KERNEL_FAIL: user FS process exit status missing\\r\\n" as &'static [u8])?;
+        .ok_or(b"SYSTEMES_KERNEL_FAIL: user FS process exit status missing\r\n" as &'static [u8])?;
 
     // The process is queued for deferred reaping, so its stack frame remains
     // owned and identity-mapped until the assertions have copied their results.
@@ -160,12 +160,12 @@ pub fn run(
     let reaped = systemes_kernel::process::drain_reaper(
         systemes_kernel::scheduler::current_cpu_index(),
         allocator,
-    ).map_err(|_| b"SYSTEMES_KERNEL_FAIL: user FS process reaping failed\\r\\n" as &'static [u8])?;
+    ).map_err(|_| b"SYSTEMES_KERNEL_FAIL: user FS process reaping failed\r\n" as &'static [u8])?;
     if reaped != 1 {
-        return Err(b"SYSTEMES_KERNEL_FAIL: user FS process was not reclaimed\\r\\n");
+        return Err(b"SYSTEMES_KERNEL_FAIL: user FS process was not reclaimed\r\n");
     }
     if allocator.free_pages() != free_pages_before {
-        return Err(b"SYSTEMES_KERNEL_FAIL: user FS process frame leak\\r\\n");
+        return Err(b"SYSTEMES_KERNEL_FAIL: user FS process frame leak\r\n");
     }
 
     if exit_status != 0 || read_count != 6 || eof_count != 0 || close_result != 0
