@@ -116,7 +116,7 @@ impl Process {
         self.address_space.as_ref().map(AddressSpace::root)
     }
 
-    /// Descriptor operations use a per-process lock independent of PROCESS_TABLE.
+    // Descriptor operations use a per-process lock independent of PROCESS_TABLE.
 }
 
 struct ProcessTable {
