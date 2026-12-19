@@ -60,7 +60,7 @@ pub struct Process {
     task: Option<Ring3TaskHandle>,
     threads: [Option<ProcessThread>; MAX_THREADS_PER_PROCESS],
     next_tid: u32,
-    file_table: ProcessFileTable,
+    file_table: SpinLock<ProcessFileTable>,
     exit_code: Option<u32>,
     /// Readers increment this before dereferencing a terminating process.
     /// The reaper only destroys once the count reaches zero.
@@ -95,7 +95,7 @@ impl Process {
                 threads
             },
             next_tid: 2,
-            file_table,
+            file_table: SpinLock::new(file_table),
             exit_code: None,
             pin_count: AtomicUsize::new(0),
             active_cpu_mask: AtomicU64::new(0),
@@ -116,8 +116,7 @@ impl Process {
         self.address_space.as_ref().map(AddressSpace::root)
     }
 
-    pub fn file_table(&self) -> &ProcessFileTable { &self.file_table }
-    pub fn file_table_mut(&mut self) -> &mut ProcessFileTable { &mut self.file_table }
+    /// Descriptor operations use a per-process lock independent of PROCESS_TABLE.
 }
 
 struct ProcessTable {
@@ -650,25 +649,25 @@ pub fn reap_process(
     pid: u32,
     allocator: &mut crate::memory::PhysicalFrameAllocator,
 ) -> Result<(), ProcessError> {
-    {
-        let table = PROCESS_TABLE.lock();
-        let process = table.get(pid).ok_or(ProcessError::NotFound)?;
+    let mut process = {
+        let mut table = PROCESS_TABLE.lock();
+        let process = table.get_mut(pid).ok_or(ProcessError::NotFound)?;
         if process.state != ProcessState::Exited {
             return Err(ProcessError::InvalidState);
         }
-        if process
-            .address_space_root()
-            .is_some_and(|root| cr3_root(unsafe { read_cr3() }) == root)
+        if process.pin_count.load(Ordering::Acquire) != 0
+            || process.active_cpu_mask.load(Ordering::Acquire) != 0
+            || process
+                .address_space_root()
+                .is_some_and(|root| cr3_root(unsafe { read_cr3() }) == root)
         {
             return Err(ProcessError::ActiveAddressSpace);
         }
-    }
-
-    let mut process = PROCESS_TABLE
-        .lock()
-        .remove(pid)
-        .ok_or(ProcessError::NotFound)?;
-    let handles = process.file_table.take_all();
+        // Close the pin gate while holding the same registry lock used by pin_process.
+        process.closing.store(true, Ordering::Release);
+        table.remove(pid).ok_or(ProcessError::NotFound)?
+    };
+    let handles = process.file_table.lock().take_all();
     let _ = rootfs::with_root(|vfs| {
         for handle in handles.iter().flatten().copied() {
             let _ = vfs.close(handle);
@@ -702,11 +701,28 @@ static REAP_SHOOTDOWNS: AtomicU64 = AtomicU64::new(0);
 static REAP_SHOOTDOWN_ACKS: AtomicU64 = AtomicU64::new(0);
 
 /// RAII reader pin: prevents deferred destruction while a context is inspected.
-pub struct ProcessPin(u32);
+pub struct ProcessPin {
+    pid: u32,
+    /// Stable while this pin is held: the reaper cannot remove the owning
+    /// Process slot until pin_count reaches zero.
+    file_table: *const SpinLock<ProcessFileTable>,
+}
+
+impl ProcessPin {
+    /// Serialize descriptor operations without holding the global process lock.
+    pub fn with_file_table<R>(&self, f: impl FnOnce(&mut ProcessFileTable) -> R) -> R {
+        // SAFETY: pin_process captures this address while PROCESS_TABLE is
+        // locked and increments pin_count before releasing that lock. Both
+        // reapers refuse removal while pins remain.
+        let table = unsafe { &*self.file_table };
+        let mut guard = table.lock();
+        f(&mut guard)
+    }
+}
 
 impl Drop for ProcessPin {
     fn drop(&mut self) {
-        unpin_process(self.0);
+        unpin_process(self.pid);
     }
 }
 
@@ -721,7 +737,17 @@ pub fn pin_process(pid: u32) -> Option<ProcessPin> {
         return None;
     }
     process.pin_count.fetch_add(1, Ordering::AcqRel);
-    Some(ProcessPin(pid))
+    let file_table = core::ptr::addr_of!(process.file_table);
+    Some(ProcessPin { pid, file_table })
+}
+
+/// Resolve and pin the currently executing scheduler-owned Ring 3 process.
+/// A bare TaskId or CURRENT_PID is insufficient for process-owned resources.
+pub fn pin_current_ring3_process() -> Option<(u32, ProcessPin)> {
+    let handle = scheduler::current_ring3_task_handle()?;
+    let pid = process_for_task_handle(handle)?;
+    let pin = pin_process(pid)?;
+    Some((pid, pin))
 }
 
 pub fn unpin_process(pid: u32) {
@@ -826,7 +852,7 @@ fn destroy_reaped_process(
         return Err(ProcessError::InvalidState);
     }
     process.state = ProcessState::Reaped;
-    let handles = process.file_table.take_all();
+    let handles = process.file_table.lock().take_all();
     let _ = rootfs::with_root(|vfs| {
         for handle in handles.iter().flatten().copied() {
             let _ = vfs.close(handle);
@@ -1042,6 +1068,31 @@ mod tests {
         assert_eq!(process_for_task_handle(handle), Some(pid));
         assert_eq!(current_process(0), None);
         assert_eq!(mark_process_exited(0, pid, 43), Err(ProcessError::AlreadyExited));
+        scheduler::reset_for_process_test();
+    }
+
+    #[test]
+    fn distinct_processes_own_independent_descriptor_tables() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        prepare_scheduler();
+        let first_pid = create_prepared_process(
+            AddressSpace::for_test(0xD100), 0xE100, 0xF100, ProcessFileTable::new(),
+        ).unwrap();
+        let second_pid = create_prepared_process(
+            AddressSpace::for_test(0xD200), 0xE200, 0xF200, ProcessFileTable::new(),
+        ).unwrap();
+        let first = pin_process(first_pid).unwrap();
+        let second = pin_process(second_pid).unwrap();
+
+        let first_fd = first.with_file_table(|table| table.insert(crate::vfs::FileHandle(41)).unwrap());
+        let second_fd = second.with_file_table(|table| table.insert(crate::vfs::FileHandle(99)).unwrap());
+        assert_eq!(first_fd, crate::file_descriptors::FIRST_FILE_DESCRIPTOR);
+        assert_eq!(second_fd, crate::file_descriptors::FIRST_FILE_DESCRIPTOR);
+        assert_eq!(first.with_file_table(|table| table.get(first_fd)), Ok(crate::vfs::FileHandle(41)));
+        assert_eq!(second.with_file_table(|table| table.get(second_fd)), Ok(crate::vfs::FileHandle(99)));
+
+        drop(first);
+        drop(second);
         scheduler::reset_for_process_test();
     }
 
