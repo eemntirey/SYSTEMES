@@ -113,6 +113,8 @@ pub fn run(
             .map_err(|_| b"SYSTEMES_KERNEL_FAIL: user FS stack mapping failed\r\n" as &'static [u8])?;
     }
 
+    let user_rsp = STACK_ADDRESS + page_size - 16;
+
     // Transfer ownership of the address space and its mapped frames to a
     // scheduler-owned Process so file syscalls resolve the real Ring 3 identity.
     let (pid, handle) = systemes_kernel::process::create_process_with_task(
