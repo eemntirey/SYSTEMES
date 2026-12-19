@@ -5,7 +5,7 @@ extern crate alloc;
 
 use core::arch::asm;
 use core::panic::PanicInfo;
-use systemes_kernel::{address_space::{write_cr3, AddressSpace, UserPagePermissions, USER_BASE}, console::{debug_write, encode_decimal}, elf_loader::load_elf, memory::PhysicalFrameAllocator, paging::{MemoryRegion, PagePermissions, IDENTITY_MAP_BYTES}, rootfs::{self, RootFsError}, serial, shell_elf::SHELL_ELF, BootInfo, BOOT_INFO_MAGIC, BOOT_INFO_VERSION};
+use systemes_kernel::{address_space::{AddressSpace, UserPagePermissions, USER_BASE}, console::{debug_write, encode_decimal}, elf_loader::load_elf, memory::PhysicalFrameAllocator, paging::{MemoryRegion, PagePermissions, IDENTITY_MAP_BYTES}, rootfs::{self, RootFsError}, serial, shell_elf::SHELL_ELF, BootInfo, BOOT_INFO_MAGIC, BOOT_INFO_VERSION};
 
 /// The normal boot (no qemu-* feature) and the dedicated user-shell test both
 /// hand control to the userland shell. Kernel-only test configurations stay in
@@ -1583,7 +1583,7 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
     unsafe {
         debug_write(b"SYSTEMES: user process exited with status ");
         let mut digits = [0; 20];
-        let length = encode_decimal(shell_exit_status, &mut digits);
+        let length = encode_decimal(shell_exit_status as u64, &mut digits);
         debug_write(&digits[..length]);
         debug_write(b"\r\n");
     }
