@@ -64,7 +64,7 @@ fn qemu_debug_exit(code: u32) -> ! {
     // Do not let a local APIC tick preempt the final test/exit sequence.
     unsafe { asm!("cli", options(nomem, nostack)); }
     #[cfg(feature = "qemu-ring3-task-test")]
-    unsafe { debug_write(b"SYSTEMES_TEST: Ring 3 test requested QEMU debug-exit\\r\\n"); }
+    unsafe { debug_write(b"SYSTEMES_TEST: Ring 3 test requested QEMU debug-exit\r\n"); }
     // QEMU isa-debug-exit maps the value to (code << 1) | 1 and requests VM termination.
     // The I/O instruction may retire before QEMU stops the vCPU, so never execute
     // diagnostic code after it: park the CPU until the host terminates the VM.
@@ -1521,24 +1521,24 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
     ) {
         Ok(process) => process,
         Err(_) => {
-            unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell process creation failed\\r\\n"); }
+            unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell process creation failed\r\n"); }
             halt();
         }
     };
     let saved_rsp = match systemes_kernel::process::prepare_process_thread(shell_pid, shell_handle) {
         Ok(saved_rsp) => saved_rsp,
         Err(_) => {
-            unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell task preparation failed\\r\\n"); }
+            unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell task preparation failed\r\n"); }
             halt();
         }
     };
     if systemes_kernel::process::publish_process_task(shell_pid, saved_rsp).is_err() {
-        unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell task publication failed\\r\\n"); }
+        unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell task publication failed\r\n"); }
         halt();
     }
 
-    unsafe { debug_write(b"SYSTEMES_TEST: user shell address space published to Process manager\\r\\n"); }
-    unsafe { debug_write(b"SYSTEMES: userland shell ready\\r\\n"); }
+    unsafe { debug_write(b"SYSTEMES_TEST: user shell address space published to Process manager\r\n"); }
+    unsafe { debug_write(b"SYSTEMES: userland shell ready\r\n"); }
     unsafe { asm!("sti", options(nomem, nostack)); }
     loop {
         match systemes_kernel::process::process_state(shell_pid) {
@@ -1546,7 +1546,7 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
             | Some(systemes_kernel::process::ProcessState::Reaping) => break,
             Some(_) => systemes_kernel::scheduler::yield_now(),
             None => {
-                unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell process disappeared before exit\\r\\n"); }
+                unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell process disappeared before exit\r\n"); }
                 halt();
             }
         }
@@ -1554,7 +1554,7 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
     let shell_exit_status = match systemes_kernel::process::process_exit_code(shell_pid) {
         Some(status) => status,
         None => {
-            unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell exit status missing\\r\\n"); }
+            unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell exit status missing\r\n"); }
             halt();
         }
     };
@@ -1569,7 +1569,7 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
         ) {
             Ok(count) => reaped += count,
             Err(_) => {
-                unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell process reaper failed\\r\\n"); }
+                unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell process reaper failed\r\n"); }
                 halt();
             }
         }
@@ -1577,7 +1577,7 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
         systemes_kernel::scheduler::yield_now();
     }
     if reaped != 1 {
-        unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell process resources were not reclaimed\\r\\n"); }
+        unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell process resources were not reclaimed\r\n"); }
         halt();
     }
     unsafe {
