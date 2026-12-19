@@ -1040,6 +1040,8 @@ pub fn reset_reaper_for_test() {
 mod tests {
     use super::*;
 
+    use crate::file_descriptors::FileTableError;
+
     extern "C" fn noop_task() {}
 
     fn prepare_scheduler() {
