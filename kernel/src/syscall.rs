@@ -419,7 +419,8 @@ pub(crate) extern "C" fn systemes_syscall_dispatch(frame: *mut SyscallFrame) -> 
                     }
                     #[cfg(feature = "qemu-user-shell-test")]
                     if written != 0 && !USER_SHELL_WRITE_SEEN.swap(true, Ordering::Relaxed) {
-                        unsafe { debug_write(b"SYSTEMES_TEST: user SYS_WRITE succeeded\r\n") };
+                        unsafe { debug_write(b"SYSTEMES_TEST: user shell address space activated\r\n"); }
+                        unsafe { debug_write(b"SYSTEMES_TEST: user SYS_WRITE succeeded\r\n"); }
                     }
                     written
                 }
