@@ -1417,6 +1417,15 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
     // disk is reported and the boot continues without a root filesystem.
     report_root_filesystem(&mut frame_allocator);
     #[cfg(feature = "qemu-user-fs-test")]
+    if systemes_kernel::scheduler::current_task_id().is_none() {
+        if systemes_kernel::scheduler::initialize_cpu(bsp_cpu_index, &[]).is_err() {
+            unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: scheduler reinitialization for user FS process failed\\r\\n"); }
+            halt();
+        }
+        systemes_kernel::scheduler::enable_preemption();
+        unsafe { debug_write(b"SYSTEMES: BSP scheduler reinitialized for process-backed FS test\\r\\n"); }
+    }
+    #[cfg(feature = "qemu-user-fs-test")]
     if let Err(message) = user_fs_test::run(&mut frame_allocator, page_table_root) {
         // SAFETY: The debug console is initialized and the kernel remains in ring 0.
         unsafe { debug_write(message); }
