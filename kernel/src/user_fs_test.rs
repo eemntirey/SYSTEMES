@@ -82,6 +82,13 @@ pub fn run(
     emit(&mut code, &mut code_len, &[0x0F, 0x05]);
     emit_store_rax(&mut code, &mut code_len, 0xE8); // [rsp-24] = ENOENT result
 
+    // Deliberately leave one successful descriptor open: SYS_EXIT's reaper
+    // must close it before the VFS handle pool can be fully reused.
+    emit_imm32(&mut code, &mut code_len, 0xB8, systemes_kernel::syscall::SYS_OPEN as u32);
+    let leaked_lea = emit_lea_rdi(&mut code, &mut code_len);
+    emit_imm32(&mut code, &mut code_len, 0xBE, 10);
+    emit(&mut code, &mut code_len, &[0x0F, 0x05]);
+
     emit_imm32(&mut code, &mut code_len, 0xB8, systemes_kernel::syscall::SYS_EXIT as u32);
     emit(&mut code, &mut code_len, &[0x31, 0xFF, 0x0F, 0x05, 0x0F, 0x0B]);
 
@@ -91,10 +98,14 @@ pub fn run(
     emit(&mut code, &mut code_len, b"/hello.txt");
     let absent_path_offset = code_len;
     emit(&mut code, &mut code_len, b"/absent");
+    let leaked_path_offset = code_len;
+    emit(&mut code, &mut code_len, b"/hello.txt");
     let hello_disp = (hello_path_offset as i32) - (hello_lea as i32 + 7);
     let absent_disp = (absent_path_offset as i32) - (absent_lea as i32 + 7);
+    let leaked_disp = (leaked_path_offset as i32) - (leaked_lea as i32 + 7);
     code[hello_lea + 3..hello_lea + 7].copy_from_slice(&hello_disp.to_le_bytes());
     code[absent_lea + 3..absent_lea + 7].copy_from_slice(&absent_disp.to_le_bytes());
+    code[leaked_lea + 3..leaked_lea + 7].copy_from_slice(&leaked_disp.to_le_bytes());
 
     // SAFETY: These are fresh identity-mapped physical frames owned by the allocator.
     unsafe {
@@ -167,6 +178,25 @@ pub fn run(
     if allocator.free_pages() != free_pages_before {
         return Err(b"SYSTEMES_KERNEL_FAIL: user FS process frame leak\r\n");
     }
+    // The VFS has a fixed pool of 16 handles. All 16 must be reusable after
+    // the process exits with one descriptor intentionally left open.
+    let all_vfs_handles_reclaimed = systemes_kernel::rootfs::with_root(|vfs| {
+        let mut handles: [Option<systemes_kernel::vfs::FileHandle>; 16] = [None; 16];
+        for slot in &mut handles {
+            match vfs.open("/hello.txt") {
+                Ok(handle) => *slot = Some(handle),
+                Err(_) => return false,
+            }
+        }
+        for handle in handles.into_iter().flatten() {
+            if vfs.close(handle).is_err() { return false; }
+        }
+        true
+    });
+    if all_vfs_handles_reclaimed != Some(true) {
+        return Err(b"SYSTEMES_KERNEL_FAIL: SYS_EXIT did not reclaim all VFS handles\r\n");
+    }
+    unsafe { debug_write(b"SYSTEMES_TEST: SYS_EXIT reaper reclaimed every VFS handle\r\n"); }
 
     if exit_status != 0 || read_count != 6 || eof_count != 0 || close_result != 0
         || missing_result != systemes_kernel::syscall::ERROR_NO_ENTRY || contents != *b"hello\n"
