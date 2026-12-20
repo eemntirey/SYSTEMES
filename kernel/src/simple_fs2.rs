@@ -170,8 +170,7 @@ impl<'a> SimpleFs2Mut<'a> {
     }
 
     /// Create an empty file as a child of an existing directory.
-    /// The parent must already have one free directory-entry slot; directory
-    /// extent growth is intentionally handled by a later operation.
+    /// The parent directory grows automatically when its current extent is full.
     pub fn create_file(&mut self, parent_index: u32, name: &str) -> Result<u32, Sysfs2Error> {
         self.create_node(parent_index, name, 0)
     }
@@ -253,6 +252,7 @@ impl<'a> SimpleFs2Mut<'a> {
         let required_blocks = required_bytes.checked_add(BLOCK_SIZE as u32 - 1)
             .ok_or(Sysfs2Error::FileTooLarge)? / BLOCK_SIZE as u32;
         if required_blocks <= inode.block_count { return Ok(()); }
+        self.validate_extent_reclaimable(inode)?;
         let (new_first, new_count) = self.allocate_extent(required_blocks)?;
         let old_start = self.data_offset(inode.first_block)?;
         let old_len = inode.block_count as usize * BLOCK_SIZE;
