@@ -106,6 +106,8 @@ pub fn load_sysfs2<D: SectorDevice>(device: &mut D, start_lba: u64) -> Result<Ve
         let offset = block as usize * SECTOR_SIZE;
         image[offset..offset + SECTOR_SIZE].copy_from_slice(&sector);
     }
+    crate::sysfs2_journal::recover_sysfs2(device, start_lba, &mut image)
+        .map_err(|_| Sysfs2DiskError::InvalidSuperblock)?;
     SimpleFs2Mut::parse(&mut image).map_err(Sysfs2DiskError::Filesystem)?;
     Ok(image)
 }
