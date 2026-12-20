@@ -212,14 +212,18 @@ pub fn persist_mutation<D: SectorDevice>(
             || in_range(sb.data_bitmap_start, sb.data_bitmap_blocks)
             || in_range(sb.inode_table_start, sb.inode_table_blocks);
         let mut is_new_directory_data = false;
+        let mut is_new_file_data = false;
         let mut is_old_directory_data = false;
         if lba >= sb.data_start {
             for index in 0..sb.inode_count {
                 if let Ok(inode) = candidate_fs.inode(index) {
-                    if inode.is_directory() && inode.block_count != 0 {
+                    if inode.block_count != 0 {
                         let first = sb.data_start.checked_add(inode.first_block).ok_or(JournalError::ArithmeticOverflow)?;
                         let end = first.checked_add(inode.block_count).ok_or(JournalError::ArithmeticOverflow)?;
-                        if lba >= first && lba < end { is_new_directory_data = true; break; }
+                        if lba >= first && lba < end {
+                            if inode.is_directory() { is_new_directory_data = true; }
+                            else { is_new_file_data = true; }
+                        }
                     }
                 }
             }
@@ -240,6 +244,10 @@ pub fn persist_mutation<D: SectorDevice>(
             let mut image = [0u8; SECTOR_SIZE];
             image.copy_from_slice(mutated.get(offset..end).ok_or(JournalError::InvalidVolume)?);
             metadata_images.push((lba, image));
+        } else if is_old_directory_data && is_new_file_data {
+            // Do not overwrite a directory still visible in the old namespace
+            // with file contents before its freeing transaction commits.
+            return Err(JournalError::InvalidTransaction);
         } else if is_old_directory_data {
             // A directory extent released by this mutation is no longer
             // reachable after commit. Leave its old disk bytes untouched.
