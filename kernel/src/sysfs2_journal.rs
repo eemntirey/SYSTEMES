@@ -145,6 +145,9 @@ pub fn commit_redo<D: SectorDevice>(
     write(device, commit_lba, &commit)?;
     flush(device)?;
 
+    // Refuse replay before touching home locations if the device cannot
+    // provide a stable-storage barrier.
+    flush(device)?;
     for (target, image) in &images {
         write(device, absolute_lba(start_lba, *target)?, image)?;
     }
@@ -170,6 +173,8 @@ pub fn recover_sysfs2<D: SectorDevice>(
     volume: &mut [u8],
 ) -> Result<bool, JournalError> {
     let sb = parse_superblock(volume)?;
+    let device_end = start_lba.checked_add(sb.total_blocks as u64).ok_or(JournalError::ArithmeticOverflow)?;
+    if device_end > device.capacity_sectors() { return Err(JournalError::InvalidVolume); }
     let commit_lba = journal_lba(start_lba, &sb, 9)?;
     let commit = read(device, commit_lba)?;
     if all_zero(&commit) {
@@ -265,7 +270,14 @@ fn parse_superblock(volume: &[u8]) -> Result<Sysfs2Superblock, JournalError> {
         generation: get_u64(volume, 66).ok_or(JournalError::InvalidVolume)?,
     };
     let end = (sb.total_blocks as usize).checked_mul(SECTOR_SIZE).ok_or(JournalError::InvalidVolume)?;
+    let inode_bitmap_required = sb.inode_count.checked_add(4095).ok_or(JournalError::InvalidVolume)? / 4096;
+    let data_bitmap_required = sb.data_blocks.checked_add(4095).ok_or(JournalError::InvalidVolume)? / 4096;
+    let inode_bytes = sb.inode_count.checked_mul(64).ok_or(JournalError::InvalidVolume)?;
+    let inode_table_required = inode_bytes.checked_add(511).ok_or(JournalError::InvalidVolume)? / 512;
     if sb.total_blocks == 0 || sb.inode_count == 0 || sb.root_inode >= sb.inode_count
+        || sb.inode_bitmap_blocks < inode_bitmap_required
+        || sb.data_bitmap_blocks < data_bitmap_required
+        || sb.inode_table_blocks < inode_table_required
         || sb.journal_blocks != 10 || volume.len() != end
         || sb.inode_bitmap_start != 1
         || sb.data_bitmap_start != sb.inode_bitmap_start.checked_add(sb.inode_bitmap_blocks).ok_or(JournalError::InvalidVolume)?
