@@ -145,9 +145,6 @@ pub fn commit_redo<D: SectorDevice>(
     write(device, commit_lba, &commit)?;
     flush(device)?;
 
-    // Refuse replay before touching home locations if the device cannot
-    // provide a stable-storage barrier.
-    flush(device)?;
     for (target, image) in &images {
         write(device, absolute_lba(start_lba, *target)?, image)?;
     }
@@ -218,6 +215,8 @@ pub fn recover_sysfs2<D: SectorDevice>(
         images.push((target, image));
     }
     validate_image_targets(volume, &sb, &images)?;
+    // Do not touch home locations unless the device confirms flush support.
+    flush(device)?;
     let sb_image = images.iter().find(|(target, _)| *target == 0)
         .map(|(_, image)| image).ok_or(JournalError::InvalidHeader)?;
     if get_u64(sb_image, 66) != Some(generation)
