@@ -457,4 +457,53 @@ mod tests {
             assert_eq!(content, [0, 0, 0, 0, 0]);
         }
     }
+    fn filesystem_with_directory_capacity() -> (Vec<u8>, u32) {
+        let mut bytes = image(8, 8);
+        let mut fs = SimpleFs2Mut::parse(&mut bytes).unwrap();
+        let (first, count) = fs.allocate_extent(1).unwrap();
+        let root_record = fs.inode_record_offset(0).unwrap();
+        put_u32(fs.image, root_record + 6, first).unwrap();
+        put_u32(fs.image, root_record + 10, count).unwrap();
+        drop(fs);
+        (bytes, first)
+    }
+
+    #[test]
+    fn creates_files_and_directories_and_publishes_directory_entries() {
+        let (mut bytes, directory_block) = filesystem_with_directory_capacity();
+        let mut fs = SimpleFs2Mut::parse(&mut bytes).unwrap();
+        let file = fs.create_file(0, "notes.txt").unwrap();
+        let dir = fs.create_dir(0, "docs").unwrap();
+        assert_eq!(file, 1);
+        assert_eq!(dir, 2);
+        assert_eq!(fs.inode(file).unwrap().name_str(), Some("notes.txt"));
+        assert!(!fs.inode(file).unwrap().is_directory());
+        assert!(fs.inode(dir).unwrap().is_directory());
+        let entries = fs.data_offset(directory_block).unwrap();
+        assert_eq!(get_u32(fs.image, entries), Some(file));
+        assert_eq!(get_u32(fs.image, entries + 4), Some(dir));
+        assert_eq!(fs.inode(0).unwrap().size, 8);
+    }
+
+    #[test]
+    fn rejects_duplicate_or_invalid_names_without_publishing_an_inode() {
+        let (mut bytes, _) = filesystem_with_directory_capacity();
+        let mut fs = SimpleFs2Mut::parse(&mut bytes).unwrap();
+        assert_eq!(fs.create_file(0, "same"), Ok(1));
+        assert_eq!(fs.create_file(0, "same"), Err(Sysfs2Error::AlreadyExists));
+        assert_eq!(fs.create_file(0, "../escape"), Err(Sysfs2Error::InvalidName));
+        assert_eq!(fs.create_file(0, ""), Err(Sysfs2Error::InvalidName));
+        assert_eq!(fs.inode(2), Err(Sysfs2Error::NotFound));
+        assert_eq!(fs.inode(0).unwrap().size, 4);
+    }
+
+    #[test]
+    fn directory_full_failure_does_not_allocate_an_inode() {
+        let mut bytes = image(4, 4);
+        let mut fs = SimpleFs2Mut::parse(&mut bytes).unwrap();
+        assert_eq!(fs.create_file(0, "blocked"), Err(Sysfs2Error::DirectoryFull));
+        assert_eq!(fs.inode(1), Err(Sysfs2Error::NotFound));
+        assert_eq!(fs.inode(0).unwrap().size, 0);
+    }
+
 }
