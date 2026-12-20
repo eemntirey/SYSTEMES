@@ -178,7 +178,7 @@ fn run_qemu_virtio_vfs_test(
                 b"SYSTEMES_TEST_FAIL: virtio-blk DMA request timed out\r\n",
             _ => b"SYSTEMES_TEST_FAIL: virtio-blk sector read failed\r\n",
         };
-        unsafe { debug_write(message); }
+        unsafe { debug_write(message.as_bytes()); }
         VirtioVfsTestError::SectorRead
     })?;
     unsafe { debug_write(b"SYSTEMES_TEST: virtio-blk DMA sector read verified\r\n"); }
