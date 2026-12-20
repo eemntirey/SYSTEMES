@@ -297,6 +297,7 @@ fn crc32_sector(data: &[u8], zero_range_start: Option<usize>) -> u32 {
 mod tests {
     use super::*;
     use std::vec;
+    use std::vec::Vec;
 
     fn image(inodes: u32, blocks: u32) -> Vec<u8> {
         let ib = (inodes + 4095) / 4096;
