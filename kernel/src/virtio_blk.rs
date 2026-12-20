@@ -188,6 +188,11 @@ impl VirtioBlk {
         })
     }
 
+    /// Number of addressable 512-byte sectors reported by the device.
+    pub const fn capacity_sectors(&self) -> u64 {
+        self.capacity_sectors
+    }
+
     /// Read one 512-byte sector through the device DMA virtqueue.
     ///
     /// # Safety
