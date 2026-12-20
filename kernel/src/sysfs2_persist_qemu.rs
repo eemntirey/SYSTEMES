@@ -98,7 +98,7 @@ pub fn verify_phase(allocator: &mut PhysicalFrameAllocator) -> Result<(), &'stat
         return Err("recovery did not publish generation one");
     }
 
-    let mut filesystem = SimpleFs2Mut::parse(&mut recovered)
+    let filesystem = SimpleFs2Mut::parse(&mut recovered)
         .map_err(|_| "recovered SYSFS2 image failed validation")?;
     let inode_index = filesystem.lookup_child(0, FILE_NAME)
         .map_err(|_| "persist.txt is missing after reboot recovery")?;

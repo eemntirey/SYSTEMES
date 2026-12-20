@@ -178,7 +178,7 @@ fn run_qemu_virtio_vfs_test(
                 b"SYSTEMES_TEST_FAIL: virtio-blk DMA request timed out\r\n",
             _ => b"SYSTEMES_TEST_FAIL: virtio-blk sector read failed\r\n",
         };
-        unsafe { debug_write(message.as_bytes()); }
+        unsafe { debug_write(message); }
         VirtioVfsTestError::SectorRead
     })?;
     unsafe { debug_write(b"SYSTEMES_TEST: virtio-blk DMA sector read verified\r\n"); }
@@ -453,6 +453,7 @@ fn qemu_migration_integrity_probe(slot: usize) -> u8 {
 
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
+#[allow(unreachable_code)] // QEMU persistence test features terminate through isa-debug-exit.
 pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
     
     unsafe { debug_write(b"SYSTEMES: kernel entry reached\r\n") };
