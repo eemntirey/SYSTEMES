@@ -62,7 +62,7 @@ Le journal permet une transaction limitée à huit secteurs de métadonnées cib
 - Secteurs J+1 à J+8 : images complètes des secteurs cibles, dans l'ordre de l'en-tête.
 - Secteur J+9 : marqueur de commit. Magic `S2JCOM\0\0` à 0..8, génération u64 à 8, checksum de l'en-tête u32 à 16, checksum CRC-32 du secteur de commit à 20..24, calculé champ checksum à zéro. Un secteur de commit nul signifie aucune transaction commise.
 
-Les cibles doivent être des secteurs de bitmap, table d'inodes ou données de répertoire ; elles ne peuvent viser le superbloc, le journal ou des données de fichiers ordinaires. Les LBA doivent être uniques dans une transaction. Les CRC de chaque image, l'en-tête, le commit et les bornes des cibles sont vérifiés avant rejeu.
+Les cibles peuvent être des secteurs du superbloc (exactement une fois), des bitmaps, de la table d'inodes ou des données de répertoire ; elles ne peuvent viser le journal ou les données ordinaires des fichiers. L'image du superbloc porte la génération incrémentée et est validée atomiquement avec les autres métadonnées. Les LBA doivent être uniques dans une transaction. Les CRC de chaque image, l'en-tête, le commit et les bornes des cibles sont vérifiés avant rejeu.
 
 ## 6. Ordre de transaction et récupération
 
