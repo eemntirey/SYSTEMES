@@ -121,12 +121,12 @@ impl<'a> SimpleFs2Mut<'a> {
         let inode_capacity = self.superblock.inode_bitmap_blocks
             .checked_mul((BLOCK_SIZE * 8) as u32).ok_or(Sysfs2Error::InvalidLayout)?;
         for bit in self.superblock.inode_count..inode_capacity {
-            if !self.bit_is_set(true, bit)? { return Err(Sysfs2Error::InvalidInode); }
+            if !self.padding_bit_is_set(true, bit)? { return Err(Sysfs2Error::InvalidInode); }
         }
         let data_capacity = self.superblock.data_bitmap_blocks
             .checked_mul((BLOCK_SIZE * 8) as u32).ok_or(Sysfs2Error::InvalidLayout)?;
         for bit in self.superblock.data_blocks..data_capacity {
-            if !self.bit_is_set(false, bit)? { return Err(Sysfs2Error::InvalidExtent); }
+            if !self.padding_bit_is_set(false, bit)? { return Err(Sysfs2Error::InvalidExtent); }
         }
 
         for index in 0..self.superblock.inode_count {
@@ -630,6 +630,21 @@ impl<'a> SimpleFs2Mut<'a> {
         (self.superblock.data_start as usize).checked_mul(BLOCK_SIZE)
             .and_then(|v| v.checked_add(block as usize * BLOCK_SIZE)).ok_or(Sysfs2Error::InvalidExtent)
     }
+    fn padding_bit_is_set(&self, inode: bool, index: u32) -> Result<bool, Sysfs2Error> {
+        let (start, count) = if inode {
+            (self.superblock.inode_bitmap_start, self.superblock.inode_bitmap_blocks)
+        } else {
+            (self.superblock.data_bitmap_start, self.superblock.data_bitmap_blocks)
+        };
+        if index >= count.checked_mul((BLOCK_SIZE * 8) as u32).ok_or(Sysfs2Error::InvalidLayout)? {
+            return Err(Sysfs2Error::InvalidLayout);
+        }
+        let byte = index as usize / 8;
+        let offset = (start as usize).checked_mul(BLOCK_SIZE)
+            .and_then(|value| value.checked_add(byte)).ok_or(Sysfs2Error::InvalidLayout)?;
+        Ok(self.image.get(offset).ok_or(Sysfs2Error::TruncatedImage)? & (1 << (index % 8)) != 0)
+    }
+
     fn bit_is_set(&self, inode: bool, index: u32) -> Result<bool, Sysfs2Error> {
         let (start, count, limit) = if inode {
             (self.superblock.inode_bitmap_start, self.superblock.inode_bitmap_blocks, self.superblock.inode_count)
@@ -724,6 +739,15 @@ mod tests {
         put_u32(&mut v, 54, it).unwrap(); put_u32(&mut v, 58, ds).unwrap();
         put_u32(&mut v, 62, blocks).unwrap();
         v[ibs as usize * 512] = 1;
+        // Bitmap padding bits are reserved and therefore set to one.
+        for bit in inodes..ib * 4096 {
+            let offset = ibs as usize * 512 + bit as usize / 8;
+            v[offset] |= 1 << (bit % 8);
+        }
+        for bit in blocks..db * 4096 {
+            let offset = dbs as usize * 512 + bit as usize / 8;
+            v[offset] |= 1 << (bit % 8);
+        }
         let root = its as usize * 512;
         put_u16(&mut v, root, DIRECTORY_FLAG).unwrap();
         v[root + 14..root + 18].copy_from_slice(b"root");
@@ -742,6 +766,27 @@ mod tests {
         let fs = SimpleFs2Mut::parse(&mut bytes).unwrap();
         assert_eq!(fs.superblock.inode_count, 8);
         assert!(fs.inode(0).unwrap().is_directory());
+    }
+
+    #[test]
+    fn rejects_unowned_allocated_data_blocks() {
+        let mut bytes = image(8, 16);
+        let data_bitmap = 2 * BLOCK_SIZE;
+        bytes[data_bitmap] |= 1 << 3;
+        let crc = crc32_sector(&bytes[..BLOCK_SIZE], Some(SUPERBLOCK_CHECKSUM_OFFSET));
+        put_u32(&mut bytes, SUPERBLOCK_CHECKSUM_OFFSET, crc).unwrap();
+        assert_eq!(SimpleFs2Mut::parse(&mut bytes).err(), Some(Sysfs2Error::InvalidExtent));
+    }
+
+    #[test]
+    fn rejects_allocated_inode_with_invalid_parent_graph() {
+        let mut bytes = image(8, 16);
+        let inode_table = 12 * BLOCK_SIZE;
+        let bitmap = BLOCK_SIZE;
+        bytes[bitmap] |= 1 << 1;
+        put_u16(&mut bytes, inode_table + INODE_SIZE, 0).unwrap();
+        bytes[inode_table + INODE_SIZE + 14..inode_table + INODE_SIZE + 18].copy_from_slice(b"file");
+        assert_eq!(SimpleFs2Mut::parse(&mut bytes).err(), Some(Sysfs2Error::InodeReferenced));
     }
 
     #[test]
