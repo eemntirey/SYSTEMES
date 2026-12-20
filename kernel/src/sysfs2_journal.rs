@@ -305,10 +305,11 @@ fn validate_image_targets(
         if *target >= sb.total_blocks { return Err(JournalError::ForbiddenTarget); }
         if *target == 0 {
             saw_superblock = true;
-            let expected_generation = sb.generation.checked_add(1).ok_or(JournalError::ArithmeticOverflow)?;
+            let next_generation = sb.generation.checked_add(1).ok_or(JournalError::ArithmeticOverflow)?;
+            let image_generation = get_u64(image, 66).ok_or(JournalError::InvalidTransaction)?;
             if image.get(0..66) != volume.get(0..66)
                 || image.get(78..SECTOR_SIZE) != volume.get(78..SECTOR_SIZE)
-                || get_u64(image, 66) != Some(expected_generation)
+                || (image_generation != sb.generation && image_generation != next_generation)
                 || get_u32(image, 74) != Some(crc32(image, Some((74, 78)))) {
                 return Err(JournalError::InvalidTransaction);
             }
