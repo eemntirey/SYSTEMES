@@ -812,13 +812,9 @@ mod tests {
     }
 
     fn root_name(volume: &[u8]) -> String {
-        SimpleFs2Mut::parse(&mut volume.to_vec())
-            .unwrap()
-            .inode(0)
-            .unwrap()
-            .name_str()
-            .unwrap()
-            .to_string()
+        let mut copy = volume.to_vec();
+        let fs = SimpleFs2Mut::parse(&mut copy).unwrap();
+        fs.inode(0).unwrap().name_str().unwrap().to_string()
     }
 
     fn commit_root_rename(
@@ -865,8 +861,9 @@ mod tests {
                 if commit_was_durable { "ROOT" } else { "root" },
                 "wrong namespace image after write cut {failed_write}"
             );
-            let fs = SimpleFs2Mut::parse(&mut recovered.clone()).unwrap();
-            assert_eq!(fs.superblock.generation, (if commit_was_durable { 1 } else { 0 }));
+            let mut recovered_for_parse = recovered.clone();
+            let fs = SimpleFs2Mut::parse(&mut recovered_for_parse).unwrap();
+            assert_eq!(fs.superblock.generation, if commit_was_durable { 1 } else { 0 });
         }
     }
 
@@ -897,8 +894,9 @@ mod tests {
                 if commit_was_durable { "ROOT" } else { "root" },
                 "wrong namespace image after flush cut {failed_flush}"
             );
-            let fs = SimpleFs2Mut::parse(&mut recovered.clone()).unwrap();
-            assert_eq!(fs.superblock.generation, u64::from(commit_was_durable));
+            let mut recovered_for_parse = recovered.clone();
+            let fs = SimpleFs2Mut::parse(&mut recovered_for_parse).unwrap();
+            assert_eq!(fs.superblock.generation, if commit_was_durable { 1 } else { 0 });
         }
     }
 
