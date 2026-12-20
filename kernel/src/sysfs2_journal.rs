@@ -866,7 +866,7 @@ mod tests {
                 "wrong namespace image after write cut {failed_write}"
             );
             let fs = SimpleFs2Mut::parse(&mut recovered.clone()).unwrap();
-            assert_eq!(fs.superblock.generation, u64::from(commit_was_durable));
+            assert_eq!(fs.superblock.generation, (if commit_was_durable { 1 } else { 0 }));
         }
     }
 
