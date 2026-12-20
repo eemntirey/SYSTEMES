@@ -136,6 +136,9 @@ impl<'a> SimpleFs2Mut<'a> {
     pub fn allocate_inode(&mut self) -> Result<u32, Sysfs2Error> {
         for index in 0..self.superblock.inode_count {
             if !self.bit_is_set(true, index)? {
+                let record = self.inode_record_offset(index)?;
+                self.image.get_mut(record..record + INODE_SIZE)
+                    .ok_or(Sysfs2Error::TruncatedImage)?.fill(0);
                 self.set_bit(true, index, true)?;
                 return Ok(index);
             }
@@ -181,7 +184,13 @@ impl<'a> SimpleFs2Mut<'a> {
         if end > u32::MAX as usize { return Err(Sysfs2Error::FileTooLarge); }
         let required = (end as u32).checked_add(511).ok_or(Sysfs2Error::FileTooLarge)? / 512;
         if required > inode.block_count { return Err(Sysfs2Error::NoContiguousExtent); }
-        let start = self.data_offset(inode.first_block)?.checked_add(offset).ok_or(Sysfs2Error::InvalidExtent)?;
+        let data_start = self.data_offset(inode.first_block)?;
+        if offset > inode.size as usize {
+            let gap_start = data_start.checked_add(inode.size as usize).ok_or(Sysfs2Error::InvalidExtent)?;
+            let gap_end = data_start.checked_add(offset).ok_or(Sysfs2Error::InvalidExtent)?;
+            self.image.get_mut(gap_start..gap_end).ok_or(Sysfs2Error::InvalidExtent)?.fill(0);
+        }
+        let start = data_start.checked_add(offset).ok_or(Sysfs2Error::InvalidExtent)?;
         let finish = start.checked_add(bytes.len()).ok_or(Sysfs2Error::InvalidExtent)?;
         self.image.get_mut(start..finish).ok_or(Sysfs2Error::InvalidExtent)?.copy_from_slice(bytes);
         if end > inode.size as usize {
@@ -196,6 +205,14 @@ impl<'a> SimpleFs2Mut<'a> {
         if inode.is_directory() { return Err(Sysfs2Error::IsDirectory); }
         let needed = size.checked_add(511).ok_or(Sysfs2Error::FileTooLarge)? / 512;
         if needed > inode.block_count { return Err(Sysfs2Error::NoContiguousExtent); }
+        let data_start = self.data_offset(inode.first_block)?;
+        let old_size = inode.size as usize;
+        let new_size = size as usize;
+        if new_size != old_size {
+            let clear_start = data_start.checked_add(core::cmp::min(old_size, new_size)).ok_or(Sysfs2Error::InvalidExtent)?;
+            let clear_end = data_start.checked_add(core::cmp::max(old_size, new_size)).ok_or(Sysfs2Error::InvalidExtent)?;
+            self.image.get_mut(clear_start..clear_end).ok_or(Sysfs2Error::InvalidExtent)?.fill(0);
+        }
         let record = self.inode_record_offset(inode_index)?;
         put_u32(self.image, record + 2, size)
     }
