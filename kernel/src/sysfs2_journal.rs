@@ -98,7 +98,6 @@ pub fn commit_redo<D: SectorDevice>(
 
     let sb = parse_superblock(volume)?;
     let next_generation = sb.generation.checked_add(1).ok_or(JournalError::ArithmeticOverflow)?;
-    validate_targets(volume, &sb, metadata_images)?;
 
     let mut images: Vec<(u32, [u8; SECTOR_SIZE])> = Vec::new();
     for (target, image) in metadata_images {
