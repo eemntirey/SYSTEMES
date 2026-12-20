@@ -28,6 +28,7 @@ pub mod shell_elf;
 pub mod pci;
 pub mod virtio_blk;
 pub mod simple_fs;
+pub mod simple_fs2;
 pub mod vfs;
 pub mod file_descriptors;
 pub mod process;
