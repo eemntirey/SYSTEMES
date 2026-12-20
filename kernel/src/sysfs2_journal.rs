@@ -599,6 +599,17 @@ mod tests {
     }
 
     #[test]
+    fn persists_complete_mutated_image_and_updates_mounted_generation() {
+        let mut mounted = fixture();
+        let mut mutated = mounted.clone();
+        mutated[13 * SECTOR_SIZE + 14..13 * SECTOR_SIZE + 18].copy_from_slice(b"ROOT");
+        let mut disk = disk_from_image(&mounted);
+        assert_eq!(persist_mutation(&mut disk, 0, &mut mounted, &mutated), Ok(1));
+        assert_eq!(&disk.bytes[13 * SECTOR_SIZE + 14..13 * SECTOR_SIZE + 18], b"ROOT");
+        assert_eq!(SimpleFs2Mut::parse(&mut mounted).unwrap().superblock.generation, 1);
+    }
+
+    #[test]
     fn rejects_duplicate_and_file_data_targets_before_writing_journal() {
         let image = fixture();
         let mut disk = disk_from_image(&image);
