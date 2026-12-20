@@ -362,4 +362,31 @@ mod tests {
         assert_eq!(fs.allocate_extent(5), Err(Sysfs2Error::NoContiguousExtent));
         assert_eq!(fs.allocate_extent(4), Ok((0, 4)));
     }
+
+
+    #[test]
+    fn writes_zero_fill_sparse_gaps_and_truncate_clears_exposed_bytes() {
+        let mut bytes = image(8, 4);
+        {
+            let mut fs = SimpleFs2Mut::parse(&mut bytes).unwrap();
+            assert_eq!(fs.allocate_extent(1), Ok((0, 1)));
+            let index = fs.allocate_inode().unwrap();
+            let record = fs.inode_record_offset(index).unwrap();
+            put_u16(fs.image, record, 0).unwrap();
+            put_u32(fs.image, record + 6, 0).unwrap();
+            put_u32(fs.image, record + 10, 1).unwrap();
+            fs.image[record + 14..record + 18].copy_from_slice(b"data");
+            assert_eq!(fs.write_file_at(index, 4, b"X"), Ok(1));
+            let inode = fs.inode(index).unwrap();
+            let mut content = [0xFF; 5];
+            assert_eq!(fs.read_file_at(&inode, 0, &mut content), Ok(5));
+            assert_eq!(content, [0, 0, 0, 0, b'X']);
+            fs.truncate_file(index, 1).unwrap();
+            fs.truncate_file(index, 5).unwrap();
+            let inode = fs.inode(index).unwrap();
+            let mut content = [0xFF; 5];
+            assert_eq!(fs.read_file_at(&inode, 0, &mut content), Ok(5));
+            assert_eq!(content, [0, 0, 0, 0, 0]);
+        }
+    }
 }
