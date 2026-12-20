@@ -87,6 +87,7 @@ pub fn commit_redo<D: SectorDevice>(
     start_lba: u64,
     volume: &mut [u8],
     metadata_images: &[(u32, [u8; SECTOR_SIZE])],
+    apply_home: bool,
 ) -> Result<u64, JournalError> {
     if metadata_images.len() + 1 > MAX_IMAGES {
         return Err(JournalError::TooManyImages);
@@ -139,6 +140,12 @@ pub fn commit_redo<D: SectorDevice>(
     write(device, commit_lba, &commit)?;
     flush(device)?;
 
+    // The QEMU crash-recovery test deliberately powers off after this durable
+    // commit point, leaving home metadata untouched for the next boot to replay.
+    if !apply_home {
+        return Ok(next_generation);
+    }
+
     for (target, image) in &images {
         write(device, absolute_lba(start_lba, *target)?, image)?;
     }
@@ -166,6 +173,29 @@ pub fn persist_mutation<D: SectorDevice>(
     start_lba: u64,
     mounted: &mut [u8],
     mutated: &[u8],
+) -> Result<u64, JournalError> {
+    persist_mutation_inner(device, start_lba, mounted, mutated, false)
+}
+
+/// Test-only crash boundary: persist data and a durable redo commit marker, but
+/// intentionally skip home-sector application and marker invalidation. A fresh
+/// boot must call recover_sysfs2 before exposing the volume.
+#[cfg(any(feature = "qemu-sysfs2-persist-write-test", feature = "qemu-sysfs2-persist-verify-test"))]
+pub fn persist_mutation_with_pending_redo<D: SectorDevice>(
+    device: &mut D,
+    start_lba: u64,
+    mounted: &mut [u8],
+    mutated: &[u8],
+) -> Result<u64, JournalError> {
+    persist_mutation_inner(device, start_lba, mounted, mutated, true)
+}
+
+fn persist_mutation_inner<D: SectorDevice>(
+    device: &mut D,
+    start_lba: u64,
+    mounted: &mut [u8],
+    mutated: &[u8],
+    leave_redo_pending: bool,
 ) -> Result<u64, JournalError> {
     if mounted.len() != mutated.len() || mounted.len() < SECTOR_SIZE {
         return Err(JournalError::InvalidVolume);
@@ -276,12 +306,18 @@ pub fn persist_mutation<D: SectorDevice>(
     }
 
     if metadata_images.is_empty() {
+        if leave_redo_pending {
+            return Err(JournalError::InvalidTransaction);
+        }
         if !data_sectors.is_empty() { flush(device)?; }
         mounted.copy_from_slice(mutated);
         return Ok(sb.generation);
     }
 
-    let generation = commit_redo(device, start_lba, mounted, &metadata_images)?;
+    let generation = commit_redo(device, start_lba, mounted, &metadata_images, !leave_redo_pending)?;
+    if leave_redo_pending {
+        return Ok(generation);
+    }
     let mut committed_superblock = [0u8; SECTOR_SIZE];
     committed_superblock.copy_from_slice(&mounted[..SECTOR_SIZE]);
     mounted.copy_from_slice(mutated);

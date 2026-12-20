@@ -66,6 +66,33 @@ jobs:
           path: build/sysfs2.img
           if-no-files-found: error
 
+  sysfs2-qemu-persistence:
+    name: SYSFS2 QEMU two-boot persistence and redo recovery
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install QEMU, UEFI and image tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gnu-efi binutils dosfstools mtools xorriso qemu-system-x86 ovmf python3
+      - name: Install Rust target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-none
+      - name: Validate persistence test script syntax
+        run: bash -n scripts/qemu-sysfs2-persist.sh
+      - name: Run two independent QEMU boots against the same persistent disk
+        run: bash scripts/qemu-sysfs2-persist.sh
+      - name: Upload QEMU persistence evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sysfs2-qemu-two-boot-persistence
+          path: build/sysfs2-qemu/
+          if-no-files-found: warn
+
   kernel-contract:
     name: no_std contract tests and x86_64 target check
     runs-on: ubuntu-latest
