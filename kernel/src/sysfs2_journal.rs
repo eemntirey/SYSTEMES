@@ -192,6 +192,8 @@ pub fn persist_mutation<D: SectorDevice>(
     let device_end = start_lba.checked_add(sb.total_blocks as u64).ok_or(JournalError::ArithmeticOverflow)?;
     if device_end > device.capacity_sectors() { return Err(JournalError::InvalidVolume); }
 
+    let mut mounted_copy = alloc::vec::Vec::from(mounted);
+    let mounted_fs = SimpleFs2Mut::parse(&mut mounted_copy).map_err(|_| JournalError::InvalidVolume)?;
     let mut candidate = alloc::vec::Vec::from(mutated);
     let candidate_fs = SimpleFs2Mut::parse(&mut candidate).map_err(|_| JournalError::InvalidTransaction)?;
     let mut metadata_images: Vec<(u32, [u8; SECTOR_SIZE])> = Vec::new();
@@ -209,28 +211,39 @@ pub fn persist_mutation<D: SectorDevice>(
         let is_metadata = in_range(sb.inode_bitmap_start, sb.inode_bitmap_blocks)
             || in_range(sb.data_bitmap_start, sb.data_bitmap_blocks)
             || in_range(sb.inode_table_start, sb.inode_table_blocks);
-        let mut is_directory_data = false;
+        let mut is_new_directory_data = false;
+        let mut is_old_directory_data = false;
         if lba >= sb.data_start {
             for index in 0..sb.inode_count {
                 if let Ok(inode) = candidate_fs.inode(index) {
                     if inode.is_directory() && inode.block_count != 0 {
                         let first = sb.data_start.checked_add(inode.first_block).ok_or(JournalError::ArithmeticOverflow)?;
                         let end = first.checked_add(inode.block_count).ok_or(JournalError::ArithmeticOverflow)?;
-                        if lba >= first && lba < end {
-                            is_directory_data = true;
-                            break;
-                        }
+                        if lba >= first && lba < end { is_new_directory_data = true; break; }
+                    }
+                }
+            }
+            for index in 0..sb.inode_count {
+                if let Ok(inode) = mounted_fs.inode(index) {
+                    if inode.is_directory() && inode.block_count != 0 {
+                        let first = sb.data_start.checked_add(inode.first_block).ok_or(JournalError::ArithmeticOverflow)?;
+                        let end = first.checked_add(inode.block_count).ok_or(JournalError::ArithmeticOverflow)?;
+                        if lba >= first && lba < end { is_old_directory_data = true; break; }
                     }
                 }
             }
         }
-        if is_metadata || is_directory_data {
+        if is_metadata || is_new_directory_data {
             if metadata_images.len() + 1 >= MAX_IMAGES {
                 return Err(JournalError::TooManyImages);
             }
             let mut image = [0u8; SECTOR_SIZE];
             image.copy_from_slice(mutated.get(offset..end).ok_or(JournalError::InvalidVolume)?);
             metadata_images.push((lba, image));
+        } else if is_old_directory_data {
+            // A directory extent released by this mutation is no longer
+            // reachable after commit. Leave its old disk bytes untouched.
+            continue;
         } else if lba >= sb.data_start {
             data_sectors.push(lba);
         } else {
@@ -246,7 +259,7 @@ pub fn persist_mutation<D: SectorDevice>(
         validate_image_targets(mounted, &sb, &redo_images)?;
     }
 
-    for lba in data_sectors {
+    for lba in data_sectors.iter().copied() {
         let offset = (lba as usize).checked_mul(SECTOR_SIZE).ok_or(JournalError::ArithmeticOverflow)?;
         let end = offset.checked_add(SECTOR_SIZE).ok_or(JournalError::ArithmeticOverflow)?;
         let mut sector = [0u8; SECTOR_SIZE];
