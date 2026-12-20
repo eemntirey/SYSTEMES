@@ -112,7 +112,7 @@ impl<'a> SimpleFs2Mut<'a> {
     }
 
     pub fn inode(&self, index: u32) -> Result<Sysfs2Inode, Sysfs2Error> {
-        if index >= self.superblock.inode_count || !self.bit_is_set(false, index)? {
+        if index >= self.superblock.inode_count || !self.bit_is_set(true, index)? {
             return Err(Sysfs2Error::NotFound);
         }
         let offset = (self.superblock.inode_table_start as usize).checked_mul(BLOCK_SIZE)
