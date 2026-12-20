@@ -103,13 +103,7 @@ pub fn commit_redo<D: SectorDevice>(
     for (target, image) in metadata_images {
         images.push((*target, *image));
     }
-    let mut superblock_image = [0u8; SECTOR_SIZE];
-    superblock_image.copy_from_slice(&volume[..SECTOR_SIZE]);
-    put_u64(&mut superblock_image, 66, next_generation)?;
-    put_u32(&mut superblock_image, 74, 0)?;
-    let superblock_crc = crc32(&superblock_image, Some((74, 78)));
-    put_u32(&mut superblock_image, 74, superblock_crc)?;
-    images.push((0, superblock_image));
+    images.push((0, make_superblock_image(volume, next_generation)?));
 
     // Re-check the generated superblock image and every target before writing.
     validate_image_targets(volume, &sb, &images)?;
@@ -160,6 +154,128 @@ pub fn commit_redo<D: SectorDevice>(
         volume.get_mut(offset..end).ok_or(JournalError::InvalidVolume)?.copy_from_slice(&image);
     }
     Ok(next_generation)
+}
+
+/// Persist a complete in-memory SYSFS2 mutation.
+///
+/// Changed file-data sectors are written and flushed before the bounded redo
+/// transaction. Bitmap, inode-table and directory sectors are committed through
+/// the journal. The mounted image is updated only after durable completion.
+pub fn persist_mutation<D: SectorDevice>(
+    device: &mut D,
+    start_lba: u64,
+    mounted: &mut [u8],
+    mutated: &[u8],
+) -> Result<u64, JournalError> {
+    if mounted.len() != mutated.len() || mounted.len() < SECTOR_SIZE {
+        return Err(JournalError::InvalidVolume);
+    }
+    let sb = parse_superblock(mounted)?;
+    let candidate_sb = parse_superblock(mutated)?;
+    if mounted[..SECTOR_SIZE] != mutated[..SECTOR_SIZE]
+        || sb.total_blocks != candidate_sb.total_blocks
+        || sb.inode_count != candidate_sb.inode_count
+        || sb.root_inode != candidate_sb.root_inode
+        || sb.inode_bitmap_start != candidate_sb.inode_bitmap_start
+        || sb.inode_bitmap_blocks != candidate_sb.inode_bitmap_blocks
+        || sb.data_bitmap_start != candidate_sb.data_bitmap_start
+        || sb.data_bitmap_blocks != candidate_sb.data_bitmap_blocks
+        || sb.journal_start != candidate_sb.journal_start
+        || sb.journal_blocks != candidate_sb.journal_blocks
+        || sb.inode_table_start != candidate_sb.inode_table_start
+        || sb.inode_table_blocks != candidate_sb.inode_table_blocks
+        || sb.data_start != candidate_sb.data_start
+        || sb.data_blocks != candidate_sb.data_blocks
+        || sb.generation != candidate_sb.generation {
+        return Err(JournalError::InvalidTransaction);
+    }
+    let device_end = start_lba.checked_add(sb.total_blocks as u64).ok_or(JournalError::ArithmeticOverflow)?;
+    if device_end > device.capacity_sectors() { return Err(JournalError::InvalidVolume); }
+
+    let mut candidate = alloc::vec::Vec::from(mutated);
+    let candidate_fs = SimpleFs2Mut::parse(&mut candidate).map_err(|_| JournalError::InvalidTransaction)?;
+    let mut metadata_images: Vec<(u32, [u8; SECTOR_SIZE])> = Vec::new();
+    let mut data_sectors: Vec<u32> = Vec::new();
+
+    for lba in 1..sb.total_blocks {
+        let offset = (lba as usize).checked_mul(SECTOR_SIZE).ok_or(JournalError::ArithmeticOverflow)?;
+        let end = offset.checked_add(SECTOR_SIZE).ok_or(JournalError::ArithmeticOverflow)?;
+        if mounted.get(offset..end) == mutated.get(offset..end) { continue; }
+
+        let in_range = |start: u32, count: u32| lba >= start && lba - start < count;
+        if in_range(sb.journal_start, sb.journal_blocks) {
+            return Err(JournalError::ForbiddenTarget);
+        }
+        let is_metadata = in_range(sb.inode_bitmap_start, sb.inode_bitmap_blocks)
+            || in_range(sb.data_bitmap_start, sb.data_bitmap_blocks)
+            || in_range(sb.inode_table_start, sb.inode_table_blocks);
+        let mut is_directory_data = false;
+        if lba >= sb.data_start {
+            for index in 0..sb.inode_count {
+                if let Ok(inode) = candidate_fs.inode(index) {
+                    if inode.is_directory() && inode.block_count != 0 {
+                        let first = sb.data_start.checked_add(inode.first_block).ok_or(JournalError::ArithmeticOverflow)?;
+                        let end = first.checked_add(inode.block_count).ok_or(JournalError::ArithmeticOverflow)?;
+                        if lba >= first && lba < end {
+                            is_directory_data = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if is_metadata || is_directory_data {
+            if metadata_images.len() + 1 >= MAX_IMAGES {
+                return Err(JournalError::TooManyImages);
+            }
+            let mut image = [0u8; SECTOR_SIZE];
+            image.copy_from_slice(mutated.get(offset..end).ok_or(JournalError::InvalidVolume)?);
+            metadata_images.push((lba, image));
+        } else if lba >= sb.data_start {
+            data_sectors.push(lba);
+        } else {
+            return Err(JournalError::ForbiddenTarget);
+        }
+    }
+
+    // Validate the complete post-image before writing any ordinary file data.
+    if !metadata_images.is_empty() {
+        let next_generation = sb.generation.checked_add(1).ok_or(JournalError::ArithmeticOverflow)?;
+        let mut redo_images = metadata_images.clone();
+        redo_images.push((0, make_superblock_image(mounted, next_generation)?));
+        validate_image_targets(mounted, &sb, &redo_images)?;
+    }
+
+    for lba in data_sectors {
+        let offset = (lba as usize).checked_mul(SECTOR_SIZE).ok_or(JournalError::ArithmeticOverflow)?;
+        let end = offset.checked_add(SECTOR_SIZE).ok_or(JournalError::ArithmeticOverflow)?;
+        let mut sector = [0u8; SECTOR_SIZE];
+        sector.copy_from_slice(mutated.get(offset..end).ok_or(JournalError::InvalidVolume)?);
+        write(device, absolute_lba(start_lba, lba)?, &sector)?;
+    }
+
+    if metadata_images.is_empty() {
+        if !data_sectors.is_empty() { flush(device)?; }
+        mounted.copy_from_slice(mutated);
+        return Ok(sb.generation);
+    }
+
+    let generation = commit_redo(device, start_lba, mounted, &metadata_images)?;
+    let mut committed_superblock = [0u8; SECTOR_SIZE];
+    committed_superblock.copy_from_slice(&mounted[..SECTOR_SIZE]);
+    mounted.copy_from_slice(mutated);
+    mounted[..SECTOR_SIZE].copy_from_slice(&committed_superblock);
+    Ok(generation)
+}
+
+fn make_superblock_image(volume: &[u8], generation: u64) -> Result<[u8; SECTOR_SIZE], JournalError> {
+    let mut image = [0u8; SECTOR_SIZE];
+    image.copy_from_slice(volume.get(..SECTOR_SIZE).ok_or(JournalError::InvalidVolume)?);
+    put_u64(&mut image, 66, generation)?;
+    put_u32(&mut image, 74, 0)?;
+    let checksum = crc32(&image, Some((74, 78)));
+    put_u32(&mut image, 74, checksum)?;
+    Ok(image)
 }
 
 /// Replay a committed transaction before mounting SYSFS2. Repeating recovery
