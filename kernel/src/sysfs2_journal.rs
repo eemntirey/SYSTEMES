@@ -390,6 +390,7 @@ mod tests {
             Ok(())
         }
         fn write_sector(&mut self, lba: u64, data: &[u8; SECTOR_SIZE]) -> Result<(), BlockDeviceError> {
+            if self.fail_write_at == Some(self.writes + 1) { return Err(BlockDeviceError::Io); }
             let start = usize::try_from(lba).map_err(|_| BlockDeviceError::OutOfRange)?
                 .checked_mul(SECTOR_SIZE).ok_or(BlockDeviceError::OutOfRange)?;
             let end = start.checked_add(SECTOR_SIZE).ok_or(BlockDeviceError::OutOfRange)?;
