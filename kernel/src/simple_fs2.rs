@@ -111,7 +111,154 @@ impl<'a> SimpleFs2Mut<'a> {
         if !fs.bit_is_set(true, sb.root_inode)? { return Err(Sysfs2Error::InvalidInode); }
         let root = fs.inode(sb.root_inode)?;
         if !root.is_directory() { return Err(Sysfs2Error::InvalidInode); }
+        fs.validate_integrity()?;
         Ok(fs)
+    }
+
+    /// Validate the complete inode graph, allocation maps, names and extents.
+    /// This is deliberately allocation-free so it is usable by the no_std kernel.
+    fn validate_integrity(&self) -> Result<(), Sysfs2Error> {
+        let inode_capacity = self.superblock.inode_bitmap_blocks
+            .checked_mul((BLOCK_SIZE * 8) as u32).ok_or(Sysfs2Error::InvalidLayout)?;
+        for bit in self.superblock.inode_count..inode_capacity {
+            if !self.bit_is_set(true, bit)? { return Err(Sysfs2Error::InvalidInode); }
+        }
+        let data_capacity = self.superblock.data_bitmap_blocks
+            .checked_mul((BLOCK_SIZE * 8) as u32).ok_or(Sysfs2Error::InvalidLayout)?;
+        for bit in self.superblock.data_blocks..data_capacity {
+            if !self.bit_is_set(false, bit)? { return Err(Sysfs2Error::InvalidExtent); }
+        }
+
+        for index in 0..self.superblock.inode_count {
+            let allocated = self.bit_is_set(true, index)?;
+            let record = self.inode_record_offset(index)?;
+            let bytes = self.image.get(record..record + INODE_SIZE).ok_or(Sysfs2Error::TruncatedImage)?;
+            if !allocated {
+                if bytes.iter().any(|byte| *byte != 0) { return Err(Sysfs2Error::InvalidInode); }
+                continue;
+            }
+
+            let inode = self.inode(index)?;
+            let name = inode.name_str().ok_or(Sysfs2Error::InvalidName)?;
+            if name.is_empty() || name.as_bytes().iter().any(|byte| *byte == 0 || *byte == b'/')
+                || (index != self.superblock.root_inode && (name == "." || name == "..")) {
+                return Err(Sysfs2Error::InvalidName);
+            }
+            let name_len = name.len();
+            if inode.name[name_len..].iter().any(|byte| *byte != 0) {
+                return Err(Sysfs2Error::InvalidName);
+            }
+
+            // Every allocated extent must be fully marked and must not overlap
+            // any earlier live inode's extent.
+            let end = inode.first_block.checked_add(inode.block_count).ok_or(Sysfs2Error::InvalidExtent)?;
+            for block in inode.first_block..end {
+                if !self.bit_is_set(false, block)? { return Err(Sysfs2Error::InvalidExtent); }
+            }
+            for other_index in 0..index {
+                if !self.bit_is_set(true, other_index)? { continue; }
+                let other = self.inode(other_index)?;
+                let other_end = other.first_block.checked_add(other.block_count).ok_or(Sysfs2Error::InvalidExtent)?;
+                if inode.block_count != 0 && other.block_count != 0
+                    && inode.first_block < other_end && other.first_block < end {
+                    return Err(Sysfs2Error::InodeReferenced);
+                }
+            }
+
+            if inode.is_directory() {
+                let start = self.data_offset(inode.first_block)?;
+                for slot in 0..inode.size / 4 {
+                    let offset = start.checked_add(slot as usize * 4).ok_or(Sysfs2Error::InvalidExtent)?;
+                    let child_index = get_u32(self.image, offset).ok_or(Sysfs2Error::InvalidInode)?;
+                    if child_index >= self.superblock.inode_count
+                        || child_index == self.superblock.root_inode
+                        || child_index == index
+                        || !self.bit_is_set(true, child_index)? {
+                        return Err(Sysfs2Error::InvalidInode);
+                    }
+                    let child = self.inode(child_index)?;
+                    for previous in 0..slot {
+                        let previous_offset = start.checked_add(previous as usize * 4)
+                            .ok_or(Sysfs2Error::InvalidExtent)?;
+                        let previous_index = get_u32(self.image, previous_offset)
+                            .ok_or(Sysfs2Error::InvalidInode)?;
+                        let previous_child = self.inode(previous_index)?;
+                        if previous_child.name_str() == child.name_str() {
+                            return Err(Sysfs2Error::AlreadyExists);
+                        }
+                    }
+                }
+            }
+        }
+
+        // The data bitmap must describe exactly the union of live inode extents.
+        for block in 0..self.superblock.data_blocks {
+            let mut owned = false;
+            for index in 0..self.superblock.inode_count {
+                if !self.bit_is_set(true, index)? { continue; }
+                let inode = self.inode(index)?;
+                let end = inode.first_block.checked_add(inode.block_count).ok_or(Sysfs2Error::InvalidExtent)?;
+                if inode.block_count != 0 && block >= inode.first_block && block < end {
+                    owned = true;
+                    break;
+                }
+            }
+            if self.bit_is_set(false, block)? != owned { return Err(Sysfs2Error::InvalidExtent); }
+        }
+
+        // Every non-root inode has exactly one parent; root has none.
+        for target in 0..self.superblock.inode_count {
+            if !self.bit_is_set(true, target)? { continue; }
+            let mut references = 0u32;
+            for parent_index in 0..self.superblock.inode_count {
+                if !self.bit_is_set(true, parent_index)? { continue; }
+                let parent = self.inode(parent_index)?;
+                if !parent.is_directory() { continue; }
+                let start = self.data_offset(parent.first_block)?;
+                for slot in 0..parent.size / 4 {
+                    let offset = start.checked_add(slot as usize * 4).ok_or(Sysfs2Error::InvalidExtent)?;
+                    if get_u32(self.image, offset) == Some(target) {
+                        references = references.checked_add(1).ok_or(Sysfs2Error::InvalidInode)?;
+                    }
+                }
+            }
+            if target == self.superblock.root_inode {
+                if references != 0 { return Err(Sysfs2Error::InodeReferenced); }
+            } else if references != 1 {
+                return Err(Sysfs2Error::InodeReferenced);
+            }
+        }
+
+        // Unique parentage alone permits disconnected cycles. Follow each
+        // parent chain and require it to terminate at the root within N hops.
+        for target in 0..self.superblock.inode_count {
+            if target == self.superblock.root_inode || !self.bit_is_set(true, target)? { continue; }
+            let mut current = target;
+            let mut reached_root = false;
+            for _ in 0..self.superblock.inode_count {
+                let mut parent_of_current = None;
+                for parent_index in 0..self.superblock.inode_count {
+                    if !self.bit_is_set(true, parent_index)? { continue; }
+                    let parent = self.inode(parent_index)?;
+                    if !parent.is_directory() { continue; }
+                    let start = self.data_offset(parent.first_block)?;
+                    for slot in 0..parent.size / 4 {
+                        let offset = start.checked_add(slot as usize * 4).ok_or(Sysfs2Error::InvalidExtent)?;
+                        if get_u32(self.image, offset) == Some(current) {
+                            parent_of_current = Some(parent_index);
+                        }
+                    }
+                }
+                let parent = parent_of_current.ok_or(Sysfs2Error::InodeReferenced)?;
+                if parent == self.superblock.root_inode {
+                    reached_root = true;
+                    break;
+                }
+                current = parent;
+            }
+            if !reached_root { return Err(Sysfs2Error::InodeReferenced); }
+        }
+        Ok(())
     }
 
     pub fn inode(&self, index: u32) -> Result<Sysfs2Inode, Sysfs2Error> {
