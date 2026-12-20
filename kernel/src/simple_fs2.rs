@@ -1,0 +1,349 @@
+//! SYSFS2 versioned image validation and mutable allocation primitives.
+//!
+//! SYSFS1 remains handled by `simple_fs` and is never writable through this API.
+
+const BLOCK_SIZE: usize = 512;
+const INODE_SIZE: usize = 64;
+const NAME_SIZE: usize = 46;
+const DIRECTORY_FLAG: u16 = 1;
+const JOURNAL_BLOCKS: u32 = 10;
+const MAX_JOURNAL_IMAGES: usize = 8;
+const SUPERBLOCK_CHECKSUM_OFFSET: usize = 74;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Sysfs2Error {
+    BadMagic,
+    BadVersion,
+    BadChecksum,
+    InvalidLayout,
+    TruncatedImage,
+    InvalidInode,
+    InvalidExtent,
+    NoFreeInode,
+    NoContiguousExtent,
+    InvalidName,
+    NotADirectory,
+    IsDirectory,
+    NotFound,
+    AlreadyExists,
+    DirectoryFull,
+    FileTooLarge,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Sysfs2Superblock {
+    pub total_blocks: u32,
+    pub inode_count: u32,
+    pub root_inode: u32,
+    pub inode_bitmap_start: u32,
+    pub inode_bitmap_blocks: u32,
+    pub data_bitmap_start: u32,
+    pub data_bitmap_blocks: u32,
+    pub journal_start: u32,
+    pub inode_table_start: u32,
+    pub inode_table_blocks: u32,
+    pub data_start: u32,
+    pub data_blocks: u32,
+    pub generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Sysfs2Inode {
+    pub index: u32,
+    pub mode: u16,
+    pub size: u32,
+    pub first_block: u32,
+    pub block_count: u32,
+    pub name: [u8; NAME_SIZE],
+}
+
+impl Sysfs2Inode {
+    pub fn is_directory(&self) -> bool { self.mode & DIRECTORY_FLAG != 0 }
+
+    pub fn name_str(&self) -> Option<&str> {
+        let len = self.name.iter().position(|b| *b == 0).unwrap_or(NAME_SIZE);
+        core::str::from_utf8(&self.name[..len]).ok()
+    }
+}
+
+/// A validated in-memory SYSFS2 image. Mutations affect only this image; disk
+/// persistence and crash recovery are deliberately provided by the block layer.
+pub struct SimpleFs2Mut<'a> {
+    image: &'a mut [u8],
+    pub superblock: Sysfs2Superblock,
+}
+
+impl<'a> SimpleFs2Mut<'a> {
+    pub fn parse(image: &'a mut [u8]) -> Result<Self, Sysfs2Error> {
+        if image.len() < BLOCK_SIZE { return Err(Sysfs2Error::TruncatedImage); }
+        if image.get(0..6) != Some(b"SYSFS2".as_slice()) { return Err(Sysfs2Error::BadMagic); }
+        if get_u32(image, 6) != Some(2) || get_u32(image, 10) != Some(BLOCK_SIZE as u32) {
+            return Err(Sysfs2Error::BadVersion);
+        }
+        if crc32_sector(&image[..BLOCK_SIZE], Some(SUPERBLOCK_CHECKSUM_OFFSET))
+            != get_u32(image, SUPERBLOCK_CHECKSUM_OFFSET).ok_or(Sysfs2Error::TruncatedImage)? {
+            return Err(Sysfs2Error::BadChecksum);
+        }
+        let sb = Sysfs2Superblock {
+            total_blocks: get_u32(image, 14).ok_or(Sysfs2Error::TruncatedImage)?,
+            inode_count: get_u32(image, 18).ok_or(Sysfs2Error::TruncatedImage)?,
+            root_inode: get_u32(image, 22).ok_or(Sysfs2Error::TruncatedImage)?,
+            inode_bitmap_start: get_u32(image, 26).ok_or(Sysfs2Error::TruncatedImage)?,
+            inode_bitmap_blocks: get_u32(image, 30).ok_or(Sysfs2Error::TruncatedImage)?,
+            data_bitmap_start: get_u32(image, 34).ok_or(Sysfs2Error::TruncatedImage)?,
+            data_bitmap_blocks: get_u32(image, 38).ok_or(Sysfs2Error::TruncatedImage)?,
+            journal_start: get_u32(image, 42).ok_or(Sysfs2Error::TruncatedImage)?,
+            inode_table_start: get_u32(image, 50).ok_or(Sysfs2Error::TruncatedImage)?,
+            inode_table_blocks: get_u32(image, 54).ok_or(Sysfs2Error::TruncatedImage)?,
+            data_start: get_u32(image, 58).ok_or(Sysfs2Error::TruncatedImage)?,
+            data_blocks: get_u32(image, 62).ok_or(Sysfs2Error::TruncatedImage)?,
+            generation: get_u64(image, 66).ok_or(Sysfs2Error::TruncatedImage)?,
+        };
+        validate_layout(&sb)?;
+        let required = usize::try_from(sb.total_blocks).ok()
+            .and_then(|n| n.checked_mul(BLOCK_SIZE)).ok_or(Sysfs2Error::InvalidLayout)?;
+        if image.len() != required { return Err(Sysfs2Error::TruncatedImage); }
+        let mut fs = Self { image, superblock: sb };
+        if !fs.bit_is_set(true, sb.root_inode)? { return Err(Sysfs2Error::InvalidInode); }
+        let root = fs.inode(sb.root_inode)?;
+        if !root.is_directory() { return Err(Sysfs2Error::InvalidInode); }
+        Ok(fs)
+    }
+
+    pub fn inode(&self, index: u32) -> Result<Sysfs2Inode, Sysfs2Error> {
+        if index >= self.superblock.inode_count || !self.bit_is_set(false, index)? {
+            return Err(Sysfs2Error::NotFound);
+        }
+        let offset = (self.superblock.inode_table_start as usize).checked_mul(BLOCK_SIZE)
+            .and_then(|v| v.checked_add(index as usize * INODE_SIZE)).ok_or(Sysfs2Error::InvalidLayout)?;
+        let record = self.image.get(offset..offset + INODE_SIZE).ok_or(Sysfs2Error::TruncatedImage)?;
+        let mode = get_u16(record, 0).ok_or(Sysfs2Error::InvalidInode)?;
+        let size = get_u32(record, 2).ok_or(Sysfs2Error::InvalidInode)?;
+        let first_block = get_u32(record, 6).ok_or(Sysfs2Error::InvalidInode)?;
+        let block_count = get_u32(record, 10).ok_or(Sysfs2Error::InvalidInode)?;
+        if mode & !DIRECTORY_FLAG != 0 { return Err(Sysfs2Error::InvalidInode); }
+        let name: [u8; NAME_SIZE] = record[14..60].try_into().map_err(|_| Sysfs2Error::InvalidInode)?;
+        let inode = Sysfs2Inode { index, mode, size, first_block, block_count, name };
+        let needed = size.checked_add(511).ok_or(Sysfs2Error::InvalidInode)? / 512;
+        if needed > block_count || first_block.checked_add(block_count).filter(|end| *end <= self.superblock.data_blocks).is_none() {
+            return Err(Sysfs2Error::InvalidExtent);
+        }
+        if inode.is_directory() && size % 4 != 0 { return Err(Sysfs2Error::InvalidInode); }
+        Ok(inode)
+    }
+
+    pub fn allocate_inode(&mut self) -> Result<u32, Sysfs2Error> {
+        for index in 0..self.superblock.inode_count {
+            if !self.bit_is_set(true, index)? {
+                self.set_bit(true, index, true)?;
+                return Ok(index);
+            }
+        }
+        Err(Sysfs2Error::NoFreeInode)
+    }
+
+    /// Reserve a first-fit contiguous data extent. A zero-block request returns
+    /// (0, 0) and does not reserve block zero.
+    pub fn allocate_extent(&mut self, blocks: u32) -> Result<(u32, u32), Sysfs2Error> {
+        if blocks == 0 { return Ok((0, 0)); }
+        if blocks > self.superblock.data_blocks { return Err(Sysfs2Error::NoContiguousExtent); }
+        let mut run_start = 0;
+        let mut run_len = 0;
+        for index in 0..self.superblock.data_blocks {
+            if !self.bit_is_set(false, index)? {
+                if run_len == 0 { run_start = index; }
+                run_len += 1;
+                if run_len == blocks {
+                    for block in run_start..run_start + blocks { self.set_bit(false, block, true)?; }
+                    return Ok((run_start, blocks));
+                }
+            } else { run_len = 0; }
+        }
+        Err(Sysfs2Error::NoContiguousExtent)
+    }
+
+    pub fn read_file_at(&self, inode: &Sysfs2Inode, offset: usize, out: &mut [u8]) -> Result<usize, Sysfs2Error> {
+        if inode.is_directory() { return Err(Sysfs2Error::IsDirectory); }
+        let start = offset.min(inode.size as usize);
+        let count = out.len().min(inode.size as usize - start);
+        let base = self.data_offset(inode.first_block)?;
+        let begin = base.checked_add(start).ok_or(Sysfs2Error::InvalidExtent)?;
+        let end = begin.checked_add(count).ok_or(Sysfs2Error::InvalidExtent)?;
+        out[..count].copy_from_slice(self.image.get(begin..end).ok_or(Sysfs2Error::InvalidExtent)?);
+        Ok(count)
+    }
+
+    pub fn write_file_at(&mut self, inode_index: u32, offset: usize, bytes: &[u8]) -> Result<usize, Sysfs2Error> {
+        let inode = self.inode(inode_index)?;
+        if inode.is_directory() { return Err(Sysfs2Error::IsDirectory); }
+        let end = offset.checked_add(bytes.len()).ok_or(Sysfs2Error::FileTooLarge)?;
+        if end > u32::MAX as usize { return Err(Sysfs2Error::FileTooLarge); }
+        let required = (end as u32).checked_add(511).ok_or(Sysfs2Error::FileTooLarge)? / 512;
+        if required > inode.block_count { return Err(Sysfs2Error::NoContiguousExtent); }
+        let start = self.data_offset(inode.first_block)?.checked_add(offset).ok_or(Sysfs2Error::InvalidExtent)?;
+        let finish = start.checked_add(bytes.len()).ok_or(Sysfs2Error::InvalidExtent)?;
+        self.image.get_mut(start..finish).ok_or(Sysfs2Error::InvalidExtent)?.copy_from_slice(bytes);
+        if end > inode.size as usize {
+            let record = self.inode_record_offset(inode_index)?;
+            put_u32(self.image, record + 2, end as u32)?;
+        }
+        Ok(bytes.len())
+    }
+
+    pub fn truncate_file(&mut self, inode_index: u32, size: u32) -> Result<(), Sysfs2Error> {
+        let inode = self.inode(inode_index)?;
+        if inode.is_directory() { return Err(Sysfs2Error::IsDirectory); }
+        let needed = size.checked_add(511).ok_or(Sysfs2Error::FileTooLarge)? / 512;
+        if needed > inode.block_count { return Err(Sysfs2Error::NoContiguousExtent); }
+        let record = self.inode_record_offset(inode_index)?;
+        put_u32(self.image, record + 2, size)
+    }
+
+    fn inode_record_offset(&self, index: u32) -> Result<usize, Sysfs2Error> {
+        (self.superblock.inode_table_start as usize).checked_mul(BLOCK_SIZE)
+            .and_then(|v| v.checked_add(index as usize * INODE_SIZE)).ok_or(Sysfs2Error::InvalidLayout)
+    }
+    fn data_offset(&self, block: u32) -> Result<usize, Sysfs2Error> {
+        if block > self.superblock.data_blocks { return Err(Sysfs2Error::InvalidExtent); }
+        (self.superblock.data_start as usize).checked_mul(BLOCK_SIZE)
+            .and_then(|v| v.checked_add(block as usize * BLOCK_SIZE)).ok_or(Sysfs2Error::InvalidExtent)
+    }
+    fn bit_is_set(&self, inode: bool, index: u32) -> Result<bool, Sysfs2Error> {
+        let (start, count, limit) = if inode {
+            (self.superblock.inode_bitmap_start, self.superblock.inode_bitmap_blocks, self.superblock.inode_count)
+        } else {
+            (self.superblock.data_bitmap_start, self.superblock.data_bitmap_blocks, self.superblock.data_blocks)
+        };
+        if index >= limit { return Err(Sysfs2Error::InvalidLayout); }
+        let byte = index as usize / 8;
+        let offset = (start as usize).checked_mul(BLOCK_SIZE).and_then(|v| v.checked_add(byte)).ok_or(Sysfs2Error::InvalidLayout)?;
+        if byte >= count as usize * BLOCK_SIZE { return Err(Sysfs2Error::InvalidLayout); }
+        Ok(self.image.get(offset).ok_or(Sysfs2Error::TruncatedImage)? & (1 << (index % 8)) != 0)
+    }
+    fn set_bit(&mut self, inode: bool, index: u32, value: bool) -> Result<(), Sysfs2Error> {
+        let (start, count, limit) = if inode {
+            (self.superblock.inode_bitmap_start, self.superblock.inode_bitmap_blocks, self.superblock.inode_count)
+        } else {
+            (self.superblock.data_bitmap_start, self.superblock.data_bitmap_blocks, self.superblock.data_blocks)
+        };
+        if index >= limit { return Err(Sysfs2Error::InvalidLayout); }
+        let byte = index as usize / 8;
+        if byte >= count as usize * BLOCK_SIZE { return Err(Sysfs2Error::InvalidLayout); }
+        let offset = (start as usize).checked_mul(BLOCK_SIZE).and_then(|v| v.checked_add(byte)).ok_or(Sysfs2Error::InvalidLayout)?;
+        let mask = 1u8 << (index % 8);
+        let target = self.image.get_mut(offset).ok_or(Sysfs2Error::TruncatedImage)?;
+        if value { *target |= mask; } else { *target &= !mask; }
+        Ok(())
+    }
+}
+
+fn validate_layout(sb: &Sysfs2Superblock) -> Result<(), Sysfs2Error> {
+    let ceil = |n: u32, per: u32| n.checked_add(per - 1).map(|v| v / per).ok_or(Sysfs2Error::InvalidLayout);
+    if sb.total_blocks == 0 || sb.inode_count == 0 || sb.root_inode >= sb.inode_count || sb.journal_blocks() != JOURNAL_BLOCKS {
+        return Err(Sysfs2Error::InvalidLayout);
+    }
+    if sb.inode_bitmap_blocks < ceil(sb.inode_count, 4096)?
+        || sb.data_bitmap_blocks < ceil(sb.data_blocks, 4096)?
+        || sb.inode_table_blocks < ceil(sb.inode_count.checked_mul(64).ok_or(Sysfs2Error::InvalidLayout)?, 512)? {
+        return Err(Sysfs2Error::InvalidLayout);
+    }
+    let expected_data_bitmap = sb.inode_bitmap_start.checked_add(sb.inode_bitmap_blocks).ok_or(Sysfs2Error::InvalidLayout)?;
+    let expected_journal = sb.data_bitmap_start.checked_add(sb.data_bitmap_blocks).ok_or(Sysfs2Error::InvalidLayout)?;
+    let expected_table = sb.journal_start.checked_add(JOURNAL_BLOCKS).ok_or(Sysfs2Error::InvalidLayout)?;
+    let expected_data = sb.inode_table_start.checked_add(sb.inode_table_blocks).ok_or(Sysfs2Error::InvalidLayout)?;
+    let end_data = sb.data_start.checked_add(sb.data_blocks).ok_or(Sysfs2Error::InvalidLayout)?;
+    if sb.inode_bitmap_start != 1 || sb.data_bitmap_start != expected_data_bitmap
+        || sb.journal_start != expected_journal || sb.inode_table_start != expected_table
+        || sb.data_start != expected_data || end_data != sb.total_blocks {
+        return Err(Sysfs2Error::InvalidLayout);
+    }
+    Ok(())
+}
+impl Sysfs2Superblock { fn journal_blocks(&self) -> u32 { JOURNAL_BLOCKS } }
+
+fn get_u16(b: &[u8], o: usize) -> Option<u16> { Some(u16::from_le_bytes(b.get(o..o+2)?.try_into().ok()?)) }
+fn get_u32(b: &[u8], o: usize) -> Option<u32> { Some(u32::from_le_bytes(b.get(o..o+4)?.try_into().ok()?)) }
+fn get_u64(b: &[u8], o: usize) -> Option<u64> { Some(u64::from_le_bytes(b.get(o..o+8)?.try_into().ok()?)) }
+fn put_u32(b: &mut [u8], o: usize, v: u32) -> Result<(), Sysfs2Error> {
+    b.get_mut(o..o+4).ok_or(Sysfs2Error::TruncatedImage)?.copy_from_slice(&v.to_le_bytes()); Ok(())
+}
+fn crc32_sector(data: &[u8], zero_range_start: Option<usize>) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for (i, byte) in data.iter().enumerate() {
+        let value = if zero_range_start.is_some_and(|s| i >= s && i < s + 4) { 0 } else { *byte };
+        crc ^= value as u32;
+        for _ in 0..8 { crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 }; }
+    }
+    !crc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::vec;
+
+    fn image(inodes: u32, blocks: u32) -> Vec<u8> {
+        let ib = (inodes + 4095) / 4096;
+        let db = (blocks + 4095) / 4096;
+        let it = (inodes * 64 + 511) / 512;
+        let ibs = 1;
+        let dbs = ibs + ib;
+        let js = dbs + db;
+        let its = js + JOURNAL_BLOCKS;
+        let ds = its + it;
+        let total = ds + blocks;
+        let mut v = vec![0u8; total as usize * 512];
+        v[0..6].copy_from_slice(b"SYSFS2");
+        put_u32(&mut v, 6, 2).unwrap(); put_u32(&mut v, 10, 512).unwrap();
+        put_u32(&mut v, 14, total).unwrap(); put_u32(&mut v, 18, inodes).unwrap();
+        put_u32(&mut v, 22, 0).unwrap(); put_u32(&mut v, 26, ibs).unwrap();
+        put_u32(&mut v, 30, ib).unwrap(); put_u32(&mut v, 34, dbs).unwrap();
+        put_u32(&mut v, 38, db).unwrap(); put_u32(&mut v, 42, js).unwrap();
+        put_u32(&mut v, 46, JOURNAL_BLOCKS).unwrap(); put_u32(&mut v, 50, its).unwrap();
+        put_u32(&mut v, 54, it).unwrap(); put_u32(&mut v, 58, ds).unwrap();
+        put_u32(&mut v, 62, blocks).unwrap();
+        v[ibs as usize * 512] = 1;
+        let root = its as usize * 512;
+        put_u16(&mut v, root, DIRECTORY_FLAG).unwrap();
+        v[root + 14..root + 18].copy_from_slice(b"root");
+        let crc = crc32_sector(&v[..512], Some(SUPERBLOCK_CHECKSUM_OFFSET));
+        put_u32(&mut v, SUPERBLOCK_CHECKSUM_OFFSET, crc).unwrap();
+        v
+    }
+
+    fn put_u16(b: &mut [u8], o: usize, v: u16) -> Result<(), Sysfs2Error> {
+        b.get_mut(o..o+2).ok_or(Sysfs2Error::TruncatedImage)?.copy_from_slice(&v.to_le_bytes()); Ok(())
+    }
+
+    #[test]
+    fn validates_exact_layout_and_root_inode() {
+        let mut bytes = image(8, 16);
+        let fs = SimpleFs2Mut::parse(&mut bytes).unwrap();
+        assert_eq!(fs.superblock.inode_count, 8);
+        assert!(fs.inode(0).unwrap().is_directory());
+    }
+
+    #[test]
+    fn rejects_corrupt_superblock_checksum() {
+        let mut bytes = image(8, 16);
+        bytes[100] ^= 1;
+        assert_eq!(SimpleFs2Mut::parse(&mut bytes).err(), Some(Sysfs2Error::BadChecksum));
+    }
+
+    #[test]
+    fn allocates_unique_inode_and_contiguous_extents() {
+        let mut bytes = image(8, 16);
+        let mut fs = SimpleFs2Mut::parse(&mut bytes).unwrap();
+        assert_eq!(fs.allocate_inode(), Ok(1));
+        assert_eq!(fs.allocate_extent(3), Ok((0, 3)));
+        assert_eq!(fs.allocate_extent(2), Ok((3, 2)));
+    }
+
+    #[test]
+    fn rejects_non_contiguous_exhaustion_without_partial_allocation() {
+        let mut bytes = image(4, 4);
+        let mut fs = SimpleFs2Mut::parse(&mut bytes).unwrap();
+        assert_eq!(fs.allocate_extent(5), Err(Sysfs2Error::NoContiguousExtent));
+        assert_eq!(fs.allocate_extent(4), Ok((0, 4)));
+    }
+}
