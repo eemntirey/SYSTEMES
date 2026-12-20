@@ -7,7 +7,6 @@ use crate::{
     console::debug_write,
     uaccess::is_user_range,
     file_descriptors::{FileTableError, ProcessFileTable},
-    sync::SpinLock,
     vfs::VfsError,
 };
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -36,7 +35,6 @@ pub const ERROR_IS_DIRECTORY: u64 = (-21i64) as u64;
 pub const ERROR_BUFFER_TOO_SMALL: u64 = (-75i64) as u64;
 const MAX_OPEN_PATH: usize = 255;
 const FILE_READ_CHUNK: usize = 512;
-static PROCESS_FILES: SpinLock<ProcessFileTable> = SpinLock::new(ProcessFileTable::new());
 pub(crate) const SYS_EXIT_DISPATCHED: u64 = u64::MAX;
 const USER_FLAGS_MASK: u64 = 0xAD5;
 
@@ -96,6 +94,14 @@ fn map_file_table_error(error: FileTableError) -> u64 {
     }
 }
 
+/// Pin the scheduler-owned Ring 3 process before touching its descriptor table.
+fn with_current_process_file_table<R>(
+    f: impl FnOnce(&mut ProcessFileTable) -> R,
+) -> Result<R, u64> {
+    let (_, pin) = crate::process::pin_current_ring3_process().ok_or(ERROR_BAD_FD)?;
+    Ok(pin.with_file_table(f))
+}
+
 /// Copy a bounded user path before parsing it; no user pointer escapes this function.
 fn open_user_file(user_path: u64, path_len: u64) -> u64 {
     if path_len == 0 {
@@ -130,11 +136,15 @@ fn open_user_file(user_path: u64, path_len: u64) -> u64 {
         Some(Err(error)) => return map_vfs_error(error),
         None => return ERROR_NO_DEVICE,
     };
-    match PROCESS_FILES.lock().insert(handle) {
-        Ok(descriptor) => descriptor as u64,
-        Err(error) => {
+    match with_current_process_file_table(|table| table.insert(handle)) {
+        Ok(Ok(descriptor)) => descriptor as u64,
+        Ok(Err(error)) => {
             let _ = crate::rootfs::with_root(|vfs| vfs.close(handle));
             map_file_table_error(error)
+        }
+        Err(error) => {
+            let _ = crate::rootfs::with_root(|vfs| vfs.close(handle));
+            error
         }
     }
 }
@@ -167,44 +177,9 @@ fn copy_user_c_path(user_path: u64) -> Result<([u8; MAX_OPEN_PATH], usize), u64>
     Err(ERROR_NAME_TOO_LONG)
 }
 
-/// SYS_READDIR accepts either an open directory descriptor or a NUL-terminated user path.
-fn read_user_directory(argument: u64, user_buffer: u64, length: u64) -> u64 {
-    if length != 0 {
-        if !is_user_range(user_buffer, length) {
-            return ERROR_BAD_ADDRESS;
-        }
-        // SAFETY: The output range is canonical and bounded before inspecting page mappings.
-        if !unsafe { user_range_is_mapped(user_buffer, length, true) } {
-            return ERROR_BAD_ADDRESS;
-        }
-    }
-
-    let path_mode = argument >= crate::address_space::USER_BASE;
-    let (handle, temporary) = if path_mode {
-        let (path_bytes, path_len) = match copy_user_c_path(argument) {
-            Ok(path) => path,
-            Err(error) => return error,
-        };
-        let path = match validate_open_path(&path_bytes[..path_len]) {
-            Ok(path) => path,
-            Err(error) => return error,
-        };
-        match crate::rootfs::with_root(|vfs| vfs.open(path)) {
-            Some(Ok(handle)) => (handle, true),
-            Some(Err(error)) => return map_vfs_error(error),
-            None => return ERROR_NO_DEVICE,
-        }
-    } else {
-        let descriptor = match u32::try_from(argument) {
-            Ok(descriptor) if descriptor >= crate::file_descriptors::FIRST_FILE_DESCRIPTOR => descriptor,
-            _ => return ERROR_BAD_FD,
-        };
-        match PROCESS_FILES.lock().get(descriptor) {
-            Ok(handle) => (handle, false),
-            Err(error) => return map_file_table_error(error),
-        }
-    };
-
+/// Read directory entries while retaining the descriptor-table lock when the
+/// caller supplied a process-owned descriptor.
+fn read_directory_from_handle(handle: crate::vfs::FileHandle, user_buffer: u64, length: u64) -> u64 {
     let mut total = 0u64;
     let mut error = None;
     let mut chunk = [0u8; FILE_READ_CHUNK];
@@ -214,21 +189,15 @@ fn read_user_directory(argument: u64, user_buffer: u64, length: u64) -> u64 {
             Some(Ok(count)) => count,
             Some(Err(VfsError::BufferTooSmall)) if total != 0 => break,
             Some(Err(vfs_error)) => {
-                if total == 0 {
-                    error = Some(map_vfs_error(vfs_error));
-                }
+                if total == 0 { error = Some(map_vfs_error(vfs_error)); }
                 break;
             }
             None => {
-                if total == 0 {
-                    error = Some(ERROR_NO_DEVICE);
-                }
+                if total == 0 { error = Some(ERROR_NO_DEVICE); }
                 break;
             }
         };
-        if count == 0 {
-            break;
-        }
+        if count == 0 { break; }
         if count > chunk_len {
             error = Some(ERROR_IO);
             break;
@@ -237,25 +206,59 @@ fn read_user_directory(argument: u64, user_buffer: u64, length: u64) -> u64 {
             let _guard = crate::uaccess::UserAccessGuard::new();
             for (index, byte) in chunk[..count].iter().copied().enumerate() {
                 // SAFETY: The entire user destination was validated and mapped above.
-                unsafe {
-                    core::ptr::write_volatile((user_buffer + total + index as u64) as *mut u8, byte);
-                }
+                unsafe { core::ptr::write_volatile((user_buffer + total + index as u64) as *mut u8, byte); }
             }
         }
         total += count as u64;
     }
+    error.unwrap_or(total)
+}
 
-    if temporary {
+/// SYS_READDIR accepts either an open directory descriptor or a NUL-terminated user path.
+fn read_user_directory(argument: u64, user_buffer: u64, length: u64) -> u64 {
+    if length != 0 {
+        if !is_user_range(user_buffer, length) { return ERROR_BAD_ADDRESS; }
+        // SAFETY: The output range is canonical and bounded before inspecting page mappings.
+        if !unsafe { user_range_is_mapped(user_buffer, length, true) } { return ERROR_BAD_ADDRESS; }
+    }
+
+    if argument >= crate::address_space::USER_BASE {
+        let (path_bytes, path_len) = match copy_user_c_path(argument) {
+            Ok(path) => path,
+            Err(error) => return error,
+        };
+        let path = match validate_open_path(&path_bytes[..path_len]) {
+            Ok(path) => path,
+            Err(error) => return error,
+        };
+        let handle = match crate::rootfs::with_root(|vfs| vfs.open(path)) {
+            Some(Ok(handle)) => handle,
+            Some(Err(error)) => return map_vfs_error(error),
+            None => return ERROR_NO_DEVICE,
+        };
+        let result = read_directory_from_handle(handle, user_buffer, length);
         let close_result = crate::rootfs::with_root(|vfs| vfs.close(handle));
-        if total == 0 && error.is_none() {
-            if let Some(Err(close_error)) = close_result {
-                error = Some(map_vfs_error(close_error));
-            } else if close_result.is_none() {
-                error = Some(ERROR_NO_DEVICE);
-            }
+        if result == 0 {
+            if let Some(Err(error)) = close_result { return map_vfs_error(error); }
+            if close_result.is_none() { return ERROR_NO_DEVICE; }
+        }
+        result
+    } else {
+        let descriptor = match u32::try_from(argument) {
+            Ok(descriptor) if descriptor >= crate::file_descriptors::FIRST_FILE_DESCRIPTOR => descriptor,
+            _ => return ERROR_BAD_FD,
+        };
+        match with_current_process_file_table(|table| {
+            let handle = match table.get(descriptor) {
+                Ok(handle) => handle,
+                Err(error) => return map_file_table_error(error),
+            };
+            read_directory_from_handle(handle, user_buffer, length)
+        }) {
+            Ok(result) => result,
+            Err(error) => error,
         }
     }
-    error.unwrap_or(total)
 }
 
 fn close_user_file(descriptor: u64) -> u64 {
@@ -263,17 +266,22 @@ fn close_user_file(descriptor: u64) -> u64 {
         Ok(descriptor) if descriptor >= crate::file_descriptors::FIRST_FILE_DESCRIPTOR => descriptor,
         _ => return ERROR_BAD_FD,
     };
-    let handle = match PROCESS_FILES.lock().get(descriptor) {
-        Ok(handle) => handle,
-        Err(error) => return map_file_table_error(error),
-    };
-    match crate::rootfs::with_root(|vfs| vfs.close(handle)) {
-        Some(Ok(())) => {
-            let _ = PROCESS_FILES.lock().remove(descriptor);
-            0
+    match with_current_process_file_table(|table| {
+        let handle = match table.get(descriptor) {
+            Ok(handle) => handle,
+            Err(error) => return map_file_table_error(error),
+        };
+        match crate::rootfs::with_root(|vfs| vfs.close(handle)) {
+            Some(Ok(())) => match table.remove(descriptor) {
+                Ok(_) => 0,
+                Err(error) => map_file_table_error(error),
+            },
+            Some(Err(error)) => map_vfs_error(error),
+            None => ERROR_NO_DEVICE,
         }
-        Some(Err(error)) => map_vfs_error(error),
-        None => ERROR_NO_DEVICE,
+    }) {
+        Ok(result) => result,
+        Err(error) => error,
     }
 }
 
@@ -283,65 +291,45 @@ fn read_user_file(descriptor: u64, user_buffer: u64, length: u64) -> u64 {
         Ok(descriptor) if descriptor >= crate::file_descriptors::FIRST_FILE_DESCRIPTOR => descriptor,
         _ => return ERROR_BAD_FD,
     };
-    if length == 0 {
-        return match PROCESS_FILES.lock().get(descriptor) {
-            Ok(_) => 0,
-            Err(error) => map_file_table_error(error),
-        };
+    if length != 0 {
+        if !is_user_range(user_buffer, length) { return ERROR_BAD_ADDRESS; }
+        // SAFETY: The user range is canonical and bounded; this only inspects current page-table mappings.
+        if !unsafe { user_range_is_mapped(user_buffer, length, true) } { return ERROR_BAD_ADDRESS; }
     }
-    if !is_user_range(user_buffer, length) {
-        return ERROR_BAD_ADDRESS;
-    }
-    // SAFETY: The user range is canonical and bounded; this only inspects current page-table mappings.
-    if !unsafe { user_range_is_mapped(user_buffer, length, true) } {
-        return ERROR_BAD_ADDRESS;
-    }
-    let handle = match PROCESS_FILES.lock().get(descriptor) {
-        Ok(handle) => handle,
-        Err(error) => return map_file_table_error(error),
-    };
 
-    let mut total = 0u64;
-    let mut chunk = [0u8; FILE_READ_CHUNK];
-    while total < length {
-        let chunk_len = core::cmp::min(length - total, FILE_READ_CHUNK as u64) as usize;
-        let count = match crate::rootfs::with_root(|vfs| vfs.read(handle, &mut chunk[..chunk_len])) {
-            Some(Ok(count)) => count,
-            Some(Err(error)) => return if total == 0 { map_vfs_error(error) } else { total },
-            None => return if total == 0 { ERROR_NO_DEVICE } else { total },
+    match with_current_process_file_table(|table| {
+        let handle = match table.get(descriptor) {
+            Ok(handle) => handle,
+            Err(error) => return map_file_table_error(error),
         };
-        if count == 0 {
-            break;
-        }
-        {
-            let _guard = crate::uaccess::UserAccessGuard::new();
-            for (index, byte) in chunk[..count].iter().copied().enumerate() {
-                // SAFETY: The entire destination range was validated and mapped above.
-                unsafe {
-                    core::ptr::write_volatile((user_buffer + total + index as u64) as *mut u8, byte);
+        if length == 0 { return 0; }
+
+        let mut total = 0u64;
+        let mut chunk = [0u8; FILE_READ_CHUNK];
+        while total < length {
+            let chunk_len = core::cmp::min(length - total, FILE_READ_CHUNK as u64) as usize;
+            let count = match crate::rootfs::with_root(|vfs| vfs.read(handle, &mut chunk[..chunk_len])) {
+                Some(Ok(count)) => count,
+                Some(Err(error)) => return if total == 0 { map_vfs_error(error) } else { total },
+                None => return if total == 0 { ERROR_NO_DEVICE } else { total },
+            };
+            if count == 0 { break; }
+            if count > chunk_len { return if total == 0 { ERROR_IO } else { total }; }
+            {
+                let _guard = crate::uaccess::UserAccessGuard::new();
+                for (index, byte) in chunk[..count].iter().copied().enumerate() {
+                    // SAFETY: The entire user destination was validated and mapped above.
+                    unsafe { core::ptr::write_volatile((user_buffer + total + index as u64) as *mut u8, byte); }
                 }
             }
+            total += count as u64;
+            if count < chunk_len { break; }
         }
-        total += count as u64;
-        if count < chunk_len {
-            break;
-        }
+        total
+    }) {
+        Ok(result) => result,
+        Err(error) => error,
     }
-    total
-}
-
-/// Release every VFS handle owned by the exiting user process.
-fn close_process_files() {
-    let handles = PROCESS_FILES.lock().take_all();
-    let _ = crate::rootfs::with_root(|vfs| {
-        for handle in handles.iter().flatten().copied() {
-            let _ = vfs.close(handle);
-        }
-    });
-}
-
-pub fn reset_process_file_table() {
-    PROCESS_FILES.lock().reset();
 }
 
 #[repr(C)]
@@ -403,7 +391,7 @@ pub(crate) extern "C" fn systemes_syscall_dispatch(frame: *mut SyscallFrame) -> 
             result
         },
         SYS_EXIT => {
-            close_process_files();
+            // The final-thread deferred reaper closes the process-owned table.
             crate::interrupts::set_user_exit_status(frame.rdi);
             SYS_EXIT_DISPATCHED
         }
@@ -431,7 +419,8 @@ pub(crate) extern "C" fn systemes_syscall_dispatch(frame: *mut SyscallFrame) -> 
                     }
                     #[cfg(feature = "qemu-user-shell-test")]
                     if written != 0 && !USER_SHELL_WRITE_SEEN.swap(true, Ordering::Relaxed) {
-                        unsafe { debug_write(b"SYSTEMES_TEST: user SYS_WRITE succeeded\r\n") };
+                        unsafe { debug_write(b"SYSTEMES_TEST: user shell address space activated\r\n"); }
+                        unsafe { debug_write(b"SYSTEMES_TEST: user SYS_WRITE succeeded\r\n"); }
                     }
                     written
                 }

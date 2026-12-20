@@ -5,7 +5,7 @@ extern crate alloc;
 
 use core::arch::asm;
 use core::panic::PanicInfo;
-use systemes_kernel::{address_space::{write_cr3, AddressSpace, UserPagePermissions, USER_BASE}, console::{debug_write, encode_decimal}, interrupts::enter_user_mode, elf_loader::load_elf, memory::PhysicalFrameAllocator, paging::{MemoryRegion, PagePermissions, IDENTITY_MAP_BYTES}, rootfs::{self, RootFsError}, serial, shell_elf::SHELL_ELF, BootInfo, BOOT_INFO_MAGIC, BOOT_INFO_VERSION};
+use systemes_kernel::{address_space::{AddressSpace, UserPagePermissions, USER_BASE}, console::{debug_write, encode_decimal}, elf_loader::load_elf, memory::PhysicalFrameAllocator, paging::{MemoryRegion, PagePermissions, IDENTITY_MAP_BYTES}, rootfs::{self, RootFsError}, serial, shell_elf::SHELL_ELF, BootInfo, BOOT_INFO_MAGIC, BOOT_INFO_VERSION};
 
 /// The normal boot (no qemu-* feature) and the dedicated user-shell test both
 /// hand control to the userland shell. Kernel-only test configurations stay in
@@ -64,7 +64,7 @@ fn qemu_debug_exit(code: u32) -> ! {
     // Do not let a local APIC tick preempt the final test/exit sequence.
     unsafe { asm!("cli", options(nomem, nostack)); }
     #[cfg(feature = "qemu-ring3-task-test")]
-    unsafe { debug_write(b"SYSTEMES_TEST: Ring 3 test requested QEMU debug-exit\\r\\n"); }
+    unsafe { debug_write(b"SYSTEMES_TEST: Ring 3 test requested QEMU debug-exit\r\n"); }
     // QEMU isa-debug-exit maps the value to (code << 1) | 1 and requests VM termination.
     // The I/O instruction may retire before QEMU stops the vCPU, so never execute
     // diagnostic code after it: park the CPU until the host terminates the VM.
@@ -1417,6 +1417,15 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
     // disk is reported and the boot continues without a root filesystem.
     report_root_filesystem(&mut frame_allocator);
     #[cfg(feature = "qemu-user-fs-test")]
+    if systemes_kernel::scheduler::current_task_id().is_none() {
+        if systemes_kernel::scheduler::initialize_cpu(bsp_cpu_index, &[]).is_err() {
+            unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: scheduler reinitialization for user FS process failed\r\n"); }
+            halt();
+        }
+        systemes_kernel::scheduler::enable_preemption();
+        unsafe { debug_write(b"SYSTEMES: BSP scheduler reinitialized for process-backed FS test\r\n"); }
+    }
+    #[cfg(feature = "qemu-user-fs-test")]
     if let Err(message) = user_fs_test::run(&mut frame_allocator, page_table_root) {
         // SAFETY: The debug console is initialized and the kernel remains in ring 0.
         unsafe { debug_write(message); }
@@ -1510,40 +1519,80 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
     }
 
     let shell_stack = stack_page + systemes_kernel::memory::PAGE_SIZE - 16;
-    // SAFETY: The ELF code, writable user buffer, and user stack are mapped in `shell_space`.
-    unsafe {
-        asm!("cli", options(nomem, nostack));
-        write_cr3(shell_space.root());
-    }
-    if unsafe { systemes_kernel::address_space::cr3_root(systemes_kernel::address_space::read_cr3()) }
-        != shell_space.root()
-    {
-        unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell address space activation failed\r\n"); }
+
+    // The shell is a normal scheduler-owned Process. The boot continuation
+    // remains the synchronous observer and resumes after the task exit handoff.
+    let (shell_pid, shell_handle) = match systemes_kernel::process::create_process_with_task(
+        shell_space,
+        shell_entry,
+        shell_stack,
+        systemes_kernel::file_descriptors::ProcessFileTable::new(),
+    ) {
+        Ok(process) => process,
+        Err(_) => {
+            unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell process creation failed\r\n"); }
+            halt();
+        }
+    };
+    let saved_rsp = match systemes_kernel::process::prepare_process_thread(shell_pid, shell_handle) {
+        Ok(saved_rsp) => saved_rsp,
+        Err(_) => {
+            unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell task preparation failed\r\n"); }
+            halt();
+        }
+    };
+    if systemes_kernel::process::publish_process_task(shell_pid, saved_rsp).is_err() {
+        unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell task publication failed\r\n"); }
         halt();
     }
-    unsafe { debug_write(b"SYSTEMES_TEST: user shell address space activated\r\n"); }
+
+    unsafe { debug_write(b"SYSTEMES_TEST: user shell address space published to Process manager\r\n"); }
     unsafe { debug_write(b"SYSTEMES: userland shell ready\r\n"); }
-    systemes_kernel::syscall::reset_process_file_table();
-    // SAFETY: The shell is executable in Ring 3 and its stack is writable in the active address space.
-    let shell_exit_status = unsafe { enter_user_mode(shell_entry, shell_stack) };
-    // SAFETY: The kernel page-table root is the original valid address space.
-    unsafe { write_cr3(page_table_root) };
-    if unsafe {
-        systemes_kernel::address_space::cr3_root(systemes_kernel::address_space::read_cr3())
-    } != page_table_root
-    {
-        unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: kernel address space restore failed\r\n"); }
-        halt();
+    unsafe { asm!("sti", options(nomem, nostack)); }
+    loop {
+        match systemes_kernel::process::process_state(shell_pid) {
+            Some(systemes_kernel::process::ProcessState::Exited)
+            | Some(systemes_kernel::process::ProcessState::Reaping) => break,
+            Some(_) => systemes_kernel::scheduler::yield_now(),
+            None => {
+                unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell process disappeared before exit\r\n"); }
+                halt();
+            }
+        }
     }
-    // SAFETY: The kernel root is active, so none of the shell's owned frames are in use.
-    if unsafe { shell_space.destroy(&mut frame_allocator) }.is_err() {
-        unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell process frames could not be reclaimed\r\n"); }
+    let shell_exit_status = match systemes_kernel::process::process_exit_code(shell_pid) {
+        Some(status) => status,
+        None => {
+            unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell exit status missing\r\n"); }
+            halt();
+        }
+    };
+
+    // Reclamation is deferred until the scheduler has switched away from the
+    // shell CR3 and all CPU acknowledgements/pins have cleared.
+    let mut reaped = 0usize;
+    for _ in 0..8 {
+        match systemes_kernel::process::drain_reaper(
+            systemes_kernel::scheduler::current_cpu_index(),
+            &mut frame_allocator,
+        ) {
+            Ok(count) => reaped += count,
+            Err(_) => {
+                unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell process reaper failed\r\n"); }
+                halt();
+            }
+        }
+        if reaped != 0 { break; }
+        systemes_kernel::scheduler::yield_now();
+    }
+    if reaped != 1 {
+        unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell process resources were not reclaimed\r\n"); }
         halt();
     }
     unsafe {
         debug_write(b"SYSTEMES: user process exited with status ");
         let mut digits = [0; 20];
-        let length = encode_decimal(shell_exit_status, &mut digits);
+        let length = encode_decimal(shell_exit_status as u64, &mut digits);
         debug_write(&digits[..length]);
         debug_write(b"\r\n");
     }
