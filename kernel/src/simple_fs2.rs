@@ -781,7 +781,7 @@ mod tests {
     #[test]
     fn rejects_allocated_inode_with_invalid_parent_graph() {
         let mut bytes = image(8, 16);
-        let inode_table = 12 * BLOCK_SIZE;
+        let inode_table = 13 * BLOCK_SIZE;
         let bitmap = BLOCK_SIZE;
         bytes[bitmap] |= 1 << 1;
         put_u16(&mut bytes, inode_table + INODE_SIZE, 0).unwrap();
