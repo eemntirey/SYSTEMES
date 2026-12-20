@@ -241,18 +241,42 @@ pub fn recover_sysfs2<D: SectorDevice>(
 }
 
 fn parse_superblock(volume: &[u8]) -> Result<Sysfs2Superblock, JournalError> {
-    if volume.len() < SECTOR_SIZE {
+    if volume.len() < SECTOR_SIZE || &volume[0..6] != b"SYSFS2"
+        || get_u32(volume, 6) != Some(2) || get_u32(volume, 10) != Some(SECTOR_SIZE as u32) {
         return Err(JournalError::InvalidVolume);
     }
-    let mut copy = alloc::vec::Vec::from(&volume[..SECTOR_SIZE]);
-    let expected = get_u32(&copy, 74).ok_or(JournalError::InvalidVolume)?;
-    put_u32(&mut copy, 74, 0)?;
-    if crc32(&copy, None) != expected {
+    let expected = get_u32(volume, 74).ok_or(JournalError::InvalidVolume)?;
+    if crc32(&volume[..SECTOR_SIZE], Some((74, 78))) != expected {
         return Err(JournalError::InvalidVolume);
     }
-    let mut mutable = alloc::vec::Vec::from(volume);
-    let fs = SimpleFs2Mut::parse(&mut mutable).map_err(|_| JournalError::InvalidVolume)?;
-    Ok(fs.superblock)
+    let sb = Sysfs2Superblock {
+        total_blocks: get_u32(volume, 14).ok_or(JournalError::InvalidVolume)?,
+        inode_count: get_u32(volume, 18).ok_or(JournalError::InvalidVolume)?,
+        root_inode: get_u32(volume, 22).ok_or(JournalError::InvalidVolume)?,
+        inode_bitmap_start: get_u32(volume, 26).ok_or(JournalError::InvalidVolume)?,
+        inode_bitmap_blocks: get_u32(volume, 30).ok_or(JournalError::InvalidVolume)?,
+        data_bitmap_start: get_u32(volume, 34).ok_or(JournalError::InvalidVolume)?,
+        data_bitmap_blocks: get_u32(volume, 38).ok_or(JournalError::InvalidVolume)?,
+        journal_start: get_u32(volume, 42).ok_or(JournalError::InvalidVolume)?,
+        journal_blocks: get_u32(volume, 46).ok_or(JournalError::InvalidVolume)?,
+        inode_table_start: get_u32(volume, 50).ok_or(JournalError::InvalidVolume)?,
+        inode_table_blocks: get_u32(volume, 54).ok_or(JournalError::InvalidVolume)?,
+        data_start: get_u32(volume, 58).ok_or(JournalError::InvalidVolume)?,
+        data_blocks: get_u32(volume, 62).ok_or(JournalError::InvalidVolume)?,
+        generation: get_u64(volume, 66).ok_or(JournalError::InvalidVolume)?,
+    };
+    let end = (sb.total_blocks as usize).checked_mul(SECTOR_SIZE).ok_or(JournalError::InvalidVolume)?;
+    if sb.total_blocks == 0 || sb.inode_count == 0 || sb.root_inode >= sb.inode_count
+        || sb.journal_blocks != 10 || volume.len() != end
+        || sb.inode_bitmap_start != 1
+        || sb.data_bitmap_start != sb.inode_bitmap_start.checked_add(sb.inode_bitmap_blocks).ok_or(JournalError::InvalidVolume)?
+        || sb.journal_start != sb.data_bitmap_start.checked_add(sb.data_bitmap_blocks).ok_or(JournalError::InvalidVolume)?
+        || sb.inode_table_start != sb.journal_start.checked_add(10).ok_or(JournalError::InvalidVolume)?
+        || sb.data_start != sb.inode_table_start.checked_add(sb.inode_table_blocks).ok_or(JournalError::InvalidVolume)?
+        || sb.data_start.checked_add(sb.data_blocks).ok_or(JournalError::InvalidVolume)? != sb.total_blocks {
+        return Err(JournalError::InvalidVolume);
+    }
+    Ok(sb)
 }
 
 fn validate_targets(
@@ -273,49 +297,81 @@ fn validate_image_targets(
     }
     let mut seen = [u32::MAX; MAX_IMAGES];
     let mut saw_superblock = false;
-    let mut fs_image = alloc::vec::Vec::from(volume);
-    let fs = SimpleFs2Mut::parse(&mut fs_image).map_err(|_| JournalError::InvalidVolume)?;
     for (index, (target, image)) in images.iter().enumerate() {
-        if seen[..index].contains(target) {
-            return Err(JournalError::DuplicateTarget);
-        }
+        if seen[..index].contains(target) { return Err(JournalError::DuplicateTarget); }
         seen[index] = *target;
-        if *target >= sb.total_blocks {
-            return Err(JournalError::ForbiddenTarget);
-        }
+        if *target >= sb.total_blocks { return Err(JournalError::ForbiddenTarget); }
         if *target == 0 {
-            if saw_superblock { return Err(JournalError::DuplicateTarget); }
             saw_superblock = true;
-            if get_u64(image, 66).is_none() || get_u32(image, 74).is_none()
+            if get_u64(image, 66).is_none()
                 || get_u32(image, 74) != Some(crc32(image, Some((74, 78)))) {
                 return Err(JournalError::InvalidTransaction);
             }
             continue;
         }
-        let in_range = |start: u32, count: u32| *target >= start && *target < start.saturating_add(count);
+        let in_range = |start: u32, count: u32| {
+            target.checked_sub(start).is_some_and(|delta| delta < count)
+        };
         let metadata = in_range(sb.inode_bitmap_start, sb.inode_bitmap_blocks)
             || in_range(sb.data_bitmap_start, sb.data_bitmap_blocks)
             || in_range(sb.inode_table_start, sb.inode_table_blocks);
         let mut directory_data = false;
+        // Determine directory extents from the transaction's post-image view.
+        // This also works during recovery after only some target sectors reached disk.
         for inode_index in 0..sb.inode_count {
-            let inode: Sysfs2Inode = fs.inode(inode_index).map_err(|_| JournalError::InvalidVolume)?;
-            if inode.is_directory() && inode.block_count != 0 {
-                let first = sb.data_start.checked_add(inode.first_block).ok_or(JournalError::ArithmeticOverflow)?;
-                let end = first.checked_add(inode.block_count).ok_or(JournalError::ArithmeticOverflow)?;
-                if *target >= first && *target < end {
-                    directory_data = true;
-                    break;
-                }
+            let bitmap_byte_lba = sb.inode_bitmap_start + (inode_index / 4096);
+            let bitmap_sector = sector_from_overlay(volume, images, bitmap_byte_lba)?;
+            let bit = inode_index % 4096;
+            if bitmap_sector[(bit / 8) as usize] & (1 << (bit % 8)) == 0 { continue; }
+            let record_offset = (sb.inode_table_start as usize)
+                .checked_mul(SECTOR_SIZE)
+                .and_then(|v| v.checked_add(inode_index as usize * 64))
+                .ok_or(JournalError::ArithmeticOverflow)?;
+            let record_sector = (record_offset / SECTOR_SIZE) as u32;
+            let record = sector_from_overlay(volume, images, record_sector)?;
+            let local = record_offset % SECTOR_SIZE;
+            if get_u16(&record, local).is_some_and(|mode| mode & 1 != 0) {
+                let first = get_u32(&record, local + 6).ok_or(JournalError::InvalidTransaction)?;
+                let count = get_u32(&record, local + 10).ok_or(JournalError::InvalidTransaction)?;
+                let data_first = sb.data_start.checked_add(first).ok_or(JournalError::ArithmeticOverflow)?;
+                let data_end = data_first.checked_add(count).ok_or(JournalError::ArithmeticOverflow)?;
+                if *target >= data_first && *target < data_end { directory_data = true; break; }
             }
         }
-        if !metadata && !directory_data {
-            return Err(JournalError::ForbiddenTarget);
-        }
+        if !metadata && !directory_data { return Err(JournalError::ForbiddenTarget); }
     }
-    if !saw_superblock {
-        return Err(JournalError::InvalidTransaction);
+    if !saw_superblock { return Err(JournalError::InvalidTransaction); }
+
+    // The post-transaction image must pass the complete filesystem validator
+    // before any journal commit can be published or replayed.
+    let mut candidate = alloc::vec::Vec::from(volume);
+    for (target, image) in images {
+        let offset = (*target as usize).checked_mul(SECTOR_SIZE).ok_or(JournalError::ArithmeticOverflow)?;
+        let end = offset.checked_add(SECTOR_SIZE).ok_or(JournalError::ArithmeticOverflow)?;
+        candidate.get_mut(offset..end).ok_or(JournalError::InvalidVolume)?.copy_from_slice(image);
     }
+    SimpleFs2Mut::parse(&mut candidate).map_err(|_| JournalError::InvalidTransaction)?;
     Ok(())
+}
+
+fn get_u16(bytes: &[u8], offset: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(bytes.get(offset..offset + 2)?.try_into().ok()?))
+}
+
+fn sector_from_overlay(
+    volume: &[u8],
+    images: &[(u32, [u8; SECTOR_SIZE])],
+    lba: u32,
+) -> Result<[u8; SECTOR_SIZE], JournalError> {
+    if let Some((_, image)) = images.iter().find(|(target, _)| *target == lba) {
+        return Ok(*image);
+    }
+    let offset = (lba as usize).checked_mul(SECTOR_SIZE).ok_or(JournalError::ArithmeticOverflow)?;
+    let end = offset.checked_add(SECTOR_SIZE).ok_or(JournalError::ArithmeticOverflow)?;
+    let bytes = volume.get(offset..end).ok_or(JournalError::InvalidVolume)?;
+    let mut sector = [0u8; SECTOR_SIZE];
+    sector.copy_from_slice(bytes);
+    Ok(sector)
 }
 
 #[cfg(test)]
