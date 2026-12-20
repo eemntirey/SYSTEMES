@@ -2,7 +2,7 @@ name: SYSTEMES autonomous OS CI
 
 on:
   push:
-    branches: [main, Osreell, t11-elf-loader]
+    branches: [main, Osreell, t11-elf-loader, 'feat/**']
   pull_request:
     branches: [main]
   workflow_dispatch:
