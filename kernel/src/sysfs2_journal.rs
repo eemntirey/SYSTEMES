@@ -379,7 +379,7 @@ mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
 
-    struct MemoryDisk { bytes: Vec<u8>, flushes: usize, writes: usize }
+    struct MemoryDisk { bytes: Vec<u8>, flushes: usize, writes: usize, fail_write_at: Option<usize> }
     impl SectorDevice for MemoryDisk {
         fn capacity_sectors(&self) -> u64 { (self.bytes.len() / SECTOR_SIZE) as u64 }
         fn read_sector(&mut self, lba: u64, out: &mut [u8; SECTOR_SIZE]) -> Result<(), BlockDeviceError> {
@@ -433,7 +433,7 @@ mod tests {
     }
 
     fn disk_from_image(image: &[u8]) -> MemoryDisk {
-        MemoryDisk { bytes: image.to_vec(), flushes: 0, writes: 0 }
+        MemoryDisk { bytes: image.to_vec(), flushes: 0, writes: 0, fail_write_at: None }
     }
 
     #[test]
@@ -466,31 +466,45 @@ mod tests {
     }
 
     #[test]
-    fn replays_committed_transaction_idempotently_after_crash() {
+    fn crash_after_durable_commit_replays_transaction_idempotently() {
         let mut image = fixture();
         let mut disk = disk_from_image(&image);
         let mut inode_sector = [0u8; SECTOR_SIZE];
         inode_sector.copy_from_slice(&image[13 * SECTOR_SIZE..14 * SECTOR_SIZE]);
         inode_sector[14..18].copy_from_slice(b"ROOT");
-        assert_eq!(commit_redo(&mut disk, 0, &mut image, &[(13, inode_sector)]), Ok(1));
-        // Simulate the state after a crash following commit persistence but
-        // before journal invalidation: restore the durable commit marker.
-        let mut commit = [0u8; SECTOR_SIZE];
-        commit.copy_from_slice(&disk.bytes[12 * SECTOR_SIZE..13 * SECTOR_SIZE]);
-        disk.bytes[12 * SECTOR_SIZE..13 * SECTOR_SIZE].copy_from_slice(&commit);
-        // The normal successful path invalidates it; reinstall the saved
-        // committed journal marker by constructing it from the persisted header.
-        let mut header = [0u8; SECTOR_SIZE];
-        header.copy_from_slice(&disk.bytes[3 * SECTOR_SIZE..4 * SECTOR_SIZE]);
-        let mut marker = [0u8; SECTOR_SIZE];
-        marker[0..8].copy_from_slice(COMMIT_MAGIC);
-        put_u64(&mut marker, 8, 1).unwrap();
-        put_u32(&mut marker, 16, get_u32(&header, HEADER_CHECKSUM_OFFSET).unwrap()).unwrap();
-        put_u32(&mut marker, 20, crc32(&marker, Some((20, 24)))).unwrap();
-        disk.bytes[12 * SECTOR_SIZE..13 * SECTOR_SIZE].copy_from_slice(&marker);
+        // Writes 1..3 are header + redo images; write 4 is commit marker.
+        // Fail on write 5, the first home-location application, after commit flush.
+        disk.fail_write_at = Some(5);
+        assert_eq!(
+            commit_redo(&mut disk, 0, &mut image, &[(13, inode_sector)]),
+            Err(JournalError::Block(BlockDeviceError::Io))
+        );
+        assert_eq!(get_u64(&image, 66), Some(0));
+        disk.fail_write_at = None;
         assert_eq!(recover_sysfs2(&mut disk, 0, &mut image), Ok(true));
         assert_eq!(recover_sysfs2(&mut disk, 0, &mut image), Ok(false));
-        let mut check = image.clone();
-        assert_eq!(SimpleFs2Mut::parse(&mut check).unwrap().superblock.generation, 1);
+        let fs = SimpleFs2Mut::parse(&mut image).unwrap();
+        assert_eq!(fs.superblock.generation, 1);
+        assert_eq!(fs.inode(0).unwrap().name_str(), Some("ROOT"));
+    }
+
+    #[test]
+    fn crash_before_commit_does_not_publish_redo_images() {
+        let mut image = fixture();
+        let mut disk = disk_from_image(&image);
+        let mut inode_sector = [0u8; SECTOR_SIZE];
+        inode_sector.copy_from_slice(&image[13 * SECTOR_SIZE..14 * SECTOR_SIZE]);
+        inode_sector[14..18].copy_from_slice(b"ROOT");
+        // The commit-marker write is the fourth write and fails.
+        disk.fail_write_at = Some(4);
+        assert_eq!(
+            commit_redo(&mut disk, 0, &mut image, &[(13, inode_sector)]),
+            Err(JournalError::Block(BlockDeviceError::Io))
+        );
+        disk.fail_write_at = None;
+        assert_eq!(recover_sysfs2(&mut disk, 0, &mut image), Ok(false));
+        let fs = SimpleFs2Mut::parse(&mut image).unwrap();
+        assert_eq!(fs.superblock.generation, 0);
+        assert_eq!(fs.inode(0).unwrap().name_str(), Some("root"));
     }
 }
