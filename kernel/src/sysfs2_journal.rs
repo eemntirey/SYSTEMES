@@ -5,7 +5,7 @@
 
 use alloc::vec::Vec;
 
-use crate::simple_fs2::{SimpleFs2Mut, Sysfs2Inode, Sysfs2Superblock};
+use crate::simple_fs2::{SimpleFs2Mut, Sysfs2Superblock};
 use crate::sysfs2_disk::{BlockDeviceError, SectorDevice, SECTOR_SIZE};
 
 const HEADER_MAGIC: &[u8; 8] = b"S2JHDR\0\0";
@@ -149,7 +149,7 @@ pub fn commit_redo<D: SectorDevice>(
     flush(device)?;
 
     for (target, image) in images {
-        let offset = (*target as usize).checked_mul(SECTOR_SIZE).ok_or(JournalError::ArithmeticOverflow)?;
+        let offset = (target as usize).checked_mul(SECTOR_SIZE).ok_or(JournalError::ArithmeticOverflow)?;
         let end = offset.checked_add(SECTOR_SIZE).ok_or(JournalError::ArithmeticOverflow)?;
         volume.get_mut(offset..end).ok_or(JournalError::InvalidVolume)?.copy_from_slice(&image);
     }
