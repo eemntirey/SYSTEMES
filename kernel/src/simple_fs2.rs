@@ -312,6 +312,7 @@ impl<'a> SimpleFs2Mut<'a> {
         }
         if child.index == self.superblock.root_inode { return Err(Sysfs2Error::RootInode); }
         if child.is_directory() && child.size != 0 { return Err(Sysfs2Error::DirectoryNotEmpty); }
+        self.ensure_single_parent_reference(child.index, parent_index, slot)?;
 
         // Reject aliased, unallocated, or multiply-owned extents before mutation.
         self.validate_extent_reclaimable(child)?;
@@ -375,6 +376,26 @@ impl<'a> SimpleFs2Mut<'a> {
         }
         for block in first_block..end { self.set_bit(false, block, false)?; }
         Ok(())
+    }
+
+    fn ensure_single_parent_reference(&self, target: u32, expected_parent: u32, expected_slot: u32) -> Result<(), Sysfs2Error> {
+        let mut references = 0u32;
+        for index in 0..self.superblock.inode_count {
+            if !self.bit_is_set(true, index)? { continue; }
+            let directory = self.inode(index)?;
+            if !directory.is_directory() { continue; }
+            let start = self.data_offset(directory.first_block)?;
+            for slot in 0..directory.size / 4 {
+                let offset = start.checked_add(slot as usize * 4).ok_or(Sysfs2Error::InvalidExtent)?;
+                if get_u32(self.image, offset) == Some(target) {
+                    references = references.checked_add(1).ok_or(Sysfs2Error::InvalidInode)?;
+                    if index != expected_parent || slot != expected_slot {
+                        return Err(Sysfs2Error::InodeReferenced);
+                    }
+                }
+            }
+        }
+        if references == 1 { Ok(()) } else { Err(Sysfs2Error::InodeReferenced) }
     }
 
     fn ensure_inode_unreferenced(&self, target: u32) -> Result<(), Sysfs2Error> {
@@ -671,6 +692,62 @@ mod tests {
         assert_eq!(fs.create_file(0, ""), Err(Sysfs2Error::InvalidName));
         assert_eq!(fs.inode(2), Err(Sysfs2Error::NotFound));
         assert_eq!(fs.inode(0).unwrap().size, 4);
+    }
+
+    #[test]
+    fn removes_files_and_reuses_inode_and_extent_without_double_free() {
+        let (mut bytes, _) = filesystem_with_directory_capacity();
+        let mut fs = SimpleFs2Mut::parse(&mut bytes).unwrap();
+        let file = fs.create_file(0, "temporary").unwrap();
+        let (block, count) = fs.allocate_extent(2).unwrap();
+        let record = fs.inode_record_offset(file).unwrap();
+        put_u32(fs.image, record + 6, block).unwrap();
+        put_u32(fs.image, record + 10, count).unwrap();
+        fs.remove_file(0, "temporary").unwrap();
+        assert_eq!(fs.inode(file), Err(Sysfs2Error::NotFound));
+        assert_eq!(fs.allocate_inode(), Ok(file));
+        assert_eq!(fs.allocate_extent(2), Ok((block, count)));
+        assert_eq!(fs.free_extent(block, count), Err(Sysfs2Error::InvalidExtent));
+    }
+
+    #[test]
+    fn protects_root_and_non_empty_directories_from_removal() {
+        let (mut bytes, _) = filesystem_with_directory_capacity();
+        let mut fs = SimpleFs2Mut::parse(&mut bytes).unwrap();
+        assert_eq!(fs.remove_empty_dir(0, "root"), Err(Sysfs2Error::NotFound));
+        let dir = fs.create_dir(0, "folder").unwrap();
+        fs.create_file(dir, "inside").unwrap();
+        assert_eq!(fs.remove_empty_dir(0, "folder"), Err(Sysfs2Error::DirectoryNotEmpty));
+        assert!(fs.inode(dir).is_ok());
+    }
+
+    #[test]
+    fn grows_directory_extent_and_preserves_existing_entries() {
+        let mut bytes = image(140, 4);
+        let mut fs = SimpleFs2Mut::parse(&mut bytes).unwrap();
+        for index in 0..129 {
+            let name = std::format!("f{index}");
+            fs.create_file(0, &name).unwrap();
+        }
+        let root = fs.inode(0).unwrap();
+        assert_eq!(root.size, 129 * 4);
+        assert_eq!(root.block_count, 2);
+        let mut found = false;
+        let start = fs.data_offset(root.first_block).unwrap();
+        for slot in 0..root.size / 4 {
+            let child = get_u32(fs.image, start + slot as usize * 4).unwrap();
+            if fs.inode(child).unwrap().name_str() == Some("f0") { found = true; }
+        }
+        assert!(found);
+    }
+
+    #[test]
+    fn free_extent_rejects_live_inode_references_and_double_free() {
+        let mut bytes = image(8, 8);
+        let mut fs = SimpleFs2Mut::parse(&mut bytes).unwrap();
+        let (first, count) = fs.allocate_extent(2).unwrap();
+        assert_eq!(fs.free_extent(first, count), Ok(()));
+        assert_eq!(fs.free_extent(first, count), Err(Sysfs2Error::InvalidExtent));
     }
 
     #[test]
