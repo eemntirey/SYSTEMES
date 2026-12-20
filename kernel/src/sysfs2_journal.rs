@@ -87,6 +87,15 @@ pub fn commit_redo<D: SectorDevice>(
     start_lba: u64,
     volume: &mut [u8],
     metadata_images: &[(u32, [u8; SECTOR_SIZE])],
+) -> Result<u64, JournalError> {
+    commit_redo_inner(device, start_lba, volume, metadata_images, true)
+}
+
+fn commit_redo_inner<D: SectorDevice>(
+    device: &mut D,
+    start_lba: u64,
+    volume: &mut [u8],
+    metadata_images: &[(u32, [u8; SECTOR_SIZE])],
     apply_home: bool,
 ) -> Result<u64, JournalError> {
     if metadata_images.len() + 1 > MAX_IMAGES {
@@ -314,7 +323,7 @@ fn persist_mutation_inner<D: SectorDevice>(
         return Ok(sb.generation);
     }
 
-    let generation = commit_redo(device, start_lba, mounted, &metadata_images, !leave_redo_pending)?;
+    let generation = commit_redo_inner(device, start_lba, mounted, &metadata_images, !leave_redo_pending)?;
     if leave_redo_pending {
         return Ok(generation);
     }

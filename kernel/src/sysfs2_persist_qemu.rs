@@ -1,11 +1,11 @@
 //! Two-boot SYSFS2 persistence test using the real VirtIO block device,
 //! loader, redo journal and recovery path.
 
-use crate::memory::PhysicalFrameAllocator;
+use systemes_kernel::memory::PhysicalFrameAllocator;
 use systemes_kernel::{
     simple_fs2::SimpleFs2Mut,
     sysfs2_disk::{load_sysfs2, SectorDevice, VirtioBlkSectorDevice, SECTOR_SIZE},
-    sysfs2_journal::{persist_mutation_with_pending_redo, JournalError},
+    sysfs2_journal::persist_mutation_with_pending_redo,
 };
 
 const FILE_NAME: &str = "persist.txt";
@@ -110,7 +110,7 @@ pub fn verify_phase(allocator: &mut PhysicalFrameAllocator) -> Result<(), &'stat
     let mut contents = [0u8; PAYLOAD.len()];
     let read = filesystem.read_file_at(&inode, 0, &mut contents)
         .map_err(|_| b"persist.txt read failed after reboot")?;
-    if read != PAYLOAD.len() || contents != *PAYLOAD {
+    if read != PAYLOAD.len() || contents.as_slice() != PAYLOAD {
         return Err(b"persist.txt content differs after reboot");
     }
 

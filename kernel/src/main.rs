@@ -650,7 +650,7 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
             Err(message) => {
                 unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: SYSFS2 QEMU persistence test: "); }
                 unsafe { debug_write(message); }
-                unsafe { debug_write(b"\\r\\n"); }
+                unsafe { debug_write(b"\r\n"); }
                 qemu_debug_exit(0x11);
             }
         }
