@@ -40,6 +40,7 @@ pub struct Sysfs2Superblock {
     pub data_bitmap_start: u32,
     pub data_bitmap_blocks: u32,
     pub journal_start: u32,
+    pub journal_blocks: u32,
     pub inode_table_start: u32,
     pub inode_table_blocks: u32,
     pub data_start: u32,
@@ -93,6 +94,7 @@ impl<'a> SimpleFs2Mut<'a> {
             data_bitmap_start: get_u32(image, 34).ok_or(Sysfs2Error::TruncatedImage)?,
             data_bitmap_blocks: get_u32(image, 38).ok_or(Sysfs2Error::TruncatedImage)?,
             journal_start: get_u32(image, 42).ok_or(Sysfs2Error::TruncatedImage)?,
+            journal_blocks: get_u32(image, 46).ok_or(Sysfs2Error::TruncatedImage)?,
             inode_table_start: get_u32(image, 50).ok_or(Sysfs2Error::TruncatedImage)?,
             inode_table_blocks: get_u32(image, 54).ok_or(Sysfs2Error::TruncatedImage)?,
             data_start: get_u32(image, 58).ok_or(Sysfs2Error::TruncatedImage)?,
@@ -239,7 +241,7 @@ impl<'a> SimpleFs2Mut<'a> {
 
 fn validate_layout(sb: &Sysfs2Superblock) -> Result<(), Sysfs2Error> {
     let ceil = |n: u32, per: u32| n.checked_add(per - 1).map(|v| v / per).ok_or(Sysfs2Error::InvalidLayout);
-    if sb.total_blocks == 0 || sb.inode_count == 0 || sb.root_inode >= sb.inode_count || sb.journal_blocks() != JOURNAL_BLOCKS {
+    if sb.total_blocks == 0 || sb.inode_count == 0 || sb.root_inode >= sb.inode_count || sb.journal_blocks != JOURNAL_BLOCKS {
         return Err(Sysfs2Error::InvalidLayout);
     }
     if sb.inode_bitmap_blocks < ceil(sb.inode_count, 4096)?
@@ -259,8 +261,6 @@ fn validate_layout(sb: &Sysfs2Superblock) -> Result<(), Sysfs2Error> {
     }
     Ok(())
 }
-impl Sysfs2Superblock { fn journal_blocks(&self) -> u32 { JOURNAL_BLOCKS } }
-
 fn get_u16(b: &[u8], o: usize) -> Option<u16> { Some(u16::from_le_bytes(b.get(o..o+2)?.try_into().ok()?)) }
 fn get_u32(b: &[u8], o: usize) -> Option<u32> { Some(u32::from_le_bytes(b.get(o..o+4)?.try_into().ok()?)) }
 fn get_u64(b: &[u8], o: usize) -> Option<u64> { Some(u64::from_le_bytes(b.get(o..o+8)?.try_into().ok()?)) }
