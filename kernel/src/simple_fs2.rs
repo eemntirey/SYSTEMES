@@ -196,13 +196,6 @@ impl<'a> SimpleFs2Mut<'a> {
         let capacity = parent.block_count.checked_mul(BLOCK_SIZE as u32)
             .ok_or(Sysfs2Error::InvalidExtent)?;
         let parent_data = self.data_offset(parent.first_block)?;
-        let parent_entry_offset = parent_data.checked_add(parent.size as usize)
-            .ok_or(Sysfs2Error::InvalidExtent)?;
-        let parent_entry_end = parent_entry_offset.checked_add(4)
-            .ok_or(Sysfs2Error::InvalidExtent)?;
-        if self.image.get(parent_entry_offset..parent_entry_end).is_none() {
-            return Err(Sysfs2Error::InvalidExtent);
-        }
 
         for slot in 0..(parent.size / 4) {
             let entry_offset = parent_data.checked_add(slot as usize * 4)
@@ -707,6 +700,7 @@ mod tests {
         assert_eq!(fs.inode(file), Err(Sysfs2Error::NotFound));
         assert_eq!(fs.allocate_inode(), Ok(file));
         assert_eq!(fs.allocate_extent(2), Ok((block, count)));
+        assert_eq!(fs.free_extent(block, count), Ok(()));
         assert_eq!(fs.free_extent(block, count), Err(Sysfs2Error::InvalidExtent));
     }
 
@@ -746,6 +740,12 @@ mod tests {
         let mut bytes = image(8, 8);
         let mut fs = SimpleFs2Mut::parse(&mut bytes).unwrap();
         let (first, count) = fs.allocate_extent(2).unwrap();
+        let inode = fs.allocate_inode().unwrap();
+        let record = fs.inode_record_offset(inode).unwrap();
+        put_u32(fs.image, record + 6, first).unwrap();
+        put_u32(fs.image, record + 10, count).unwrap();
+        assert_eq!(fs.free_extent(first, count), Err(Sysfs2Error::InodeReferenced));
+        assert_eq!(fs.free_inode(inode), Ok(()));
         assert_eq!(fs.free_extent(first, count), Ok(()));
         assert_eq!(fs.free_extent(first, count), Err(Sysfs2Error::InvalidExtent));
     }
