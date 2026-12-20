@@ -166,6 +166,73 @@ impl<'a> SimpleFs2Mut<'a> {
         Err(Sysfs2Error::NoContiguousExtent)
     }
 
+    /// Create an empty file as a child of an existing directory.
+    /// The parent must already have one free directory-entry slot; directory
+    /// extent growth is intentionally handled by a later operation.
+    pub fn create_file(&mut self, parent_index: u32, name: &str) -> Result<u32, Sysfs2Error> {
+        self.create_node(parent_index, name, 0)
+    }
+
+    /// Create an empty directory as a child of an existing directory.
+    pub fn create_dir(&mut self, parent_index: u32, name: &str) -> Result<u32, Sysfs2Error> {
+        self.create_node(parent_index, name, DIRECTORY_FLAG)
+    }
+
+    fn create_node(&mut self, parent_index: u32, name: &str, mode: u16) -> Result<u32, Sysfs2Error> {
+        let name_bytes = name.as_bytes();
+        if name_bytes.is_empty() || name_bytes.len() > NAME_SIZE
+            || name == "." || name == ".."
+            || name_bytes.iter().any(|b| *b == 0 || *b == b'/')
+            || core::str::from_utf8(name_bytes).is_err() {
+            return Err(Sysfs2Error::InvalidName);
+        }
+
+        let parent = self.inode(parent_index)?;
+        if !parent.is_directory() { return Err(Sysfs2Error::NotADirectory); }
+        let capacity = parent.block_count.checked_mul(BLOCK_SIZE as u32)
+            .ok_or(Sysfs2Error::InvalidExtent)?;
+        if parent.size.checked_add(4).filter(|size| *size <= capacity).is_none() {
+            return Err(Sysfs2Error::DirectoryFull);
+        }
+        let parent_data = self.data_offset(parent.first_block)?;
+        let parent_entry_offset = parent_data.checked_add(parent.size as usize)
+            .ok_or(Sysfs2Error::InvalidExtent)?;
+        let parent_entry_end = parent_entry_offset.checked_add(4)
+            .ok_or(Sysfs2Error::InvalidExtent)?;
+        if self.image.get(parent_entry_offset..parent_entry_end).is_none() {
+            return Err(Sysfs2Error::InvalidExtent);
+        }
+
+        for slot in 0..(parent.size / 4) {
+            let entry_offset = parent_data.checked_add(slot as usize * 4)
+                .ok_or(Sysfs2Error::InvalidExtent)?;
+            let child_index = get_u32(self.image, entry_offset).ok_or(Sysfs2Error::InvalidInode)?;
+            let child = self.inode(child_index)?;
+            if child.name_str() == Some(name) { return Err(Sysfs2Error::AlreadyExists); }
+        }
+
+        let child_index = (0..self.superblock.inode_count)
+            .find(|index| self.bit_is_set(true, *index).ok() == Some(false))
+            .ok_or(Sysfs2Error::NoFreeInode)?;
+        let child_record = self.inode_record_offset(child_index)?;
+        if self.image.get(child_record..child_record + INODE_SIZE).is_none() {
+            return Err(Sysfs2Error::TruncatedImage);
+        }
+        // All fallible validation and bounds checks precede publication.
+        let allocated = self.allocate_inode()?;
+        if allocated != child_index { return Err(Sysfs2Error::InvalidInode); }
+        let record = self.image.get_mut(child_record..child_record + INODE_SIZE)
+            .ok_or(Sysfs2Error::TruncatedImage)?;
+        record.fill(0);
+        record[0..2].copy_from_slice(&mode.to_le_bytes());
+        record[14..14 + name_bytes.len()].copy_from_slice(name_bytes);
+        self.image[parent_entry_offset..parent_entry_end]
+            .copy_from_slice(&child_index.to_le_bytes());
+        let parent_record = self.inode_record_offset(parent_index)?;
+        put_u32(self.image, parent_record + 2, parent.size + 4)?;
+        Ok(child_index)
+    }
+
     pub fn read_file_at(&self, inode: &Sysfs2Inode, offset: usize, out: &mut [u8]) -> Result<usize, Sysfs2Error> {
         if inode.is_directory() { return Err(Sysfs2Error::IsDirectory); }
         let start = offset.min(inode.size as usize);
