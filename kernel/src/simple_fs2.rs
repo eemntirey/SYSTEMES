@@ -322,6 +322,53 @@ impl<'a> SimpleFs2Mut<'a> {
         self.create_node(parent_index, name, 0)
     }
 
+    /// Find a direct child by its exact UTF-8 name.
+    pub fn lookup_child(&self, parent_index: u32, name: &str) -> Result<u32, Sysfs2Error> {
+        let parent = self.inode(parent_index)?;
+        if !parent.is_directory() { return Err(Sysfs2Error::NotADirectory); }
+        let start = self.data_offset(parent.first_block)?;
+        for slot in 0..parent.size / 4 {
+            let offset = start.checked_add(slot as usize * 4).ok_or(Sysfs2Error::InvalidExtent)?;
+            let child = get_u32(self.image, offset).ok_or(Sysfs2Error::InvalidInode)?;
+            if self.inode(child)?.name_str() == Some(name) {
+                return Ok(child);
+            }
+        }
+        Err(Sysfs2Error::NotFound)
+    }
+
+    /// Create a file, reserve its data extent, and populate it as one in-memory
+    /// operation. On any error the complete image is restored to its prior state.
+    /// Disk durability is provided separately by sysfs2_journal::persist_mutation.
+    pub fn create_file_with_data(
+        &mut self,
+        parent_index: u32,
+        name: &str,
+        data: &[u8],
+    ) -> Result<u32, Sysfs2Error> {
+        let backup = alloc::vec::Vec::from(&*self.image);
+        let previous_superblock = self.superblock;
+        let result = (|| {
+            let inode_index = self.create_file(parent_index, name)?;
+            let blocks = u32::try_from(data.len())
+                .map_err(|_| Sysfs2Error::FileTooLarge)?
+                .checked_add(BLOCK_SIZE as u32 - 1)
+                .ok_or(Sysfs2Error::FileTooLarge)? / BLOCK_SIZE as u32;
+            let (first, count) = self.allocate_extent(blocks)?;
+            let record = self.inode_record_offset(inode_index)?;
+            put_u32(self.image, record + 6, first)?;
+            put_u32(self.image, record + 10, count)?;
+            self.write_file_at(inode_index, 0, data)?;
+            self.validate_integrity()?;
+            Ok(inode_index)
+        })();
+        if result.is_err() {
+            self.image.copy_from_slice(&backup);
+            self.superblock = previous_superblock;
+        }
+        result
+    }
+
     /// Create an empty directory as a child of an existing directory.
     pub fn create_dir(&mut self, parent_index: u32, name: &str) -> Result<u32, Sysfs2Error> {
         self.create_node(parent_index, name, DIRECTORY_FLAG)
@@ -865,6 +912,32 @@ mod tests {
         assert_eq!(get_u32(fs.image, entries), Some(file));
         assert_eq!(get_u32(fs.image, entries + 4), Some(dir));
         assert_eq!(fs.inode(0).unwrap().size, 8);
+    }
+
+    #[test]
+    fn creates_file_with_data_and_resolves_it_by_name() {
+        let (mut bytes, _) = filesystem_with_directory_capacity();
+        let mut fs = SimpleFs2Mut::parse(&mut bytes).unwrap();
+        let file = fs.create_file_with_data(0, "persist.txt", b"SYSFS2 durable payload").unwrap();
+        assert_eq!(fs.lookup_child(0, "persist.txt"), Ok(file));
+        let inode = fs.inode(file).unwrap();
+        assert_eq!(inode.size, b"SYSFS2 durable payload".len() as u32);
+        let mut content = [0u8; 22];
+        assert_eq!(fs.read_file_at(&inode, 0, &mut content), Ok(content.len()));
+        assert_eq!(&content, b"SYSFS2 durable payload");
+        assert_eq!(SimpleFs2Mut::parse(&mut bytes).unwrap().lookup_child(0, "persist.txt"), Ok(file));
+    }
+
+    #[test]
+    fn create_file_with_data_rolls_back_when_extent_is_unavailable() {
+        let mut bytes = image(8, 1);
+        let mut fs = SimpleFs2Mut::parse(&mut bytes).unwrap();
+        let before = fs.image.to_vec();
+        assert_eq!(fs.create_file_with_data(0, "too-large.bin", &[0xA5; 513]),
+            Err(Sysfs2Error::NoContiguousExtent));
+        assert_eq!(fs.image, before.as_slice());
+        assert_eq!(fs.lookup_child(0, "too-large.bin"), Err(Sysfs2Error::NotFound));
+        assert_eq!(fs.inode(1), Err(Sysfs2Error::NotFound));
     }
 
     #[test]
