@@ -278,14 +278,6 @@ fn parse_superblock(volume: &[u8]) -> Result<Sysfs2Superblock, JournalError> {
     Ok(sb)
 }
 
-fn validate_targets(
-    volume: &[u8],
-    sb: &Sysfs2Superblock,
-    images: &[(u32, [u8; SECTOR_SIZE])],
-) -> Result<(), JournalError> {
-    validate_image_targets(volume, sb, images)
-}
-
 fn validate_image_targets(
     volume: &[u8],
     sb: &Sysfs2Superblock,
