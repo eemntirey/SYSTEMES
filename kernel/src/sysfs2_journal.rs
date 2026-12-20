@@ -523,7 +523,7 @@ mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
 
-    struct MemoryDisk { bytes: Vec<u8>, flushes: usize, writes: usize, fail_write_at: Option<usize> }
+    struct MemoryDisk { bytes: Vec<u8>, flushes: usize, writes: usize, fail_write_at: Option<usize>, flush_supported: bool }
     impl SectorDevice for MemoryDisk {
         fn capacity_sectors(&self) -> u64 { (self.bytes.len() / SECTOR_SIZE) as u64 }
         fn read_sector(&mut self, lba: u64, out: &mut [u8; SECTOR_SIZE]) -> Result<(), BlockDeviceError> {
@@ -542,7 +542,7 @@ mod tests {
             self.writes += 1;
             Ok(())
         }
-        fn flush(&mut self) -> Result<(), BlockDeviceError> { self.flushes += 1; Ok(()) }
+        fn flush(&mut self) -> Result<(), BlockDeviceError> { self.flushes += 1; if self.flush_supported { Ok(()) } else { Err(BlockDeviceError::FlushUnsupported) } }
     }
 
     fn fixture() -> Vec<u8> {
@@ -578,7 +578,7 @@ mod tests {
     }
 
     fn disk_from_image(image: &[u8]) -> MemoryDisk {
-        MemoryDisk { bytes: image.to_vec(), flushes: 0, writes: 0, fail_write_at: None }
+        MemoryDisk { bytes: image.to_vec(), flushes: 0, writes: 0, fail_write_at: None, flush_supported: true }
     }
 
     #[test]
@@ -596,6 +596,22 @@ mod tests {
         assert_eq!(fs.inode(0).unwrap().name_str(), Some("ROOT"));
         let disk_name = &disk.bytes[13 * SECTOR_SIZE + 14..13 * SECTOR_SIZE + 18];
         assert_eq!(disk_name, b"ROOT");
+    }
+
+    #[test]
+    fn refuses_persistent_mutation_when_flush_is_unsupported() {
+        let mut image = fixture();
+        let mut disk = disk_from_image(&image);
+        disk.flush_supported = false;
+        let mut inode_sector = [0u8; SECTOR_SIZE];
+        inode_sector.copy_from_slice(&image[13 * SECTOR_SIZE..14 * SECTOR_SIZE]);
+        inode_sector[14..18].copy_from_slice(b"ROOT");
+        assert_eq!(
+            commit_redo(&mut disk, 0, &mut image, &[(13, inode_sector)]),
+            Err(JournalError::Block(BlockDeviceError::FlushUnsupported))
+        );
+        assert_eq!(disk.writes, 0);
+        assert_eq!(get_u64(&image, 66), Some(0));
     }
 
     #[test]
