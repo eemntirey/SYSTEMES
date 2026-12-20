@@ -7,7 +7,6 @@ const INODE_SIZE: usize = 64;
 const NAME_SIZE: usize = 46;
 const DIRECTORY_FLAG: u16 = 1;
 const JOURNAL_BLOCKS: u32 = 10;
-const MAX_JOURNAL_IMAGES: usize = 8;
 const SUPERBLOCK_CHECKSUM_OFFSET: usize = 74;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
