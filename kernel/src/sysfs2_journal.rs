@@ -1,0 +1,441 @@
+//! Bounded redo journal for SYSFS2 (eight target sectors maximum).
+//!
+//! Call recover_sysfs2 before exposing a mounted volume. Mutations must write
+//! newly allocated file data and flush it before calling commit_redo.
+
+use alloc::vec::Vec;
+
+use crate::simple_fs2::{SimpleFs2Mut, Sysfs2Inode, Sysfs2Superblock};
+use crate::sysfs2_disk::{BlockDeviceError, SectorDevice, SECTOR_SIZE};
+
+const HEADER_MAGIC: &[u8; 8] = b"S2JHDR\0\0";
+const COMMIT_MAGIC: &[u8; 8] = b"S2JCOM\0\0";
+const JOURNAL_VERSION: u32 = 2;
+const MAX_IMAGES: usize = 8;
+const HEADER_CHECKSUM_OFFSET: usize = 88;
+const COMMIT_CHECKSUM_OFFSET: usize = 20;
+const HEADER_PAIRS_OFFSET: usize = 24;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JournalError {
+    Block(BlockDeviceError),
+    InvalidVolume,
+    InvalidTransaction,
+    TooManyImages,
+    DuplicateTarget,
+    ForbiddenTarget,
+    InvalidHeader,
+    InvalidCommit,
+    InvalidImageChecksum,
+    GenerationMismatch,
+    ArithmeticOverflow,
+}
+
+fn get_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?))
+}
+fn get_u64(bytes: &[u8], offset: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(bytes.get(offset..offset + 8)?.try_into().ok()?))
+}
+fn put_u32(bytes: &mut [u8], offset: usize, value: u32) -> Result<(), JournalError> {
+    bytes.get_mut(offset..offset + 4).ok_or(JournalError::InvalidTransaction)?
+        .copy_from_slice(&value.to_le_bytes());
+    Ok(())
+}
+fn put_u64(bytes: &mut [u8], offset: usize, value: u64) -> Result<(), JournalError> {
+    bytes.get_mut(offset..offset + 8).ok_or(JournalError::InvalidTransaction)?
+        .copy_from_slice(&value.to_le_bytes());
+    Ok(())
+}
+fn crc32(bytes: &[u8], zero_range: Option<(usize, usize)>) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for (index, byte) in bytes.iter().enumerate() {
+        let value = if zero_range.is_some_and(|(start, end)| index >= start && index < end) { 0 } else { *byte };
+        crc ^= value as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+fn all_zero(bytes: &[u8]) -> bool {
+    bytes.iter().all(|byte| *byte == 0)
+}
+fn read<D: SectorDevice>(device: &mut D, lba: u64) -> Result<[u8; SECTOR_SIZE], JournalError> {
+    let mut sector = [0u8; SECTOR_SIZE];
+    device.read_sector(lba, &mut sector).map_err(JournalError::Block)?;
+    Ok(sector)
+}
+fn write<D: SectorDevice>(device: &mut D, lba: u64, sector: &[u8; SECTOR_SIZE]) -> Result<(), JournalError> {
+    device.write_sector(lba, sector).map_err(JournalError::Block)
+}
+fn flush<D: SectorDevice>(device: &mut D) -> Result<(), JournalError> {
+    device.flush().map_err(JournalError::Block)
+}
+fn absolute_lba(start_lba: u64, relative: u32) -> Result<u64, JournalError> {
+    start_lba.checked_add(relative as u64).ok_or(JournalError::ArithmeticOverflow)
+}
+fn journal_lba(start_lba: u64, sb: &Sysfs2Superblock, offset: u32) -> Result<u64, JournalError> {
+    absolute_lba(start_lba, sb.journal_start.checked_add(offset).ok_or(JournalError::ArithmeticOverflow)?)
+}
+
+/// Commit metadata sector images using the specified write/flush ordering.
+/// The superblock generation update is included automatically as one redo image,
+/// so callers may supply at most seven additional metadata sectors.
+pub fn commit_redo<D: SectorDevice>(
+    device: &mut D,
+    start_lba: u64,
+    volume: &mut [u8],
+    metadata_images: &[(u32, [u8; SECTOR_SIZE])],
+) -> Result<u64, JournalError> {
+    if metadata_images.len() + 1 > MAX_IMAGES {
+        return Err(JournalError::TooManyImages);
+    }
+    // Establish flush support before making any persistent change, and recover
+    // any previously committed transaction before accepting a new one.
+    flush(device)?;
+    recover_sysfs2(device, start_lba, volume)?;
+
+    let sb = parse_superblock(volume)?;
+    let next_generation = sb.generation.checked_add(1).ok_or(JournalError::ArithmeticOverflow)?;
+    validate_targets(volume, &sb, metadata_images)?;
+
+    let mut images: Vec<(u32, [u8; SECTOR_SIZE])> = Vec::new();
+    for (target, image) in metadata_images {
+        images.push((*target, *image));
+    }
+    let mut superblock_image = [0u8; SECTOR_SIZE];
+    superblock_image.copy_from_slice(&volume[..SECTOR_SIZE]);
+    put_u64(&mut superblock_image, 66, next_generation)?;
+    put_u32(&mut superblock_image, 74, 0)?;
+    let superblock_crc = crc32(&superblock_image, Some((74, 78)));
+    put_u32(&mut superblock_image, 74, superblock_crc)?;
+    images.push((0, superblock_image));
+
+    // Re-check the generated superblock image and every target before writing.
+    validate_image_targets(volume, &sb, &images)?;
+    let mut header = [0u8; SECTOR_SIZE];
+    header[0..8].copy_from_slice(HEADER_MAGIC);
+    put_u32(&mut header, 8, JOURNAL_VERSION)?;
+    put_u64(&mut header, 12, next_generation)?;
+    put_u32(&mut header, 20, images.len() as u32)?;
+    for (index, (target, image)) in images.iter().enumerate() {
+        let pair = HEADER_PAIRS_OFFSET + index * 8;
+        put_u32(&mut header, pair, *target)?;
+        put_u32(&mut header, pair + 4, crc32(image, None))?;
+    }
+    put_u32(&mut header, HEADER_CHECKSUM_OFFSET, 0)?;
+    let header_crc = crc32(&header, Some((HEADER_CHECKSUM_OFFSET, HEADER_CHECKSUM_OFFSET + 4)));
+    put_u32(&mut header, HEADER_CHECKSUM_OFFSET, header_crc)?;
+
+    let journal_header_lba = journal_lba(start_lba, &sb, 0)?;
+    let commit_lba = journal_lba(start_lba, &sb, 9)?;
+    write(device, journal_header_lba, &header)?;
+    for (index, (_, image)) in images.iter().enumerate() {
+        write(device, journal_lba(start_lba, &sb, index as u32 + 1)?, image)?;
+    }
+    flush(device)?;
+
+    let mut commit = [0u8; SECTOR_SIZE];
+    commit[0..8].copy_from_slice(COMMIT_MAGIC);
+    put_u64(&mut commit, 8, next_generation)?;
+    put_u32(&mut commit, 16, header_crc)?;
+    put_u32(&mut commit, COMMIT_CHECKSUM_OFFSET, 0)?;
+    let commit_crc = crc32(&commit, Some((COMMIT_CHECKSUM_OFFSET, COMMIT_CHECKSUM_OFFSET + 4)));
+    put_u32(&mut commit, COMMIT_CHECKSUM_OFFSET, commit_crc)?;
+    write(device, commit_lba, &commit)?;
+    flush(device)?;
+
+    for (target, image) in &images {
+        write(device, absolute_lba(start_lba, *target)?, image)?;
+    }
+    flush(device)?;
+
+    let empty = [0u8; SECTOR_SIZE];
+    write(device, commit_lba, &empty)?;
+    flush(device)?;
+
+    for (target, image) in images {
+        let offset = (*target as usize).checked_mul(SECTOR_SIZE).ok_or(JournalError::ArithmeticOverflow)?;
+        let end = offset.checked_add(SECTOR_SIZE).ok_or(JournalError::ArithmeticOverflow)?;
+        volume.get_mut(offset..end).ok_or(JournalError::InvalidVolume)?.copy_from_slice(&image);
+    }
+    Ok(next_generation)
+}
+
+/// Replay a committed transaction before mounting SYSFS2. Repeating recovery
+/// after a crash is safe: the target sectors are overwritten with identical images.
+pub fn recover_sysfs2<D: SectorDevice>(
+    device: &mut D,
+    start_lba: u64,
+    volume: &mut [u8],
+) -> Result<bool, JournalError> {
+    let sb = parse_superblock(volume)?;
+    let commit_lba = journal_lba(start_lba, &sb, 9)?;
+    let commit = read(device, commit_lba)?;
+    if all_zero(&commit) {
+        return Ok(false);
+    }
+    if &commit[0..8] != COMMIT_MAGIC
+        || get_u32(&commit, COMMIT_CHECKSUM_OFFSET).is_none()
+        || crc32(&commit, Some((COMMIT_CHECKSUM_OFFSET, COMMIT_CHECKSUM_OFFSET + 4)))
+            != get_u32(&commit, COMMIT_CHECKSUM_OFFSET).ok_or(JournalError::InvalidCommit)?
+    {
+        return Err(JournalError::InvalidCommit);
+    }
+    let generation = get_u64(&commit, 8).ok_or(JournalError::InvalidCommit)?;
+    let expected_header_crc = get_u32(&commit, 16).ok_or(JournalError::InvalidCommit)?;
+    let header = read(device, journal_lba(start_lba, &sb, 0)?)?;
+    if &header[0..8] != HEADER_MAGIC
+        || get_u32(&header, 8) != Some(JOURNAL_VERSION)
+        || get_u64(&header, 12) != Some(generation)
+        || get_u32(&header, HEADER_CHECKSUM_OFFSET) != Some(expected_header_crc)
+        || crc32(&header, Some((HEADER_CHECKSUM_OFFSET, HEADER_CHECKSUM_OFFSET + 4))) != expected_header_crc
+    {
+        return Err(JournalError::InvalidHeader);
+    }
+    let count = get_u32(&header, 20).ok_or(JournalError::InvalidHeader)? as usize;
+    if count == 0 || count > MAX_IMAGES {
+        return Err(JournalError::InvalidHeader);
+    }
+    if generation != sb.generation && generation != sb.generation.checked_add(1).ok_or(JournalError::ArithmeticOverflow)? {
+        return Err(JournalError::GenerationMismatch);
+    }
+
+    let mut images: Vec<(u32, [u8; SECTOR_SIZE])> = Vec::new();
+    for index in 0..count {
+        let pair = HEADER_PAIRS_OFFSET + index * 8;
+        let target = get_u32(&header, pair).ok_or(JournalError::InvalidHeader)?;
+        let expected_crc = get_u32(&header, pair + 4).ok_or(JournalError::InvalidHeader)?;
+        let image = read(device, journal_lba(start_lba, &sb, index as u32 + 1)?)?;
+        if crc32(&image, None) != expected_crc {
+            return Err(JournalError::InvalidImageChecksum);
+        }
+        images.push((target, image));
+    }
+    validate_image_targets(volume, &sb, &images)?;
+    let sb_image = images.iter().find(|(target, _)| *target == 0)
+        .map(|(_, image)| image).ok_or(JournalError::InvalidHeader)?;
+    if get_u64(sb_image, 66) != Some(generation)
+        || get_u32(sb_image, 74) != Some(crc32(sb_image, Some((74, 78))))
+    {
+        return Err(JournalError::InvalidHeader);
+    }
+
+    for (target, image) in &images {
+        write(device, absolute_lba(start_lba, *target)?, image)?;
+    }
+    flush(device)?;
+    let empty = [0u8; SECTOR_SIZE];
+    write(device, commit_lba, &empty)?;
+    flush(device)?;
+
+    for (target, image) in images {
+        let offset = (target as usize).checked_mul(SECTOR_SIZE).ok_or(JournalError::ArithmeticOverflow)?;
+        let end = offset.checked_add(SECTOR_SIZE).ok_or(JournalError::ArithmeticOverflow)?;
+        volume.get_mut(offset..end).ok_or(JournalError::InvalidVolume)?.copy_from_slice(&image);
+    }
+    // A final parser check prevents callers from exposing a malformed image.
+    SimpleFs2Mut::parse(volume).map_err(|_| JournalError::InvalidVolume)?;
+    Ok(true)
+}
+
+fn parse_superblock(volume: &[u8]) -> Result<Sysfs2Superblock, JournalError> {
+    if volume.len() < SECTOR_SIZE {
+        return Err(JournalError::InvalidVolume);
+    }
+    let mut copy = alloc::vec::Vec::from(&volume[..SECTOR_SIZE]);
+    let expected = get_u32(&copy, 74).ok_or(JournalError::InvalidVolume)?;
+    put_u32(&mut copy, 74, 0)?;
+    if crc32(&copy, None) != expected {
+        return Err(JournalError::InvalidVolume);
+    }
+    let mut mutable = alloc::vec::Vec::from(volume);
+    let fs = SimpleFs2Mut::parse(&mut mutable).map_err(|_| JournalError::InvalidVolume)?;
+    Ok(fs.superblock)
+}
+
+fn validate_targets(
+    volume: &[u8],
+    sb: &Sysfs2Superblock,
+    images: &[(u32, [u8; SECTOR_SIZE])],
+) -> Result<(), JournalError> {
+    validate_image_targets(volume, sb, images)
+}
+
+fn validate_image_targets(
+    volume: &[u8],
+    sb: &Sysfs2Superblock,
+    images: &[(u32, [u8; SECTOR_SIZE])],
+) -> Result<(), JournalError> {
+    if images.is_empty() || images.len() > MAX_IMAGES {
+        return Err(JournalError::TooManyImages);
+    }
+    let mut seen = [u32::MAX; MAX_IMAGES];
+    let mut saw_superblock = false;
+    let mut fs_image = alloc::vec::Vec::from(volume);
+    let fs = SimpleFs2Mut::parse(&mut fs_image).map_err(|_| JournalError::InvalidVolume)?;
+    for (index, (target, image)) in images.iter().enumerate() {
+        if seen[..index].contains(target) {
+            return Err(JournalError::DuplicateTarget);
+        }
+        seen[index] = *target;
+        if *target >= sb.total_blocks {
+            return Err(JournalError::ForbiddenTarget);
+        }
+        if *target == 0 {
+            if saw_superblock { return Err(JournalError::DuplicateTarget); }
+            saw_superblock = true;
+            if get_u64(image, 66).is_none() || get_u32(image, 74).is_none()
+                || get_u32(image, 74) != Some(crc32(image, Some((74, 78)))) {
+                return Err(JournalError::InvalidTransaction);
+            }
+            continue;
+        }
+        let in_range = |start: u32, count: u32| *target >= start && *target < start.saturating_add(count);
+        let metadata = in_range(sb.inode_bitmap_start, sb.inode_bitmap_blocks)
+            || in_range(sb.data_bitmap_start, sb.data_bitmap_blocks)
+            || in_range(sb.inode_table_start, sb.inode_table_blocks);
+        let mut directory_data = false;
+        for inode_index in 0..sb.inode_count {
+            let inode: Sysfs2Inode = fs.inode(inode_index).map_err(|_| JournalError::InvalidVolume)?;
+            if inode.is_directory() && inode.block_count != 0 {
+                let first = sb.data_start.checked_add(inode.first_block).ok_or(JournalError::ArithmeticOverflow)?;
+                let end = first.checked_add(inode.block_count).ok_or(JournalError::ArithmeticOverflow)?;
+                if *target >= first && *target < end {
+                    directory_data = true;
+                    break;
+                }
+            }
+        }
+        if !metadata && !directory_data {
+            return Err(JournalError::ForbiddenTarget);
+        }
+    }
+    if !saw_superblock {
+        return Err(JournalError::InvalidTransaction);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    struct MemoryDisk { bytes: Vec<u8>, flushes: usize, writes: usize }
+    impl SectorDevice for MemoryDisk {
+        fn capacity_sectors(&self) -> u64 { (self.bytes.len() / SECTOR_SIZE) as u64 }
+        fn read_sector(&mut self, lba: u64, out: &mut [u8; SECTOR_SIZE]) -> Result<(), BlockDeviceError> {
+            let start = usize::try_from(lba).map_err(|_| BlockDeviceError::OutOfRange)?
+                .checked_mul(SECTOR_SIZE).ok_or(BlockDeviceError::OutOfRange)?;
+            let end = start.checked_add(SECTOR_SIZE).ok_or(BlockDeviceError::OutOfRange)?;
+            out.copy_from_slice(self.bytes.get(start..end).ok_or(BlockDeviceError::OutOfRange)?);
+            Ok(())
+        }
+        fn write_sector(&mut self, lba: u64, data: &[u8; SECTOR_SIZE]) -> Result<(), BlockDeviceError> {
+            let start = usize::try_from(lba).map_err(|_| BlockDeviceError::OutOfRange)?
+                .checked_mul(SECTOR_SIZE).ok_or(BlockDeviceError::OutOfRange)?;
+            let end = start.checked_add(SECTOR_SIZE).ok_or(BlockDeviceError::OutOfRange)?;
+            self.bytes.get_mut(start..end).ok_or(BlockDeviceError::OutOfRange)?.copy_from_slice(data);
+            self.writes += 1;
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<(), BlockDeviceError> { self.flushes += 1; Ok(()) }
+    }
+
+    fn fixture() -> Vec<u8> {
+        let (inodes, blocks) = (8u32, 16u32);
+        let ib = 1u32;
+        let db = 1u32;
+        let ibs = 1u32;
+        let dbs = 2u32;
+        let js = 3u32;
+        let its = 13u32;
+        let it = 1u32;
+        let ds = 14u32;
+        let total = ds + blocks;
+        let mut v = vec![0u8; total as usize * SECTOR_SIZE];
+        v[0..6].copy_from_slice(b"SYSFS2");
+        put_u32(&mut v, 6, 2).unwrap(); put_u32(&mut v, 10, 512).unwrap();
+        put_u32(&mut v, 14, total).unwrap(); put_u32(&mut v, 18, inodes).unwrap();
+        put_u32(&mut v, 22, 0).unwrap(); put_u32(&mut v, 26, ibs).unwrap();
+        put_u32(&mut v, 30, ib).unwrap(); put_u32(&mut v, 34, dbs).unwrap();
+        put_u32(&mut v, 38, db).unwrap(); put_u32(&mut v, 42, js).unwrap();
+        put_u32(&mut v, 46, 10).unwrap(); put_u32(&mut v, 50, its).unwrap();
+        put_u32(&mut v, 54, it).unwrap(); put_u32(&mut v, 58, ds).unwrap();
+        put_u32(&mut v, 62, blocks).unwrap();
+        v[ibs as usize * 512] = 1;
+        for bit in inodes..4096 { v[ibs as usize * 512 + bit as usize / 8] |= 1 << (bit % 8); }
+        for bit in blocks..4096 { v[dbs as usize * 512 + bit as usize / 8] |= 1 << (bit % 8); }
+        let root = its as usize * 512;
+        v[root..root + 2].copy_from_slice(&1u16.to_le_bytes());
+        v[root + 14..root + 18].copy_from_slice(b"root");
+        let crc = crc32(&v[..512], Some((74, 78)));
+        put_u32(&mut v, 74, crc).unwrap();
+        v
+    }
+
+    fn disk_from_image(image: &[u8]) -> MemoryDisk {
+        MemoryDisk { bytes: image.to_vec(), flushes: 0, writes: 0 }
+    }
+
+    #[test]
+    fn commits_metadata_and_advances_generation_after_all_flush_barriers() {
+        let mut image = fixture();
+        let mut disk = disk_from_image(&image);
+        let mut inode_sector = [0u8; SECTOR_SIZE];
+        inode_sector.copy_from_slice(&image[13 * SECTOR_SIZE..14 * SECTOR_SIZE]);
+        inode_sector[14..18].copy_from_slice(b"ROOT");
+        assert_eq!(commit_redo(&mut disk, 0, &mut image, &[(13, inode_sector)]), Ok(1));
+        assert_eq!(disk.flushes, 5);
+        let mut fs_image = image.clone();
+        let fs = SimpleFs2Mut::parse(&mut fs_image).unwrap();
+        assert_eq!(fs.superblock.generation, 1);
+        assert_eq!(fs.inode(0).unwrap().name_str(), Some("ROOT"));
+        let disk_name = &disk.bytes[13 * SECTOR_SIZE + 14..13 * SECTOR_SIZE + 18];
+        assert_eq!(disk_name, b"ROOT");
+    }
+
+    #[test]
+    fn rejects_duplicate_and_file_data_targets_before_writing_journal() {
+        let image = fixture();
+        let mut disk = disk_from_image(&image);
+        let mut mutable = image.clone();
+        let sector = [0u8; SECTOR_SIZE];
+        assert_eq!(commit_redo(&mut disk, 0, &mut mutable, &[(13, sector), (13, sector)]), Err(JournalError::DuplicateTarget));
+        assert_eq!(disk.writes, 0);
+        assert_eq!(commit_redo(&mut disk, 0, &mut mutable, &[(14, sector)]), Err(JournalError::ForbiddenTarget));
+        assert_eq!(disk.writes, 0);
+    }
+
+    #[test]
+    fn replays_committed_transaction_idempotently_after_crash() {
+        let mut image = fixture();
+        let mut disk = disk_from_image(&image);
+        let mut inode_sector = [0u8; SECTOR_SIZE];
+        inode_sector.copy_from_slice(&image[13 * SECTOR_SIZE..14 * SECTOR_SIZE]);
+        inode_sector[14..18].copy_from_slice(b"ROOT");
+        assert_eq!(commit_redo(&mut disk, 0, &mut image, &[(13, inode_sector)]), Ok(1));
+        // Simulate the state after a crash following commit persistence but
+        // before journal invalidation: restore the durable commit marker.
+        let mut commit = [0u8; SECTOR_SIZE];
+        commit.copy_from_slice(&disk.bytes[12 * SECTOR_SIZE..13 * SECTOR_SIZE]);
+        disk.bytes[12 * SECTOR_SIZE..13 * SECTOR_SIZE].copy_from_slice(&commit);
+        // The normal successful path invalidates it; reinstall the saved
+        // committed journal marker by constructing it from the persisted header.
+        let mut header = [0u8; SECTOR_SIZE];
+        header.copy_from_slice(&disk.bytes[3 * SECTOR_SIZE..4 * SECTOR_SIZE]);
+        let mut marker = [0u8; SECTOR_SIZE];
+        marker[0..8].copy_from_slice(COMMIT_MAGIC);
+        put_u64(&mut marker, 8, 1).unwrap();
+        put_u32(&mut marker, 16, get_u32(&header, HEADER_CHECKSUM_OFFSET).unwrap()).unwrap();
+        put_u32(&mut marker, 20, crc32(&marker, Some((20, 24)))).unwrap();
+        disk.bytes[12 * SECTOR_SIZE..13 * SECTOR_SIZE].copy_from_slice(&marker);
+        assert_eq!(recover_sysfs2(&mut disk, 0, &mut image), Ok(true));
+        assert_eq!(recover_sysfs2(&mut disk, 0, &mut image), Ok(false));
+        let mut check = image.clone();
+        assert_eq!(SimpleFs2Mut::parse(&mut check).unwrap().superblock.generation, 1);
+    }
+}
