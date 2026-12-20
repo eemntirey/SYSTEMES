@@ -192,7 +192,7 @@ pub fn persist_mutation<D: SectorDevice>(
     let device_end = start_lba.checked_add(sb.total_blocks as u64).ok_or(JournalError::ArithmeticOverflow)?;
     if device_end > device.capacity_sectors() { return Err(JournalError::InvalidVolume); }
 
-    let mut mounted_copy = alloc::vec::Vec::from(mounted);
+    let mut mounted_copy = alloc::vec::Vec::from(&*mounted);
     let mounted_fs = SimpleFs2Mut::parse(&mut mounted_copy).map_err(|_| JournalError::InvalidVolume)?;
     let mut candidate = alloc::vec::Vec::from(mutated);
     let candidate_fs = SimpleFs2Mut::parse(&mut candidate).map_err(|_| JournalError::InvalidTransaction)?;
