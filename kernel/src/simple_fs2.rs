@@ -745,16 +745,17 @@ mod tests {
         put_u32(fs.image, record + 6, first).unwrap();
         put_u32(fs.image, record + 10, count).unwrap();
         assert_eq!(fs.free_extent(first, count), Err(Sysfs2Error::InodeReferenced));
+        // free_inode owns reclamation of both the inode and its extent.
         assert_eq!(fs.free_inode(inode), Ok(()));
-        assert_eq!(fs.free_extent(first, count), Ok(()));
         assert_eq!(fs.free_extent(first, count), Err(Sysfs2Error::InvalidExtent));
     }
 
     #[test]
-    fn directory_full_failure_does_not_allocate_an_inode() {
+    fn directory_growth_failure_does_not_allocate_an_inode() {
         let mut bytes = image(4, 4);
         let mut fs = SimpleFs2Mut::parse(&mut bytes).unwrap();
-        assert_eq!(fs.create_file(0, "blocked"), Err(Sysfs2Error::DirectoryFull));
+        assert_eq!(fs.allocate_extent(4), Ok((0, 4)));
+        assert_eq!(fs.create_file(0, "blocked"), Err(Sysfs2Error::NoContiguousExtent));
         assert_eq!(fs.inode(1), Err(Sysfs2Error::NotFound));
         assert_eq!(fs.inode(0).unwrap().size, 0);
     }
