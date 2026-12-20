@@ -85,7 +85,18 @@ run_phase() {
   fi
   grep -q 'SYSTEMES_UEFI_ENTRY_REACHED' "$log"
   grep -q 'SYSTEMES_UEFI_EXIT_BOOT_SERVICES_OK' "$log"
-  grep -q 'SYSTEMES_KERNEL_OK' "$log"
+  case "$phase" in
+    write)
+      grep -q 'SYSTEMES_TEST: SYSFS2 write phase left durable redo marker; QEMU will power off' "$log"
+      ;;
+    verify)
+      grep -q 'SYSTEMES_TEST: SYSFS2 reboot verification passed: persist.txt content and generation=1' "$log"
+      ;;
+    *)
+      echo "Unknown SYSFS2 QEMU phase: $phase"
+      exit 1
+      ;;
+  esac
   if grep -q 'SYSTEMES_KERNEL_FAIL:' "$log"; then
     cat "$log"
     exit 1
