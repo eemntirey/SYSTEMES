@@ -565,6 +565,7 @@ fn sector_from_overlay(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::{String, ToString};
     use alloc::vec;
     use alloc::vec::Vec;
 
@@ -724,4 +725,180 @@ mod tests {
         assert_eq!(fs.superblock.generation, 0);
         assert_eq!(fs.inode(0).unwrap().name_str(), Some("root"));
     }
+
+
+    /// Disk model with volatile writes and a durable image advanced only by a
+    /// successful flush. power_cut() discards every unflushed write, then a
+    /// fresh recovery pass runs against the bytes that survived the cut.
+    struct PowerCutDisk {
+        durable: Vec<u8>,
+        volatile: Vec<u8>,
+        writes: usize,
+        flushes: usize,
+        fail_write_at: Option<usize>,
+        fail_flush_at: Option<usize>,
+    }
+
+    impl PowerCutDisk {
+        fn from_image(image: &[u8]) -> Self {
+            Self {
+                durable: image.to_vec(),
+                volatile: image.to_vec(),
+                writes: 0,
+                flushes: 0,
+                fail_write_at: None,
+                fail_flush_at: None,
+            }
+        }
+
+        fn power_cut(&mut self) {
+            self.volatile.copy_from_slice(&self.durable);
+            self.fail_write_at = None;
+            self.fail_flush_at = None;
+        }
+
+        fn durable_image(&self) -> Vec<u8> {
+            self.durable.clone()
+        }
+    }
+
+    impl SectorDevice for PowerCutDisk {
+        fn capacity_sectors(&self) -> u64 {
+            (self.volatile.len() / SECTOR_SIZE) as u64
+        }
+
+        fn read_sector(
+            &mut self,
+            lba: u64,
+            out: &mut [u8; SECTOR_SIZE],
+        ) -> Result<(), BlockDeviceError> {
+            let start = usize::try_from(lba)
+                .map_err(|_| BlockDeviceError::OutOfRange)?
+                .checked_mul(SECTOR_SIZE)
+                .ok_or(BlockDeviceError::OutOfRange)?;
+            let end = start.checked_add(SECTOR_SIZE).ok_or(BlockDeviceError::OutOfRange)?;
+            out.copy_from_slice(self.volatile.get(start..end).ok_or(BlockDeviceError::OutOfRange)?);
+            Ok(())
+        }
+
+        fn write_sector(
+            &mut self,
+            lba: u64,
+            data: &[u8; SECTOR_SIZE],
+        ) -> Result<(), BlockDeviceError> {
+            self.writes += 1;
+            if self.fail_write_at == Some(self.writes) {
+                return Err(BlockDeviceError::Io);
+            }
+            let start = usize::try_from(lba)
+                .map_err(|_| BlockDeviceError::OutOfRange)?
+                .checked_mul(SECTOR_SIZE)
+                .ok_or(BlockDeviceError::OutOfRange)?;
+            let end = start.checked_add(SECTOR_SIZE).ok_or(BlockDeviceError::OutOfRange)?;
+            self.volatile
+                .get_mut(start..end)
+                .ok_or(BlockDeviceError::OutOfRange)?
+                .copy_from_slice(data);
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), BlockDeviceError> {
+            self.flushes += 1;
+            if self.fail_flush_at == Some(self.flushes) {
+                return Err(BlockDeviceError::Io);
+            }
+            self.durable.copy_from_slice(&self.volatile);
+            Ok(())
+        }
+    }
+
+    fn root_name(volume: &[u8]) -> String {
+        let mut copy = volume.to_vec();
+        let fs = SimpleFs2Mut::parse(&mut copy).unwrap();
+        fs.inode(0).unwrap().name_str().unwrap().to_string()
+    }
+
+    fn commit_root_rename(
+        disk: &mut PowerCutDisk,
+        volume: &mut [u8],
+    ) -> Result<u64, JournalError> {
+        let mut inode_sector = [0u8; SECTOR_SIZE];
+        inode_sector.copy_from_slice(&volume[13 * SECTOR_SIZE..14 * SECTOR_SIZE]);
+        inode_sector[14..18].copy_from_slice(b"ROOT");
+        commit_redo(disk, 0, volume, &[(13, inode_sector)])
+    }
+
+    fn recover_after_power_cut(disk: &mut PowerCutDisk) -> (bool, Vec<u8>) {
+        disk.power_cut();
+        let mut recovered = disk.durable_image();
+        let replayed = recover_sysfs2(disk, 0, &mut recovered).unwrap();
+        (replayed, recovered)
+    }
+
+    #[test]
+    fn every_sector_write_cut_recovers_to_the_old_or_committed_image() {
+        // With two redo images (the inode sector and superblock), the exact
+        // write sequence is: header, image 0, image 1, commit, home SB,
+        // home inode, clear commit. Fail each operation in turn.
+        for failed_write in 1..=7 {
+            let initial = fixture();
+            let mut disk = PowerCutDisk::from_image(&initial);
+            disk.fail_write_at = Some(failed_write);
+            let mut mounted = initial.clone();
+            assert_eq!(
+                commit_root_rename(&mut disk, &mut mounted),
+                Err(JournalError::Block(BlockDeviceError::Io)),
+                "write cut {failed_write} should interrupt the transaction"
+            );
+
+            let (replayed, recovered) = recover_after_power_cut(&mut disk);
+            let commit_was_durable = failed_write >= 5;
+            assert_eq!(
+                replayed, commit_was_durable,
+                "unexpected recovery decision after write cut {failed_write}"
+            );
+            assert_eq!(
+                root_name(&recovered),
+                if commit_was_durable { "ROOT" } else { "root" },
+                "wrong namespace image after write cut {failed_write}"
+            );
+            let mut recovered_for_parse = recovered.clone();
+            let fs = SimpleFs2Mut::parse(&mut recovered_for_parse).unwrap();
+            assert_eq!(fs.superblock.generation, if commit_was_durable { 1 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn every_flush_cut_recovers_to_the_old_or_committed_image() {
+        // Flush 1 is the preflight capability barrier; 2 persists redo images;
+        // 3 persists the commit marker; 4 persists home sectors; 5 persists
+        // marker invalidation. A failed flush never advances durable bytes.
+        for failed_flush in 1..=5 {
+            let initial = fixture();
+            let mut disk = PowerCutDisk::from_image(&initial);
+            disk.fail_flush_at = Some(failed_flush);
+            let mut mounted = initial.clone();
+            assert_eq!(
+                commit_root_rename(&mut disk, &mut mounted),
+                Err(JournalError::Block(BlockDeviceError::Io)),
+                "flush cut {failed_flush} should interrupt the transaction"
+            );
+
+            let (replayed, recovered) = recover_after_power_cut(&mut disk);
+            let commit_was_durable = failed_flush >= 4;
+            assert_eq!(
+                replayed, commit_was_durable,
+                "unexpected recovery decision after flush cut {failed_flush}"
+            );
+            assert_eq!(
+                root_name(&recovered),
+                if commit_was_durable { "ROOT" } else { "root" },
+                "wrong namespace image after flush cut {failed_flush}"
+            );
+            let mut recovered_for_parse = recovered.clone();
+            let fs = SimpleFs2Mut::parse(&mut recovered_for_parse).unwrap();
+            assert_eq!(fs.superblock.generation, if commit_was_durable { 1 } else { 0 });
+        }
+    }
+
 }
