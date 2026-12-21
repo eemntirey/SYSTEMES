@@ -357,7 +357,7 @@ impl<'a> SimpleFs2Mut<'a> {
                 break;
             }
             out[written..written + name.len()].copy_from_slice(name.as_bytes());
-            out[written + name.len()] = b'\\n';
+            out[written + name.len()] = b'\n';
             written += needed;
             entry += 1;
         }
