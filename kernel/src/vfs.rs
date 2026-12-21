@@ -1,6 +1,8 @@
 //! Read-only VFS over a mounted SYSFS filesystem.
 
 use crate::simple_fs::{Inode, SimpleFs, SimpleFsError};
+use crate::simple_fs2::{SimpleFs2Mut, Sysfs2Error};
+use alloc::vec::Vec;
 
 const MAX_OPEN_FILES: usize = 16;
 
@@ -32,6 +34,7 @@ struct OpenFile {
 
 pub struct Vfs<'a> {
     fs: Option<SimpleFs<'a>>,
+    sysfs2: Option<Vec<u8>>,
     root_inode: Option<Inode>,
     handles: [Option<OpenFile>; MAX_OPEN_FILES],
     next_handle: u32,
@@ -41,6 +44,7 @@ impl<'a> Vfs<'a> {
     pub const fn new() -> Self {
         Self {
             fs: None,
+            sysfs2: None,
             root_inode: None,
             handles: [None; MAX_OPEN_FILES],
             next_handle: 1,
@@ -58,15 +62,31 @@ impl<'a> Vfs<'a> {
             return Err(VfsError::NotAFile);
         }
         self.fs = Some(fs);
+        self.sysfs2 = None;
         self.root_inode = Some(root);
         Ok(())
     }
 
+    /// Mount an owned, validated SYSFS2 image. This backend is read-only until
+    /// the live block-device persistence handle is attached by the disk layer.
+    pub fn mount_sysfs2(&mut self, mut image: Vec<u8>) -> Result<(), VfsError> {
+        if self.handles.iter().any(Option::is_some) { return Err(VfsError::Busy); }
+        let fs = SimpleFs2Mut::parse(&mut image).map_err(map_sysfs2_error)?;
+        if !fs.inode(fs.superblock.root_inode).map_err(map_sysfs2_error)?.is_directory() {
+            return Err(VfsError::NotAFile);
+        }
+        self.fs = None;
+        self.root_inode = None;
+        self.sysfs2 = Some(image);
+        Ok(())
+    }
+
     pub fn open(&mut self, path: &str) -> Result<FileHandle, VfsError> {
-        let (inode_index, _) = {
-            let fs = self.fs.as_ref().ok_or(VfsError::NotMounted)?;
-            fs.resolve_path(path).map_err(map_fs_error)?
-        };
+        let inode_index = if let Some(fs) = self.fs.as_ref() {
+            fs.resolve_path(path).map_err(map_fs_error)?.0
+        } else if let Some(image) = self.sysfs2.as_mut() {
+            resolve_sysfs2_path(image, path)?
+        } else { return Err(VfsError::NotMounted); };
         let slot = self
             .handles
             .iter()
@@ -88,14 +108,16 @@ impl<'a> Vfs<'a> {
             .position(|open| open.is_some_and(|open| open.handle == handle))
             .ok_or(VfsError::BadHandle)?;
         let open = self.handles[slot].ok_or(VfsError::BadHandle)?;
-        let fs = self.fs.as_ref().ok_or(VfsError::NotMounted)?;
-        let inode = fs.inode(open.inode_index).map_err(map_fs_error)?;
-        if inode.is_directory() {
-            return Err(VfsError::IsDirectory);
-        }
-        let count = fs
-            .read_file_at(&inode, open.offset, buf)
-            .map_err(map_fs_error)?;
+        let count = if let Some(fs) = self.fs.as_ref() {
+            let inode = fs.inode(open.inode_index).map_err(map_fs_error)?;
+            if inode.is_directory() { return Err(VfsError::IsDirectory); }
+            fs.read_file_at(&inode, open.offset, buf).map_err(map_fs_error)?
+        } else if let Some(image) = self.sysfs2.as_mut() {
+            let fs = SimpleFs2Mut::parse(image).map_err(map_sysfs2_error)?;
+            let inode = fs.inode(open.inode_index).map_err(map_sysfs2_error)?;
+            if inode.is_directory() { return Err(VfsError::IsDirectory); }
+            fs.read_file_at(&inode, open.offset, buf).map_err(map_sysfs2_error)?
+        } else { return Err(VfsError::NotMounted); };
         let updated_offset = open.offset.checked_add(count).ok_or(VfsError::IoError)?;
         let open = self.handles[slot].as_mut().ok_or(VfsError::BadHandle)?;
         open.offset = updated_offset;
@@ -111,34 +133,30 @@ impl<'a> Vfs<'a> {
             .position(|open| open.is_some_and(|open| open.handle == handle))
             .ok_or(VfsError::BadHandle)?;
         let open = self.handles[slot].ok_or(VfsError::BadHandle)?;
-        let fs = self.fs.as_ref().ok_or(VfsError::NotMounted)?;
-        let directory = fs.inode(open.inode_index).map_err(map_fs_error)?;
-        if !directory.is_directory() {
-            return Err(VfsError::NotADirectory);
-        }
-
-        let mut written = 0usize;
-        let mut entry_offset = 0usize;
-        for entry in fs.list_dir(&directory).map_err(map_fs_error)? {
-            let (_index, inode) = entry.map_err(map_fs_error)?;
-            if entry_offset < open.offset {
-                entry_offset += 1;
-                continue;
-            }
-            let name = inode.name_str().ok_or(VfsError::IoError)?;
-            let needed = name.len().checked_add(1).ok_or(VfsError::IoError)?;
-            let remaining = buf.len().saturating_sub(written);
-            if needed > remaining {
-                if written == 0 {
-                    return Err(VfsError::BufferTooSmall);
+        let (written, entry_offset) = if let Some(fs) = self.fs.as_ref() {
+            let directory = fs.inode(open.inode_index).map_err(map_fs_error)?;
+            if !directory.is_directory() { return Err(VfsError::NotADirectory); }
+            let mut written = 0usize;
+            let mut entry_offset = 0usize;
+            for entry in fs.list_dir(&directory).map_err(map_fs_error)? {
+                let (_index, inode) = entry.map_err(map_fs_error)?;
+                if entry_offset < open.offset { entry_offset += 1; continue; }
+                let name = inode.name_str().ok_or(VfsError::IoError)?;
+                let needed = name.len().checked_add(1).ok_or(VfsError::IoError)?;
+                if needed > buf.len().saturating_sub(written) {
+                    if written == 0 { return Err(VfsError::BufferTooSmall); }
+                    break;
                 }
-                break;
+                buf[written..written + name.len()].copy_from_slice(name.as_bytes());
+                buf[written + name.len()] = b'\\n';
+                written += needed;
+                entry_offset += 1;
             }
-            buf[written..written + name.len()].copy_from_slice(name.as_bytes());
-            buf[written + name.len()] = b'\n';
-            written += needed;
-            entry_offset += 1;
-        }
+            (written, entry_offset)
+        } else if let Some(image) = self.sysfs2.as_mut() {
+            let fs = SimpleFs2Mut::parse(image).map_err(map_sysfs2_error)?;
+            fs.read_dir_at(open.inode_index, open.offset, buf).map_err(map_sysfs2_error)?
+        } else { return Err(VfsError::NotMounted); };
 
         let open = self.handles[slot].as_mut().ok_or(VfsError::BadHandle)?;
         open.offset = entry_offset;
@@ -176,6 +194,30 @@ impl<'a> Vfs<'a> {
 impl Default for Vfs<'_> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn resolve_sysfs2_path(image: &mut [u8], path: &str) -> Result<u32, VfsError> {
+    if path.is_empty() || !path.starts_with('/') { return Err(VfsError::InvalidPath); }
+    let fs = SimpleFs2Mut::parse(image).map_err(map_sysfs2_error)?;
+    let mut current = fs.superblock.root_inode;
+    if path == "/" { return Ok(current); }
+    for component in path[1..].split('/') {
+        if component.is_empty() || component == "." || component == ".." { return Err(VfsError::InvalidPath); }
+        if component.len() > 46 { return Err(VfsError::NameTooLong); }
+        current = fs.lookup_child(current, component).map_err(map_sysfs2_error)?;
+    }
+    Ok(current)
+}
+
+fn map_sysfs2_error(error: Sysfs2Error) -> VfsError {
+    match error {
+        Sysfs2Error::NotFound => VfsError::NotFound,
+        Sysfs2Error::NotADirectory => VfsError::NotADirectory,
+        Sysfs2Error::IsDirectory => VfsError::IsDirectory,
+        Sysfs2Error::BufferTooSmall => VfsError::BufferTooSmall,
+        Sysfs2Error::InvalidName => VfsError::NameTooLong,
+        _ => VfsError::IoError,
     }
 }
 
