@@ -10,6 +10,7 @@ use crate::{
     memory::PhysicalFrameAllocator,
     pci,
     simple_fs::SimpleFs,
+    sysfs2_disk::{load_sysfs2, VirtioBlkSectorDevice},
     sync::SpinLock,
     vfs::Vfs,
     virtio_blk::VirtioBlk,
@@ -46,6 +47,20 @@ pub fn mount(allocator: &mut PhysicalFrameAllocator) -> Result<u64, RootFsError>
     // SAFETY: sector 0 is always addressable and `header` is a 512-byte buffer.
     unsafe { block.read_sector(0, &mut header, allocator) }
         .map_err(|_| RootFsError::DiskRead)?;
+
+    if &header[0..6] == b"SYSFS2" {
+        // The loader performs journal recovery and complete SYSFS2 validation before mount.
+        let mut sector_device = unsafe { VirtioBlkSectorDevice::new(&mut block, allocator) };
+        let image = load_sysfs2(&mut sector_device, 0).map_err(|_| RootFsError::InvalidImage)?;
+        if !valid_image_size(image.len()) { return Err(RootFsError::InvalidImage); }
+        let sectors = (image.len() / SECTOR_BYTES) as u64;
+        let mut vfs = Vfs::new();
+        vfs.mount_sysfs2(image).map_err(|_| RootFsError::Mount)?;
+        let mut root = ROOT.lock();
+        if root.is_some() { return Err(RootFsError::Mount); }
+        *root = Some(vfs);
+        return Ok(sectors);
+    }
 
     let image_size =
         SimpleFs::required_image_size(&header).map_err(|_| RootFsError::InvalidImage)?;
