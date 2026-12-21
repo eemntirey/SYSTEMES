@@ -1016,4 +1016,111 @@ mod tests {
         }
     }
 
+
+    fn candidate_with_file_data(initial: &[u8]) -> Vec<u8> {
+        let mut candidate = initial.to_vec();
+        let payload = vec![0x5Au8; 700];
+        let mut fs = SimpleFs2Mut::parse(&mut candidate).unwrap();
+        fs.create_file_with_data(0, "payload.bin", &payload).unwrap();
+        drop(fs);
+        candidate
+    }
+
+    fn assert_recovered_file_state(image: &[u8]) {
+        let mut checked = image.to_vec();
+        let fs = SimpleFs2Mut::parse(&mut checked).expect("recovered SYSFS2 invariants");
+        match fs.superblock.generation {
+            0 => assert_eq!(fs.lookup_child(0, "payload.bin"), Err(crate::simple_fs2::Sysfs2Error::NotFound)),
+            1 => {
+                let index = fs.lookup_child(0, "payload.bin").expect("committed directory entry");
+                let inode = fs.inode(index).expect("committed inode");
+                assert_eq!(inode.size, 700);
+                assert_eq!(inode.block_count, 2);
+                let start = (fs.superblock.data_start + inode.first_block) as usize * SECTOR_SIZE;
+                assert_eq!(&checked[start..start + 700], vec![0x5Au8; 700].as_slice());
+            }
+            generation => panic!("unexpected generation after one mutation: {generation}"),
+        }
+    }
+
+    #[test]
+    fn every_file_creation_write_cut_preserves_bitmap_inode_extent_and_directory_invariants() {
+        let initial = fixture();
+        let candidate = candidate_with_file_data(&initial);
+
+        let mut successful_disk = PowerCutDisk::from_image(&initial);
+        let mut successful_mounted = initial.clone();
+        assert_eq!(persist_mutation(&mut successful_disk, 0, &mut successful_mounted, &candidate), Ok(1));
+        let write_count = successful_disk.writes;
+        assert!(write_count > 7, "mutation must cover data and redo/home writes");
+
+        for failed_write in 1..=write_count {
+            let mut disk = PowerCutDisk::from_image(&initial);
+            disk.fail_write_at = Some(failed_write);
+            let mut mounted = initial.clone();
+            assert!(
+                persist_mutation(&mut disk, 0, &mut mounted, &candidate).is_err(),
+                "write cut {failed_write} must interrupt the mutation"
+            );
+
+            disk.power_cut();
+            let mut recovered = disk.durable_image();
+            let _ = recover_sysfs2(&mut disk, 0, &mut recovered).unwrap();
+            assert_recovered_file_state(&recovered);
+            // A second boot/recovery pass must preserve the exact validated image.
+            let first_recovered = recovered.clone();
+            assert_eq!(recover_sysfs2(&mut disk, 0, &mut recovered), Ok(false));
+            assert_eq!(recovered, first_recovered, "recovery changed image after write cut {failed_write}");
+        }
+    }
+
+    #[test]
+    fn every_file_creation_flush_cut_preserves_generation_and_namespace_atomicity() {
+        let initial = fixture();
+        let candidate = candidate_with_file_data(&initial);
+
+        let mut successful_disk = PowerCutDisk::from_image(&initial);
+        let mut successful_mounted = initial.clone();
+        assert_eq!(persist_mutation(&mut successful_disk, 0, &mut successful_mounted, &candidate), Ok(1));
+        let flush_count = successful_disk.flushes;
+        assert!(flush_count >= 6, "mutation must exercise data, redo, commit and home flushes");
+
+        for failed_flush in 1..=flush_count {
+            let mut disk = PowerCutDisk::from_image(&initial);
+            disk.fail_flush_at = Some(failed_flush);
+            let mut mounted = initial.clone();
+            assert!(
+                persist_mutation(&mut disk, 0, &mut mounted, &candidate).is_err(),
+                "flush cut {failed_flush} must interrupt the mutation"
+            );
+
+            disk.power_cut();
+            let mut recovered = disk.durable_image();
+            let _ = recover_sysfs2(&mut disk, 0, &mut recovered).unwrap();
+            assert_recovered_file_state(&recovered);
+            let first_recovered = recovered.clone();
+            assert_eq!(recover_sysfs2(&mut disk, 0, &mut recovered), Ok(false));
+            assert_eq!(recovered, first_recovered, "recovery changed image after flush cut {failed_flush}");
+        }
+    }
+
+    #[test]
+    fn committed_file_creation_replay_is_idempotent_across_repeated_recovery_passes() {
+        let initial = fixture();
+        let candidate = candidate_with_file_data(&initial);
+        let mut disk = PowerCutDisk::from_image(&initial);
+        let mut mounted = initial.clone();
+        assert_eq!(persist_mutation_inner(&mut disk, 0, &mut mounted, &candidate, true), Ok(1));
+
+        disk.power_cut();
+        let mut recovered = disk.durable_image();
+        assert_eq!(recover_sysfs2(&mut disk, 0, &mut recovered), Ok(true));
+        assert_recovered_file_state(&recovered);
+        let committed = recovered.clone();
+        for _ in 0..3 {
+            assert_eq!(recover_sysfs2(&mut disk, 0, &mut recovered), Ok(false));
+            assert_eq!(recovered, committed);
+        }
+    }
+
 }
