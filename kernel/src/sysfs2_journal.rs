@@ -7,6 +7,60 @@ use alloc::vec::Vec;
 
 use crate::simple_fs2::{SimpleFs2Mut, Sysfs2Superblock};
 use crate::sysfs2_disk::{BlockDeviceError, SectorDevice, SECTOR_SIZE};
+use crate::sync::SpinLock;
+
+/// One global coordinator deliberately serializes every SYSFS2 volume for now.
+/// This is conservative but prevents aliased device adapters or duplicate
+/// mounted images from interleaving journal and metadata transactions. A
+/// per-volume coordinator can replace it once volume identity/lifetime is owned
+/// by the mount layer.
+static SYSFS2_TRANSACTION_LOCK: SpinLock<()> = SpinLock::new(());
+
+struct InterruptsDisabled {
+    #[cfg(target_os = "none")]
+    flags: usize,
+}
+
+impl InterruptsDisabled {
+    fn new() -> Self {
+        #[cfg(target_os = "none")]
+        {
+            let flags: usize;
+            // Prevent this CPU from being preempted while it owns the global
+            // transaction lock. Device I/O is synchronous and polling-based.
+            unsafe {
+                core::arch::asm!("pushfq", "pop {}", "cli", out(reg) flags);
+            }
+            Self { flags }
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for InterruptsDisabled {
+    fn drop(&mut self) {
+        #[cfg(target_os = "none")]
+        if self.flags & (1 << 9) != 0 {
+            // Restore the caller's interrupt-enable state, not an assumed state.
+            unsafe { core::arch::asm!("sti", options(nomem, nostack)); }
+        }
+    }
+}
+
+/// Execute a complete SYSFS2 operation under the transaction coordinator.
+/// Interrupts are disabled before lock acquisition to avoid same-CPU
+/// preemption deadlocks; the guard is dropped before interrupts are restored.
+pub(crate) fn with_transaction_lock<R>(operation: impl FnOnce() -> R) -> R {
+    let interrupts = InterruptsDisabled::new();
+    let lock = SYSFS2_TRANSACTION_LOCK.lock();
+    let result = operation();
+    drop(lock);
+    drop(interrupts);
+    result
+}
 
 const HEADER_MAGIC: &[u8; 8] = b"S2JHDR\0\0";
 const COMMIT_MAGIC: &[u8; 8] = b"S2JCOM\0\0";
@@ -88,7 +142,7 @@ pub fn commit_redo<D: SectorDevice>(
     volume: &mut [u8],
     metadata_images: &[(u32, [u8; SECTOR_SIZE])],
 ) -> Result<u64, JournalError> {
-    commit_redo_inner(device, start_lba, volume, metadata_images, true)
+    with_transaction_lock(|| commit_redo_inner(device, start_lba, volume, metadata_images, true))
 }
 
 fn commit_redo_inner<D: SectorDevice>(
@@ -104,7 +158,7 @@ fn commit_redo_inner<D: SectorDevice>(
     // Establish flush support before making any persistent change, and recover
     // any previously committed transaction before accepting a new one.
     flush(device)?;
-    recover_sysfs2(device, start_lba, volume)?;
+    recover_sysfs2_locked(device, start_lba, volume)?;
 
     let sb = parse_superblock(volume)?;
     let next_generation = sb.generation.checked_add(1).ok_or(JournalError::ArithmeticOverflow)?;
@@ -183,7 +237,7 @@ pub fn persist_mutation<D: SectorDevice>(
     mounted: &mut [u8],
     mutated: &[u8],
 ) -> Result<u64, JournalError> {
-    persist_mutation_inner(device, start_lba, mounted, mutated, false)
+    with_transaction_lock(|| persist_mutation_inner(device, start_lba, mounted, mutated, false))
 }
 
 /// Test-only crash boundary: persist data and a durable redo commit marker, but
@@ -196,7 +250,7 @@ pub fn persist_mutation_with_pending_redo<D: SectorDevice>(
     mounted: &mut [u8],
     mutated: &[u8],
 ) -> Result<u64, JournalError> {
-    persist_mutation_inner(device, start_lba, mounted, mutated, true)
+    with_transaction_lock(|| persist_mutation_inner(device, start_lba, mounted, mutated, true))
 }
 
 fn persist_mutation_inner<D: SectorDevice>(
@@ -347,6 +401,24 @@ fn make_superblock_image(volume: &[u8], generation: u64) -> Result<[u8; SECTOR_S
 /// Replay a committed transaction before mounting SYSFS2. Repeating recovery
 /// after a crash is safe: the target sectors are overwritten with identical images.
 pub fn recover_sysfs2<D: SectorDevice>(
+    device: &mut D,
+    start_lba: u64,
+    volume: &mut [u8],
+) -> Result<bool, JournalError> {
+    with_transaction_lock(|| recover_sysfs2_locked(device, start_lba, volume))
+}
+
+/// Recovery entry point for callers that already hold the global transaction
+/// coordinator (notably the complete mount/read/recovery sequence).
+pub(crate) fn recover_sysfs2_locked<D: SectorDevice>(
+    device: &mut D,
+    start_lba: u64,
+    volume: &mut [u8],
+) -> Result<bool, JournalError> {
+    recover_sysfs2_inner(device, start_lba, volume)
+}
+
+fn recover_sysfs2_inner<D: SectorDevice>(
     device: &mut D,
     start_lba: u64,
     volume: &mut [u8],
@@ -866,6 +938,38 @@ mod tests {
             let fs = SimpleFs2Mut::parse(&mut recovered_for_parse).unwrap();
             assert_eq!(fs.superblock.generation, if commit_was_durable { 1 } else { 0 });
         }
+    }
+
+    #[test]
+    fn transaction_coordinator_never_allows_overlapping_critical_sections() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::thread;
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let maximum = Arc::new(AtomicUsize::new(0));
+        let mut workers = Vec::new();
+        for _ in 0..6 {
+            let active = Arc::clone(&active);
+            let maximum = Arc::clone(&maximum);
+            workers.push(thread::spawn(move || {
+                for _ in 0..100 {
+                    with_transaction_lock(|| {
+                        let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        maximum.fetch_max(now, Ordering::SeqCst);
+                        for _ in 0..200 {
+                            core::hint::spin_loop();
+                        }
+                        active.fetch_sub(1, Ordering::SeqCst);
+                    });
+                }
+            }));
+        }
+        for worker in workers {
+            worker.join().expect("transaction worker");
+        }
+        assert_eq!(maximum.load(Ordering::SeqCst), 1);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
     }
 
     #[test]
