@@ -49,6 +49,10 @@ pub fn mount(allocator: &mut PhysicalFrameAllocator) -> Result<u64, RootFsError>
         .map_err(|_| RootFsError::DiskRead)?;
 
     if &header[0..6] == b"SYSFS2" {
+        // Enforce the rootfs memory budget before load_sysfs2 allocates the image.
+        let total_blocks = u32::from_le_bytes(header[14..18].try_into().map_err(|_| RootFsError::InvalidImage)?);
+        let image_size = (total_blocks as usize).checked_mul(SECTOR_BYTES).ok_or(RootFsError::InvalidImage)?;
+        if !valid_image_size(image_size) { return Err(RootFsError::InvalidImage); }
         // The loader performs journal recovery and complete SYSFS2 validation before mount.
         let mut sector_device = unsafe { VirtioBlkSectorDevice::new(&mut block, allocator) };
         let image = load_sysfs2(&mut sector_device, 0).map_err(|_| RootFsError::InvalidImage)?;
