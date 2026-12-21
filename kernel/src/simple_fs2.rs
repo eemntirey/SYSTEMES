@@ -26,6 +26,7 @@ pub enum Sysfs2Error {
     NotFound,
     AlreadyExists,
     DirectoryFull,
+    BufferTooSmall,
     FileTooLarge,
     RootInode,
     DirectoryNotEmpty,
@@ -335,6 +336,32 @@ impl<'a> SimpleFs2Mut<'a> {
             }
         }
         Err(Sysfs2Error::NotFound)
+    }
+
+    /// Read directory names as newline-separated entries from a stable entry index.
+    pub fn read_dir_at(&self, directory_index: u32, start_entry: usize, out: &mut [u8]) -> Result<(usize, usize), Sysfs2Error> {
+        let directory = self.inode(directory_index)?;
+        if !directory.is_directory() { return Err(Sysfs2Error::NotADirectory); }
+        let data_start = self.data_offset(directory.first_block)?;
+        let mut entry = start_entry;
+        let mut written = 0usize;
+        while entry < (directory.size / 4) as usize {
+            let offset = data_start.checked_add(entry.checked_mul(4).ok_or(Sysfs2Error::InvalidExtent)?)
+                .ok_or(Sysfs2Error::InvalidExtent)?;
+            let child_index = get_u32(self.image, offset).ok_or(Sysfs2Error::InvalidInode)?;
+            let child = self.inode(child_index)?;
+            let name = child.name_str().ok_or(Sysfs2Error::InvalidName)?;
+            let needed = name.len().checked_add(1).ok_or(Sysfs2Error::FileTooLarge)?;
+            if needed > out.len().saturating_sub(written) {
+                if written == 0 { return Err(Sysfs2Error::BufferTooSmall); }
+                break;
+            }
+            out[written..written + name.len()].copy_from_slice(name.as_bytes());
+            out[written + name.len()] = b'\\n';
+            written += needed;
+            entry += 1;
+        }
+        Ok((written, entry))
     }
 
     /// Create a file, reserve its data extent, and populate it as one in-memory
