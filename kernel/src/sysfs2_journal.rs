@@ -158,7 +158,11 @@ fn commit_redo_inner<D: SectorDevice>(
     // Establish flush support before making any persistent change, and recover
     // any previously committed transaction before accepting a new one.
     flush(device)?;
-    recover_sysfs2_locked(device, start_lba, volume)?;
+    if recover_sysfs2_locked(device, start_lba, volume)? {
+        // The caller's metadata images were prepared from the pre-recovery
+        // snapshot. Do not commit them over the newly recovered generation.
+        return Err(JournalError::GenerationMismatch);
+    }
 
     let sb = parse_superblock(volume)?;
     let next_generation = sb.generation.checked_add(1).ok_or(JournalError::ArithmeticOverflow)?;
@@ -262,6 +266,13 @@ fn persist_mutation_inner<D: SectorDevice>(
 ) -> Result<u64, JournalError> {
     if mounted.len() != mutated.len() || mounted.len() < SECTOR_SIZE {
         return Err(JournalError::InvalidVolume);
+    }
+    // Recover a previously committed transaction before writing any new file
+    // data. If recovery changes the mounted generation, the candidate was
+    // derived from a stale snapshot and must be rebuilt by the caller.
+    flush(device)?;
+    if recover_sysfs2_locked(device, start_lba, mounted)? {
+        return Err(JournalError::GenerationMismatch);
     }
     let sb = parse_superblock(mounted)?;
     let candidate_sb = parse_superblock(mutated)?;
