@@ -242,6 +242,56 @@ mod tests {
     use std::vec;
     use std::vec::Vec;
 
+    fn make_sysfs2_image() -> Vec<u8> {
+        const BS: usize = 512;
+        let (inode_count, data_blocks) = (8u32, 16u32);
+        let (inode_bitmap, data_bitmap, journal, inode_table, data_start) = (1u32, 2u32, 3u32, 13u32, 14u32);
+        let total = data_start + data_blocks;
+        let mut image = vec![0u8; total as usize * BS];
+        image[0..6].copy_from_slice(b"SYSFS2");
+        image[6..10].copy_from_slice(&2u32.to_le_bytes());
+        image[10..14].copy_from_slice(&(BS as u32).to_le_bytes());
+        image[14..18].copy_from_slice(&total.to_le_bytes());
+        image[18..22].copy_from_slice(&inode_count.to_le_bytes());
+        image[22..26].copy_from_slice(&0u32.to_le_bytes());
+        image[26..30].copy_from_slice(&inode_bitmap.to_le_bytes());
+        image[30..34].copy_from_slice(&1u32.to_le_bytes());
+        image[34..38].copy_from_slice(&data_bitmap.to_le_bytes());
+        image[38..42].copy_from_slice(&1u32.to_le_bytes());
+        image[42..46].copy_from_slice(&journal.to_le_bytes());
+        image[46..50].copy_from_slice(&10u32.to_le_bytes());
+        image[50..54].copy_from_slice(&inode_table.to_le_bytes());
+        image[54..58].copy_from_slice(&1u32.to_le_bytes());
+        image[58..62].copy_from_slice(&data_start.to_le_bytes());
+        image[62..66].copy_from_slice(&data_blocks.to_le_bytes());
+        image[BS] = 0b11;
+        for bit in inode_count..4096 { image[BS + bit as usize / 8] |= 1 << (bit % 8); }
+        image[2 * BS] = 0b11;
+        for bit in data_blocks..4096 { image[2 * BS + bit as usize / 8] |= 1 << (bit % 8); }
+        let root = inode_table as usize * BS;
+        image[root..root + 2].copy_from_slice(&1u16.to_le_bytes());
+        image[root + 2..root + 6].copy_from_slice(&4u32.to_le_bytes());
+        image[root + 6..root + 10].copy_from_slice(&1u32.to_le_bytes());
+        image[root + 10..root + 14].copy_from_slice(&1u32.to_le_bytes());
+        image[root + 14..root + 18].copy_from_slice(b"root");
+        let file = root + 64;
+        image[file + 2..file + 6].copy_from_slice(&5u32.to_le_bytes());
+        image[file + 6..file + 10].copy_from_slice(&0u32.to_le_bytes());
+        image[file + 10..file + 14].copy_from_slice(&1u32.to_le_bytes());
+        image[file + 14..file + 23].copy_from_slice(b"hello.txt");
+        let directory = (data_start as usize + 1) * BS;
+        image[directory..directory + 4].copy_from_slice(&1u32.to_le_bytes());
+        image[data_start as usize * BS..data_start as usize * BS + 5].copy_from_slice(b"hello");
+        let mut crc = 0xFFFF_FFFFu32;
+        for (index, byte) in image[..BS].iter().enumerate() {
+            let value = if (74..78).contains(&index) { 0 } else { *byte };
+            crc ^= value as u32;
+            for _ in 0..8 { crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 }; }
+        }
+        image[74..78].copy_from_slice(&(!crc).to_le_bytes());
+        image
+    }
+
     fn make_test_image() -> Vec<u8> {
         let mut data = vec![0; 1536];
         data[0..6].copy_from_slice(b"SYSFS1");
@@ -264,6 +314,23 @@ mod tests {
         let mut vfs = Vfs::new();
         vfs.mount(fs).expect("mount SYSFS image");
         vfs
+    }
+
+    #[test]
+    fn sysfs2_mount_open_read_and_readdir_use_the_existing_vfs_contract() {
+        let image = make_sysfs2_image();
+        let mut vfs = Vfs::new();
+        vfs.mount_sysfs2(image).expect("mount valid SYSFS2 image");
+        let file = vfs.open("/hello.txt").expect("open SYSFS2 file");
+        let mut content = [0u8; 8];
+        assert_eq!(vfs.read(file, &mut content), Ok(5));
+        assert_eq!(&content[..5], b"hello");
+        assert_eq!(vfs.read(file, &mut content), Ok(0));
+        vfs.close(file).unwrap();
+        let root = vfs.open("/").expect("open SYSFS2 root");
+        let mut names = [0u8; 32];
+        let count = vfs.read_dir(root, &mut names).expect("read SYSFS2 root");
+        assert_eq!(&names[..count], b"hello.txt\\n");
     }
 
     #[test]
