@@ -148,7 +148,7 @@ impl<'a> Vfs<'a> {
                     break;
                 }
                 buf[written..written + name.len()].copy_from_slice(name.as_bytes());
-                buf[written + name.len()] = b'\\n';
+                buf[written + name.len()] = b'\n';
                 written += needed;
                 entry_offset += 1;
             }
@@ -330,7 +330,7 @@ mod tests {
         let root = vfs.open("/").expect("open SYSFS2 root");
         let mut names = [0u8; 32];
         let count = vfs.read_dir(root, &mut names).expect("read SYSFS2 root");
-        assert_eq!(&names[..count], b"hello.txt\\n");
+        assert_eq!(&names[..count], b"hello.txt\n");
     }
 
     #[test]
