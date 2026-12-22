@@ -443,66 +443,6 @@ fn read_user_file(descriptor: u64, user_buffer: u64, length: u64) -> u64 {
     }
 }
 
-/// Copy user bytes in bounded chunks and commit each chunk before reporting it written.
-fn write_user_file(descriptor: u64, user_buffer: u64, length: u64) -> u64 {
-    let descriptor = match u32::try_from(descriptor) {
-        Ok(descriptor) if descriptor >= crate::file_descriptors::FIRST_FILE_DESCRIPTOR => descriptor,
-        _ => return ERROR_BAD_FD,
-    };
-    if length != 0 {
-        if !is_user_range(user_buffer, length) {
-            return ERROR_BAD_ADDRESS;
-        }
-        // SAFETY: The complete source range is canonical and bounded before page-table inspection.
-        if !unsafe { user_range_is_mapped(user_buffer, length, false) } {
-            return ERROR_BAD_ADDRESS;
-        }
-    }
-
-    match with_current_process_file_table(|table| {
-        let handle = match table.get(descriptor) {
-            Ok(handle) => handle,
-            Err(error) => return map_file_table_error(error),
-        };
-        if length == 0 {
-            return 0;
-        }
-
-        let mut total = 0u64;
-        let mut chunk = [0u8; FILE_READ_CHUNK];
-        while total < length {
-            let chunk_len = core::cmp::min(length - total, FILE_READ_CHUNK as u64) as usize;
-            {
-                let _guard = crate::uaccess::UserAccessGuard::new();
-                for (index, byte) in chunk[..chunk_len].iter_mut().enumerate() {
-                    let Some(address) = user_buffer.checked_add(total + index as u64) else {
-                        return if total == 0 { ERROR_BAD_ADDRESS } else { total };
-                    };
-                    // SAFETY: The complete source range was validated and SMAP is scoped.
-                    *byte = unsafe { core::ptr::read_volatile(address as *const u8) };
-                }
-            }
-
-            let count = match crate::rootfs::write_sysfs2_file(handle, &chunk[..chunk_len]) {
-                Some(Ok(count)) => count,
-                Some(Err(error)) => return if total == 0 { map_vfs_error(error) } else { total },
-                None => return if total == 0 { ERROR_NO_DEVICE } else { total },
-            };
-            if count > chunk_len {
-                return if total == 0 { ERROR_IO } else { total };
-            }
-            total += count as u64;
-            if count < chunk_len {
-                break;
-            }
-        }
-        total
-    }) {
-        Ok(result) => result,
-        Err(error) => error,
-    }
-}
-
 #[repr(C)]
 pub(crate) struct SyscallFrame {
     pub r15: u64,
