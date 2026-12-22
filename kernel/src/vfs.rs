@@ -22,6 +22,9 @@ pub enum VfsError {
     Busy,
     IoError,
     BadHandle,
+    AlreadyExists,
+    DirectoryNotEmpty,
+    RootInode,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -193,6 +196,82 @@ impl<'a> Vfs<'a> {
         Ok(())
     }
 
+    /// Create an empty SYSFS2 directory and commit its namespace/allocation changes.
+    pub fn create_dir_persistent<D: SectorDevice + ?Sized>(
+        &mut self,
+        path: &str,
+        device: &mut D,
+        start_lba: u64,
+    ) -> Result<(), VfsError> {
+        let mounted = self.sysfs2.as_mut().ok_or(VfsError::NotMounted)?;
+        let (parent_path, name) = split_mutation_path(path)?;
+        let mut candidate = mounted.clone();
+        let parent = resolve_sysfs2_path(&mut candidate, parent_path)?;
+        {
+            let mut fs = SimpleFs2Mut::parse(&mut candidate).map_err(map_sysfs2_error)?;
+            fs.create_dir(parent, name).map_err(map_sysfs2_error)?;
+        }
+        persist_mutation(device, start_lba, mounted, &candidate).map_err(|_| VfsError::IoError)?;
+        Ok(())
+    }
+
+    /// Remove a regular SYSFS2 file and reclaim its inode/extent atomically.
+    pub fn remove_file_persistent<D: SectorDevice + ?Sized>(
+        &mut self,
+        path: &str,
+        device: &mut D,
+        start_lba: u64,
+    ) -> Result<(), VfsError> {
+        let mounted = self.sysfs2.as_mut().ok_or(VfsError::NotMounted)?;
+        let (parent_path, name) = split_mutation_path(path)?;
+        let mut candidate = mounted.clone();
+        let parent = resolve_sysfs2_path(&mut candidate, parent_path)?;
+        {
+            let mut fs = SimpleFs2Mut::parse(&mut candidate).map_err(map_sysfs2_error)?;
+            fs.remove_file(parent, name).map_err(map_sysfs2_error)?;
+        }
+        persist_mutation(device, start_lba, mounted, &candidate).map_err(|_| VfsError::IoError)?;
+        Ok(())
+    }
+
+    /// Remove an empty SYSFS2 directory; recursive deletion is intentionally unsupported.
+    pub fn remove_empty_dir_persistent<D: SectorDevice + ?Sized>(
+        &mut self,
+        path: &str,
+        device: &mut D,
+        start_lba: u64,
+    ) -> Result<(), VfsError> {
+        let mounted = self.sysfs2.as_mut().ok_or(VfsError::NotMounted)?;
+        let (parent_path, name) = split_mutation_path(path)?;
+        let mut candidate = mounted.clone();
+        let parent = resolve_sysfs2_path(&mut candidate, parent_path)?;
+        {
+            let mut fs = SimpleFs2Mut::parse(&mut candidate).map_err(map_sysfs2_error)?;
+            fs.remove_empty_dir(parent, name).map_err(map_sysfs2_error)?;
+        }
+        persist_mutation(device, start_lba, mounted, &candidate).map_err(|_| VfsError::IoError)?;
+        Ok(())
+    }
+
+    /// Change a regular file's logical size and durably commit its inode metadata.
+    pub fn truncate_file_persistent<D: SectorDevice + ?Sized>(
+        &mut self,
+        path: &str,
+        size: u32,
+        device: &mut D,
+        start_lba: u64,
+    ) -> Result<(), VfsError> {
+        let mounted = self.sysfs2.as_mut().ok_or(VfsError::NotMounted)?;
+        let mut candidate = mounted.clone();
+        let inode = resolve_sysfs2_path(&mut candidate, path)?;
+        {
+            let mut fs = SimpleFs2Mut::parse(&mut candidate).map_err(map_sysfs2_error)?;
+            fs.truncate_file(inode, size).map_err(map_sysfs2_error)?;
+        }
+        persist_mutation(device, start_lba, mounted, &candidate).map_err(|_| VfsError::IoError)?;
+        Ok(())
+    }
+
     /// Write at the current file offset and advance it only after durable commit.
     pub fn write_persistent<D: SectorDevice + ?Sized>(
         &mut self,
@@ -253,6 +332,19 @@ impl Default for Vfs<'_> {
     }
 }
 
+fn split_mutation_path(path: &str) -> Result<(&str, &str), VfsError> {
+    if path.is_empty() || !path.starts_with('/') || path == "/" {
+        return Err(VfsError::InvalidPath);
+    }
+    let (parent, name) = path.rsplit_once('/').ok_or(VfsError::InvalidPath)?;
+    if name.is_empty() || name == "." || name == ".." {
+        return Err(VfsError::InvalidPath);
+    }
+    if name.len() > 46 { return Err(VfsError::NameTooLong); }
+    let parent = if parent.is_empty() { "/" } else { parent };
+    Ok((parent, name))
+}
+
 fn resolve_sysfs2_path(image: &mut [u8], path: &str) -> Result<u32, VfsError> {
     if path.is_empty() || !path.starts_with('/') { return Err(VfsError::InvalidPath); }
     let fs = SimpleFs2Mut::parse(image).map_err(map_sysfs2_error)?;
@@ -272,6 +364,9 @@ fn map_sysfs2_error(error: Sysfs2Error) -> VfsError {
         Sysfs2Error::NotADirectory => VfsError::NotADirectory,
         Sysfs2Error::IsDirectory => VfsError::IsDirectory,
         Sysfs2Error::BufferTooSmall => VfsError::BufferTooSmall,
+        Sysfs2Error::AlreadyExists => VfsError::AlreadyExists,
+        Sysfs2Error::DirectoryNotEmpty => VfsError::DirectoryNotEmpty,
+        Sysfs2Error::RootInode => VfsError::RootInode,
         Sysfs2Error::InvalidName => VfsError::NameTooLong,
         _ => VfsError::IoError,
     }
