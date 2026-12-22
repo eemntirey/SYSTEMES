@@ -37,7 +37,7 @@ Errors are returned in `RAX` as negative errno values:
 | `-19` | `ENODEV` | No mounted root filesystem |
 | `-20` | `ENOTDIR` | `SYS_READDIR` target is a file, or a path component is not a directory |
 | `-21` | `EISDIR` | `SYS_READ` attempted on a directory handle |
-| `-75` | `EOVERFLOW` | `SYS_READDIR` buffer cannot fit the next complete name |\n| `-17` | `EEXIST` | A directory entry with that name already exists |\n| `-39` | `ENOTEMPTY` | `SYS_RMDIR` target directory is not empty |
+| `-75` | `EOVERFLOW` | `SYS_READDIR` buffer cannot fit the next complete name |\n| `-17` | `EEXIST` | A directory entry with that name already exists |\n| `-39` | `ENOTEMPTY` | `SYS_RMDIR` target directory is not empty |\n| `-16` | `EBUSY` | Target inode is still referenced by an open VFS handle |
 | `-22` | `EINVAL` | Invalid path or syscall argument |
 | `-24` | `EMFILE` | Process has reached the 16-open-file limit |
 | `-36` | `ENAMETOOLONG` | Path exceeds the supported length |
