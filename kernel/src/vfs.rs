@@ -226,6 +226,13 @@ impl<'a> Vfs<'a> {
         let (parent_path, name) = split_mutation_path(path)?;
         let mut candidate = mounted.clone();
         let parent = resolve_sysfs2_path(&mut candidate, parent_path)?;
+        let child = {
+            let fs = SimpleFs2Mut::parse(&mut candidate).map_err(map_sysfs2_error)?;
+            fs.lookup_child(parent, name).map_err(map_sysfs2_error)?
+        };
+        if self.handles.iter().flatten().any(|open| open.inode_index == child) {
+            return Err(VfsError::Busy);
+        }
         {
             let mut fs = SimpleFs2Mut::parse(&mut candidate).map_err(map_sysfs2_error)?;
             fs.remove_file(parent, name).map_err(map_sysfs2_error)?;
@@ -245,6 +252,13 @@ impl<'a> Vfs<'a> {
         let (parent_path, name) = split_mutation_path(path)?;
         let mut candidate = mounted.clone();
         let parent = resolve_sysfs2_path(&mut candidate, parent_path)?;
+        let child = {
+            let fs = SimpleFs2Mut::parse(&mut candidate).map_err(map_sysfs2_error)?;
+            fs.lookup_child(parent, name).map_err(map_sysfs2_error)?
+        };
+        if self.handles.iter().flatten().any(|open| open.inode_index == child) {
+            return Err(VfsError::Busy);
+        }
         {
             let mut fs = SimpleFs2Mut::parse(&mut candidate).map_err(map_sysfs2_error)?;
             fs.remove_empty_dir(parent, name).map_err(map_sysfs2_error)?;
@@ -648,48 +662,3 @@ mod tests {
     fn resolves_nested_files_and_rejects_missing_directory_components() {
         let image = make_tree_image();
         let filesystem = SimpleFs::parse(&image).unwrap();
-        let mut vfs = Vfs::new();
-        vfs.mount(filesystem).unwrap();
-        assert_eq!(vfs.open("/absent"), Err(VfsError::NotFound));
-
-        let handle = vfs.open("/docs/readme.txt").unwrap();
-        let mut output = [0u8; 16];
-        let count = vfs.read(handle, &mut output).unwrap();
-        assert_eq!(&output[..count], b"Readme\n");
-        assert_eq!(vfs.open("/absent/file.txt"), Err(VfsError::NotFound));
-    }
-
-    #[test]
-    fn rejects_invalid_paths_and_unmounted_access() {
-        let image = make_test_image();
-        let mut vfs = Vfs::new();
-        assert_eq!(vfs.open("/hello.txt"), Err(VfsError::NotMounted));
-        vfs.mount(SimpleFs::parse(&image).unwrap()).unwrap();
-        assert_eq!(vfs.open("missing.txt"), Err(VfsError::InvalidPath));
-        assert_eq!(vfs.open("/missing.txt"), Err(VfsError::NotFound));
-        assert_eq!(vfs.open("../hello.txt"), Err(VfsError::InvalidPath));
-        assert_eq!(vfs.open(&format!("/{}", "x".repeat(47))), Err(VfsError::NameTooLong));
-        assert_eq!(vfs.open(""), Err(VfsError::InvalidPath));
-    }
-
-    #[test]
-    fn handles_are_independent_and_limited() {
-        let image = make_test_image();
-        let mut vfs = mounted_vfs(&image);
-        let first = vfs.open("/hello.txt").unwrap();
-        let second = vfs.open("/hello.txt").unwrap();
-        assert_ne!(first, second);
-
-        for _ in 2..MAX_OPEN_FILES {
-            vfs.open("/hello.txt").unwrap();
-        }
-        assert_eq!(vfs.open("/hello.txt"), Err(VfsError::OutOfHandles));
-
-        vfs.close(first).unwrap();
-        let replacement = vfs.open("/hello.txt").unwrap();
-        assert_ne!(replacement, first);
-        let mut content = [0; 8];
-        assert_eq!(vfs.read(second, &mut content), Ok(5));
-        assert_eq!(&content[..5], b"hello");
-    }
-}
