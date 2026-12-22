@@ -661,7 +661,8 @@ mod tests {
     #[test]
     fn resolves_nested_files_and_rejects_missing_directory_components() {
         let image = make_tree_image();
-        let filesystem = SimpleFs::parse(&image).unwrap();        let mut vfs = Vfs::new();
+        let filesystem = SimpleFs::parse(&image).unwrap();
+        let mut vfs = Vfs::new();
         vfs.mount(filesystem).unwrap();
         assert_eq!(vfs.open("/absent"), Err(VfsError::NotFound));
 
