@@ -1,4 +1,4 @@
-//! Read-only VFS over a mounted SYSFS filesystem.
+//! VFS over mounted SYSFS1 (read-only) and SYSFS2 (journal-backed writable) filesystems.
 
 use crate::simple_fs::{Inode, SimpleFs, SimpleFsError};
 use crate::simple_fs2::{SimpleFs2Mut, Sysfs2Error};
@@ -69,8 +69,8 @@ impl<'a> Vfs<'a> {
         Ok(())
     }
 
-    /// Mount an owned, validated SYSFS2 image. This backend is read-only until
-    /// the live block-device persistence handle is attached by the disk layer.
+    /// Mount an owned, validated SYSFS2 image. Persistent mutations use the
+    /// live block-device handle supplied by the root filesystem layer.
     pub fn mount_sysfs2(&mut self, mut image: Vec<u8>) -> Result<(), VfsError> {
         if self.handles.iter().any(Option::is_some) { return Err(VfsError::Busy); }
         let fs = SimpleFs2Mut::parse(&mut image).map_err(map_sysfs2_error)?;
@@ -370,6 +370,63 @@ mod tests {
         let mut vfs = Vfs::new();
         vfs.mount(fs).expect("mount SYSFS image");
         vfs
+    }
+
+    struct MemoryDisk {
+        sectors: Vec<[u8; 512]>,
+    }
+
+    impl crate::sysfs2_disk::SectorDevice for MemoryDisk {
+        fn capacity_sectors(&self) -> u64 { self.sectors.len() as u64 }
+        fn read_sector(&mut self, lba: u64, sector: &mut [u8; 512]) -> Result<(), crate::sysfs2_disk::BlockDeviceError> {
+            let source = self.sectors.get(lba as usize).ok_or(crate::sysfs2_disk::BlockDeviceError::OutOfRange)?;
+            sector.copy_from_slice(source);
+            Ok(())
+        }
+        fn write_sector(&mut self, lba: u64, sector: &[u8; 512]) -> Result<(), crate::sysfs2_disk::BlockDeviceError> {
+            let target = self.sectors.get_mut(lba as usize).ok_or(crate::sysfs2_disk::BlockDeviceError::OutOfRange)?;
+            target.copy_from_slice(sector);
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<(), crate::sysfs2_disk::BlockDeviceError> { Ok(()) }
+    }
+
+    impl MemoryDisk {
+        fn from_image(image: &[u8]) -> Self {
+            let sectors = image.chunks_exact(512).map(|chunk| {
+                let mut sector = [0u8; 512];
+                sector.copy_from_slice(chunk);
+                sector
+            }).collect();
+            Self { sectors }
+        }
+        fn image(&self) -> Vec<u8> {
+            self.sectors.iter().flat_map(|sector| sector.iter().copied()).collect()
+        }
+    }
+
+    #[test]
+    fn sysfs2_create_and_write_are_committed_and_survive_remount() {
+        let image = make_sysfs2_image();
+        let mut disk = MemoryDisk::from_image(&image);
+        let mut vfs = Vfs::new();
+        vfs.mount_sysfs2(image).expect("mount valid SYSFS2 image");
+
+        vfs.create_file_persistent("/created.bin", &mut disk, 0)
+            .expect("persist new file");
+        let handle = vfs.open("/created.bin").expect("open created file");
+        assert_eq!(vfs.write_persistent(handle, b"durable payload", &mut disk, 0), Ok(15));
+        vfs.close(handle).unwrap();
+
+        let mut persisted = crate::sysfs2_disk::load_sysfs2(&mut disk, 0)
+            .expect("reload committed SYSFS2 image");
+        let mut fs = SimpleFs2Mut::parse(&mut persisted).expect("validate persisted image");
+        let inode = fs.lookup_child(fs.superblock.root_inode, "created.bin").unwrap();
+        let record = fs.inode(inode).unwrap();
+        let mut contents = [0u8; 32];
+        let count = fs.read_file_at(&record, 0, &mut contents).unwrap();
+        assert_eq!(&contents[..count], b"durable payload");
+        assert_eq!(fs.superblock.generation, 2);
     }
 
     #[test]
