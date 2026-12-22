@@ -421,7 +421,8 @@ mod tests {
         let mut persisted = crate::sysfs2_disk::load_sysfs2(&mut disk, 0)
             .expect("reload committed SYSFS2 image");
         let mut fs = SimpleFs2Mut::parse(&mut persisted).expect("validate persisted image");
-        let inode = fs.lookup_child(fs.superblock.root_inode, "created.bin").unwrap();
+        let root_inode = fs.superblock.root_inode;
+        let inode = fs.lookup_child(root_inode, "created.bin").unwrap();
         let record = fs.inode(inode).unwrap();
         let mut contents = [0u8; 32];
         let count = fs.read_file_at(&record, 0, &mut contents).unwrap();
