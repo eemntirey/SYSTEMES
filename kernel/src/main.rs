@@ -1387,6 +1387,10 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
     if apic_timer_ready
         && !cfg!(feature = "qemu-exception-test")
         && !LAUNCH_USER_SHELL
+        && !cfg!(any(
+            feature = "qemu-sysfs2-ring3-write-test",
+            feature = "qemu-sysfs2-ring3-verify-test",
+        ))
     {
         loop {
             // SAFETY: Idle with interrupts enabled; Local APIC timer remains active.
