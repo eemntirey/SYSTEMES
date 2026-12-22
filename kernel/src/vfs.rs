@@ -167,7 +167,7 @@ impl<'a> Vfs<'a> {
 
     /// Create an empty SYSFS2 file and persist its namespace/allocation changes.
     /// SYSFS1 remains intentionally read-only.
-    pub fn create_file_persistent<D: SectorDevice>(
+    pub fn create_file_persistent<D: SectorDevice + ?Sized>(
         &mut self,
         path: &str,
         device: &mut D,
@@ -194,7 +194,7 @@ impl<'a> Vfs<'a> {
     }
 
     /// Write at the current file offset and advance it only after durable commit.
-    pub fn write_persistent<D: SectorDevice>(
+    pub fn write_persistent<D: SectorDevice + ?Sized>(
         &mut self,
         handle: FileHandle,
         bytes: &[u8],
