@@ -108,6 +108,164 @@ fn build_program(verify: bool) -> ([u8; 256], usize) {
     (code, length)
 }
 
+
+const LIFECYCLE_DIR: &[u8] = b"/work";
+const LIFECYCLE_TEMP: &[u8] = b"/work/tmp.txt";
+const LIFECYCLE_KEEP: &[u8] = b"/lifecycle.txt";
+const TEMP_PAYLOAD: &[u8] = b"abcdefgh";
+const KEEP_PAYLOAD: &[u8] = b"persistent";
+
+fn emit_path_call(
+    code: &mut [u8],
+    length: &mut usize,
+    syscall: u32,
+    path_index: usize,
+    paths: [&[u8]; 3],
+    path_leas: &mut [(usize, usize); 32],
+    path_lease_count: &mut usize,
+    size: Option<u32>,
+    result_slot: u8,
+) {
+    emit_imm32(code, length, 0xB8, syscall);
+    let lea = emit_lea_rdi(code, length);
+    path_leas[*path_lease_count] = (lea, path_index);
+    *path_lease_count += 1;
+    emit_imm32(code, length, 0xBE, paths[path_index].len() as u32);
+    if let Some(size) = size {
+        emit_imm32(code, length, 0xBA, size);
+    }
+    emit(code, length, &[0x0F, 0x05]);
+    emit_store_rax(code, length, result_slot);
+}
+
+fn emit_open_path(
+    code: &mut [u8],
+    length: &mut usize,
+    path_index: usize,
+    paths: [&[u8]; 3],
+    path_leas: &mut [(usize, usize); 32],
+    path_lease_count: &mut usize,
+    result_slot: u8,
+) {
+    emit_imm32(code, length, 0xB8, systemes_kernel::syscall::SYS_OPEN as u32);
+    let lea = emit_lea_rdi(code, length);
+    path_leas[*path_lease_count] = (lea, path_index);
+    *path_lease_count += 1;
+    emit_imm32(code, length, 0xBE, paths[path_index].len() as u32);
+    emit(code, length, &[0x0F, 0x05, 0x49, 0x89, 0xC4]);
+    emit_store_rax(code, length, result_slot);
+}
+
+fn emit_close_fd(code: &mut [u8], length: &mut usize, result_slot: u8) {
+    emit_imm32(code, length, 0xB8, systemes_kernel::syscall::SYS_CLOSE as u32);
+    emit(code, length, &[0x4C, 0x89, 0xE7, 0x0F, 0x05]);
+    emit_store_rax(code, length, result_slot);
+}
+
+fn emit_write_fd(
+    code: &mut [u8],
+    length: &mut usize,
+    payload: &[u8],
+    payload_lea: &mut Option<usize>,
+    result_slot: u8,
+) {
+    emit_imm32(code, length, 0xB8, systemes_kernel::syscall::SYS_WRITE as u32);
+    emit(code, length, &[0x4C, 0x89, 0xE7]);
+    *payload_lea = Some(emit_lea_rsi(code, length));
+    emit_imm32(code, length, 0xBA, payload.len() as u32);
+    emit(code, length, &[0x0F, 0x05]);
+    emit_store_rax(code, length, result_slot);
+}
+
+fn emit_read_fd(
+    code: &mut [u8],
+    length: &mut usize,
+    capacity: u32,
+    stack_displacement: u8,
+    result_slot: u8,
+) {
+    emit_imm32(code, length, 0xB8, systemes_kernel::syscall::SYS_READ as u32);
+    emit(code, length, &[0x4C, 0x89, 0xE7, 0x48, 0x8D, 0x74, 0x24, stack_displacement]);
+    emit_imm32(code, length, 0xBA, capacity);
+    emit(code, length, &[0x0F, 0x05]);
+    emit_store_rax(code, length, result_slot);
+}
+
+fn build_lifecycle_program(verify: bool) -> ([u8; 1024], usize) {
+    let mut code = [0u8; 1024];
+    let mut length = 0usize;
+    let paths = [LIFECYCLE_DIR, LIFECYCLE_TEMP, LIFECYCLE_KEEP];
+    let mut path_leas = [(0usize, 0usize); 32];
+    let mut path_lease_count = 0usize;
+    let mut payload_lea = None;
+    let mut payload_index = 0usize;
+
+    if verify {
+        emit_open_path(&mut code, &mut length, 2, paths, &mut path_leas, &mut path_lease_count, 0xF8);
+        emit_read_fd(&mut code, &mut length, 12, 0x80, 0xF0);
+        emit_close_fd(&mut code, &mut length, 0xE8);
+        // The temporary directory must remain absent after its removal.
+        emit_open_path(&mut code, &mut length, 0, paths, &mut path_leas, &mut path_lease_count, 0xE0);
+    } else {
+        emit_path_call(&mut code, &mut length, systemes_kernel::syscall::SYS_MKDIR as u32, 0,
+            paths, &mut path_leas, &mut path_lease_count, None, 0xF8);
+        emit_path_call(&mut code, &mut length, systemes_kernel::syscall::SYS_CREATE as u32, 1,
+            paths, &mut path_leas, &mut path_lease_count, None, 0xF0);
+        emit_open_path(&mut code, &mut length, 1, paths, &mut path_leas, &mut path_lease_count, 0xE8);
+        payload_index = 1;
+        emit_write_fd(&mut code, &mut length, TEMP_PAYLOAD, &mut payload_lea, 0xE0);
+        emit_close_fd(&mut code, &mut length, 0xD8);
+
+        emit_open_path(&mut code, &mut length, 1, paths, &mut path_leas, &mut path_lease_count, 0xD0);
+        emit_path_call(&mut code, &mut length, systemes_kernel::syscall::SYS_TRUNCATE as u32, 1,
+            paths, &mut path_leas, &mut path_lease_count, Some(3), 0xC8);
+        emit_close_fd(&mut code, &mut length, 0xC0);
+        emit_open_path(&mut code, &mut length, 1, paths, &mut path_leas, &mut path_lease_count, 0xB8);
+        emit_read_fd(&mut code, &mut length, 8, 0x80, 0xB0);
+        emit_close_fd(&mut code, &mut length, 0xA8);
+        emit_path_call(&mut code, &mut length, systemes_kernel::syscall::SYS_UNLINK as u32, 1,
+            paths, &mut path_leas, &mut path_lease_count, None, 0xA0);
+        emit_path_call(&mut code, &mut length, systemes_kernel::syscall::SYS_RMDIR as u32, 0,
+            paths, &mut path_leas, &mut path_lease_count, None, 0x98);
+        emit_open_path(&mut code, &mut length, 0, paths, &mut path_leas, &mut path_lease_count, 0x90);
+
+        emit_path_call(&mut code, &mut length, systemes_kernel::syscall::SYS_CREATE as u32, 2,
+            paths, &mut path_leas, &mut path_lease_count, None, 0x88);
+        emit_open_path(&mut code, &mut length, 2, paths, &mut path_leas, &mut path_lease_count, 0x80);
+        payload_index = 2;
+        emit_write_fd(&mut code, &mut length, KEEP_PAYLOAD, &mut payload_lea, 0x78);
+        emit_close_fd(&mut code, &mut length, 0x70);
+        emit_path_call(&mut code, &mut length, systemes_kernel::syscall::SYS_TRUNCATE as u32, 2,
+            paths, &mut path_leas, &mut path_lease_count, Some(4), 0x68);
+        emit_path_call(&mut code, &mut length, systemes_kernel::syscall::SYS_TRUNCATE as u32, 2,
+            paths, &mut path_leas, &mut path_lease_count, Some(12), 0x60);
+        emit_open_path(&mut code, &mut length, 2, paths, &mut path_leas, &mut path_lease_count, 0x58);
+        emit_read_fd(&mut code, &mut length, 12, 0x40, 0x50);
+        emit_close_fd(&mut code, &mut length, 0x48);
+    }
+
+    emit_exit(&mut code, &mut length);
+    let mut path_offsets = [0usize; 3];
+    for (index, path) in paths.iter().enumerate() {
+        path_offsets[index] = length;
+        emit(&mut code, &mut length, path);
+    }
+    let payload = if payload_index == 1 { TEMP_PAYLOAD } else { KEEP_PAYLOAD };
+    let payload_offset = length;
+    if payload_lea.is_some() {
+        emit(&mut code, &mut length, payload);
+    }
+    for (lea, path_index) in path_leas[..path_lease_count].iter().copied() {
+        let displacement = (path_offsets[path_index] as i32) - (lea as i32 + 7);
+        code[lea + 3..lea + 7].copy_from_slice(&displacement.to_le_bytes());
+    }
+    if let Some(lea) = payload_lea {
+        let displacement = (payload_offset as i32) - (lea as i32 + 7);
+        code[lea + 3..lea + 7].copy_from_slice(&displacement.to_le_bytes());
+    }
+    (code, length)
+}
+
 pub fn run(
     allocator: &mut PhysicalFrameAllocator,
     kernel_root: u64,
@@ -132,7 +290,7 @@ pub fn run(
         return Err(b"SYSTEMES_KERNEL_FAIL: SYSFS2 Ring 3 test frame invalid\r\n");
     }
 
-    let (code, code_len) = build_program(verify);
+    let (code, code_len) = if lifecycle { build_lifecycle_program(verify) } else { build_program(verify) };
     unsafe {
         core::ptr::write_bytes(code_frame as *mut u8, 0, page_size as usize);
         core::ptr::write_bytes(stack_frame as *mut u8, 0, page_size as usize);
@@ -196,7 +354,62 @@ pub fn run(
     if exit_status != 0 {
         return Err(b"SYSTEMES_KERNEL_FAIL: SYSFS2 Ring 3 process returned failure status\r\n");
     }
-    if verify {
+    if lifecycle {
+        let no_entry = (-2i64) as u64;
+        if verify {
+            if read_slot(8) < systemes_kernel::file_descriptors::FIRST_FILE_DESCRIPTOR as u64
+                || read_slot(16) != 12
+                || read_slot(24) != 0
+                || read_slot(32) != no_entry
+            {
+                return Err(b"SYSTEMES_KERNEL_FAIL: Ring 3 lifecycle reboot verification failed\\r\\n");
+            }
+            let mut persisted = [0u8; 12];
+            for (index, byte) in persisted.iter_mut().enumerate() {
+                *byte = unsafe {
+                    core::ptr::read_volatile((stack_base + page_bytes as u64 - 16 - 128 + index as u64) as *const u8)
+                };
+            }
+            if &persisted[..4] != b"pers" || persisted[4..].iter().any(|byte| *byte != 0) {
+                return Err(b"SYSTEMES_KERNEL_FAIL: Ring 3 truncate growth exposed nonzero data\\r\\n");
+            }
+            unsafe { debug_write(b"SYSTEMES_TEST: SYSFS2 Ring 3 lifecycle reboot READ verified\\r\\n"); }
+        } else {
+            if read_slot(8) != 0 || read_slot(16) != 0
+                || read_slot(24) < systemes_kernel::file_descriptors::FIRST_FILE_DESCRIPTOR as u64
+                || read_slot(32) != TEMP_PAYLOAD.len() as u64
+                || read_slot(40) != 0 || read_slot(48) != 0
+                || read_slot(56) != 3 || read_slot(64) != 0
+                || read_slot(72) < systemes_kernel::file_descriptors::FIRST_FILE_DESCRIPTOR as u64
+                || read_slot(80) != KEEP_PAYLOAD.len() as u64
+                || read_slot(88) != 0 || read_slot(96) != 0
+                || read_slot(104) != 0
+                || read_slot(112) < systemes_kernel::file_descriptors::FIRST_FILE_DESCRIPTOR as u64
+                || read_slot(120) != 12 || read_slot(128) != 0
+            {
+                return Err(b"SYSTEMES_KERNEL_FAIL: Ring 3 lifecycle syscall sequence failed\\r\\n");
+            }
+            let mut temporary = [0u8; 8];
+            for (index, byte) in temporary.iter_mut().enumerate() {
+                *byte = unsafe {
+                    core::ptr::read_volatile((stack_base + page_bytes as u64 - 16 - 128 + index as u64) as *const u8)
+                };
+            }
+            if &temporary[..3] != b"abc" {
+                return Err(b"SYSTEMES_KERNEL_FAIL: Ring 3 partial truncate content mismatch\\r\\n");
+            }
+            let mut persisted = [0u8; 12];
+            for (index, byte) in persisted.iter_mut().enumerate() {
+                *byte = unsafe {
+                    core::ptr::read_volatile((stack_base + page_bytes as u64 - 16 - 192 + index as u64) as *const u8)
+                };
+            }
+            if &persisted[..4] != b"pers" || persisted[4..].iter().any(|byte| *byte != 0) {
+                return Err(b"SYSTEMES_KERNEL_FAIL: Ring 3 truncate growth content mismatch\\r\\n");
+            }
+            unsafe { debug_write(b"SYSTEMES_TEST: SYSFS2 Ring 3 MKDIR/CREATE/WRITE/TRUNCATE/UNLINK/RMDIR verified\\r\\n"); }
+        }
+    } else if verify {
         if read_slot(8) < systemes_kernel::file_descriptors::FIRST_FILE_DESCRIPTOR as u64
             || read_slot(16) != PAYLOAD.len() as u64
             || read_slot(24) != 0
