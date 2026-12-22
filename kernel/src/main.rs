@@ -252,7 +252,7 @@ fn run_qemu_virtio_vfs_test(
 /// A missing disk or an unreadable image is never fatal: the shell still starts
 /// and reports the missing filesystem when a file command is used.
 fn report_root_filesystem(allocator: &mut PhysicalFrameAllocator) {
-    unsafe { debug_write(b"SYSTEMES_TEST: SYSFS2 root mount entering\\r\\n"); }
+    unsafe { debug_write(b"SYSTEMES_TEST: SYSFS2 root mount entering\r\n"); }
     match rootfs::mount(allocator) {
         Ok(sectors) => {
             unsafe { debug_write(b"SYSTEMES: SYSFS root mounted from virtio-blk, sectors=") };
