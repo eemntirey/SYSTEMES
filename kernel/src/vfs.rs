@@ -740,6 +740,15 @@ mod tests {
         assert_eq!(&contents[..2], b"du");
         vfs.close(handle).expect("close truncated file handle");
 
+        vfs.truncate_file_persistent("/work/tmp.txt", 700, &mut disk, 0)
+            .expect("extend file with zero-filled growth");
+        let handle = vfs.open("/work/tmp.txt").expect("open extended file");
+        let mut extended = alloc::vec![0xFF; 700];
+        assert_eq!(vfs.read(handle, &mut extended), Ok(700));
+        assert_eq!(&extended[..2], b"du");
+        assert!(extended[2..].iter().all(|byte| *byte == 0));
+        vfs.close(handle).expect("close extended file");
+
         vfs.remove_file_persistent("/work/tmp.txt", &mut disk, 0)
             .expect("unlink file");
         vfs.remove_empty_dir_persistent("/work", &mut disk, 0)
@@ -749,6 +758,6 @@ mod tests {
             .expect("reload committed volume");
         let fs = SimpleFs2Mut::parse(&mut persisted).expect("validate remounted volume");
         assert_eq!(fs.lookup_child(fs.superblock.root_inode, "work"), Err(Sysfs2Error::NotFound));
-        assert_eq!(fs.superblock.generation, 6);
+        assert_eq!(fs.superblock.generation, 7);
     }
 }
