@@ -13,7 +13,7 @@ use crate::{
     simple_fs::SimpleFs,
     sysfs2_disk::{load_sysfs2, VirtioBlkSectorDevice},
     sync::SpinLock,
-    vfs::Vfs,
+    vfs::{FileHandle, Vfs, VfsError},
     virtio_blk::VirtioBlk,
 };
 
@@ -168,6 +168,26 @@ pub(crate) fn with_sysfs2_disk<R>(f: impl FnOnce(&mut dyn SectorDevice, u64) -> 
     let start_lba = disk.start_lba;
     let mut adapter = RootDiskSectorDevice { disk };
     Some(f(&mut adapter, start_lba))
+}
+
+/// Create a file through the mounted SYSFS2 VFS and commit it to the block device.
+pub(crate) fn create_sysfs2_file(path: &str) -> Result<(), VfsError> {
+    match with_root(|vfs| with_sysfs2_disk(|device, start_lba| {
+        vfs.create_file_persistent(path, device, start_lba)
+    })) {
+        Some(Some(result)) => result,
+        _ => Err(VfsError::NotMounted),
+    }
+}
+
+/// Persist bytes at an open SYSFS2 VFS handle's current offset.
+pub(crate) fn write_sysfs2_file(handle: FileHandle, bytes: &[u8]) -> Result<usize, VfsError> {
+    match with_root(|vfs| with_sysfs2_disk(|device, start_lba| {
+        vfs.write_persistent(handle, bytes, device, start_lba)
+    })) {
+        Some(Some(result)) => result,
+        _ => Err(VfsError::NotMounted),
+    }
 }
 
 /// Run `f` on the mounted root filesystem, or return `None` when none is mounted.
