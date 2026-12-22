@@ -166,12 +166,16 @@ fn emit_write_fd(
     code: &mut [u8],
     length: &mut usize,
     payload: &[u8],
-    payload_lea: &mut Option<usize>,
+    payload_index: usize,
+    payload_leas: &mut [(usize, usize); 4],
+    payload_lease_count: &mut usize,
     result_slot: u8,
 ) {
     emit_imm32(code, length, 0xB8, systemes_kernel::syscall::SYS_WRITE as u32);
     emit(code, length, &[0x4C, 0x89, 0xE7]);
-    *payload_lea = Some(emit_lea_rsi(code, length));
+    let lea = emit_lea_rsi(code, length);
+    payload_leas[*payload_lease_count] = (lea, payload_index);
+    *payload_lease_count += 1;
     emit_imm32(code, length, 0xBA, payload.len() as u32);
     emit(code, length, &[0x0F, 0x05]);
     emit_store_rax(code, length, result_slot);
@@ -198,8 +202,8 @@ fn build_lifecycle_program(verify: bool) -> ([u8; 1024], usize) {
     let paths = [LIFECYCLE_DIR, LIFECYCLE_TEMP, LIFECYCLE_KEEP];
     let mut path_leas = [(0usize, 0usize); 32];
     let mut path_lease_count = 0usize;
-    let mut payload_lea = None;
-    let mut payload_index = 0usize;
+    let mut payload_leas = [(0usize, 0usize); 4];
+    let mut payload_lease_count = 0usize;
 
     if verify {
         emit_open_path(&mut code, &mut length, 2, paths, &mut path_leas, &mut path_lease_count, 0xF8);
@@ -213,8 +217,7 @@ fn build_lifecycle_program(verify: bool) -> ([u8; 1024], usize) {
         emit_path_call(&mut code, &mut length, systemes_kernel::syscall::SYS_CREATE as u32, 1,
             paths, &mut path_leas, &mut path_lease_count, None, 0xF0);
         emit_open_path(&mut code, &mut length, 1, paths, &mut path_leas, &mut path_lease_count, 0xE8);
-        payload_index = 1;
-        emit_write_fd(&mut code, &mut length, TEMP_PAYLOAD, &mut payload_lea, 0xE0);
+        emit_write_fd(&mut code, &mut length, TEMP_PAYLOAD, 0, &mut payload_leas, &mut payload_lease_count, 0xE0);
         emit_close_fd(&mut code, &mut length, 0xD8);
 
         emit_open_path(&mut code, &mut length, 1, paths, &mut path_leas, &mut path_lease_count, 0xD0);
@@ -233,8 +236,7 @@ fn build_lifecycle_program(verify: bool) -> ([u8; 1024], usize) {
         emit_path_call(&mut code, &mut length, systemes_kernel::syscall::SYS_CREATE as u32, 2,
             paths, &mut path_leas, &mut path_lease_count, None, 0x88);
         emit_open_path(&mut code, &mut length, 2, paths, &mut path_leas, &mut path_lease_count, 0x80);
-        payload_index = 2;
-        emit_write_fd(&mut code, &mut length, KEEP_PAYLOAD, &mut payload_lea, 0x78);
+        emit_write_fd(&mut code, &mut length, KEEP_PAYLOAD, 1, &mut payload_leas, &mut payload_lease_count, 0x78);
         emit_close_fd(&mut code, &mut length, 0x70);
         emit_path_call(&mut code, &mut length, systemes_kernel::syscall::SYS_TRUNCATE as u32, 2,
             paths, &mut path_leas, &mut path_lease_count, Some(4), 0x68);
@@ -251,17 +253,18 @@ fn build_lifecycle_program(verify: bool) -> ([u8; 1024], usize) {
         path_offsets[index] = length;
         emit(&mut code, &mut length, path);
     }
-    let payload = if payload_index == 1 { TEMP_PAYLOAD } else { KEEP_PAYLOAD };
-    let payload_offset = length;
-    if payload_lea.is_some() {
+    let payloads = [TEMP_PAYLOAD, KEEP_PAYLOAD];
+    let mut payload_offsets = [0usize; 2];
+    for (index, payload) in payloads.iter().enumerate() {
+        payload_offsets[index] = length;
         emit(&mut code, &mut length, payload);
     }
     for (lea, path_index) in path_leas[..path_lease_count].iter().copied() {
         let displacement = (path_offsets[path_index] as i32) - (lea as i32 + 7);
         code[lea + 3..lea + 7].copy_from_slice(&displacement.to_le_bytes());
     }
-    if let Some(lea) = payload_lea {
-        let displacement = (payload_offset as i32) - (lea as i32 + 7);
+    for (lea, payload_index) in payload_leas[..payload_lease_count].iter().copied() {
+        let displacement = (payload_offsets[payload_index] as i32) - (lea as i32 + 7);
         code[lea + 3..lea + 7].copy_from_slice(&displacement.to_le_bytes());
     }
     (code, length)
