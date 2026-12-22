@@ -661,4 +661,83 @@ mod tests {
     #[test]
     fn resolves_nested_files_and_rejects_missing_directory_components() {
         let image = make_tree_image();
-        let filesystem = SimpleFs::parse(&image).unwrap();
+        let filesystem = SimpleFs::parse(&image).unwrap();        let mut vfs = Vfs::new();
+        vfs.mount(filesystem).unwrap();
+        assert_eq!(vfs.open("/absent"), Err(VfsError::NotFound));
+
+        let handle = vfs.open("/docs/readme.txt").unwrap();
+        let mut output = [0u8; 16];
+        let count = vfs.read(handle, &mut output).unwrap();
+        assert_eq!(&output[..count], b"Readme\n");
+        assert_eq!(vfs.open("/absent/file.txt"), Err(VfsError::NotFound));
+    }
+
+    #[test]
+    fn rejects_invalid_paths_and_unmounted_access() {
+        let image = make_test_image();
+        let mut vfs = Vfs::new();
+        assert_eq!(vfs.open("/hello.txt"), Err(VfsError::NotMounted));
+        vfs.mount(SimpleFs::parse(&image).unwrap()).unwrap();
+        assert_eq!(vfs.open("missing.txt"), Err(VfsError::InvalidPath));
+        assert_eq!(vfs.open("/missing.txt"), Err(VfsError::NotFound));
+        assert_eq!(vfs.open("../hello.txt"), Err(VfsError::InvalidPath));
+        assert_eq!(vfs.open(&format!("/{}", "x".repeat(47))), Err(VfsError::NameTooLong));
+        assert_eq!(vfs.open(""), Err(VfsError::InvalidPath));
+    }
+
+    #[test]
+    fn handles_are_independent_and_limited() {
+        let image = make_test_image();
+        let mut vfs = mounted_vfs(&image);
+        let first = vfs.open("/hello.txt").unwrap();
+        let second = vfs.open("/hello.txt").unwrap();
+        assert_ne!(first, second);
+
+        for _ in 2..MAX_OPEN_FILES {
+            vfs.open("/hello.txt").unwrap();
+        }
+        assert_eq!(vfs.open("/hello.txt"), Err(VfsError::OutOfHandles));
+
+        vfs.close(first).unwrap();
+        let replacement = vfs.open("/hello.txt").unwrap();
+        assert_ne!(replacement, first);
+        let mut content = [0; 8];
+        assert_eq!(vfs.read(second, &mut content), Ok(5));
+        assert_eq!(&content[..5], b"hello");
+    }
+
+    #[test]
+    fn persistent_file_lifecycle_reclaims_only_after_close_and_survives_remount() {
+        let image = make_sysfs2_image();
+        let mut disk = MemoryDisk::from_image(&image);
+        let mut vfs = Vfs::new();
+        vfs.mount_sysfs2(image).expect("mount SYSFS2");
+
+        vfs.create_dir_persistent("/work", &mut disk, 0).expect("create directory");
+        vfs.create_file_persistent("/work/tmp.txt", &mut disk, 0).expect("create file");
+        let handle = vfs.open("/work/tmp.txt").expect("open file");
+        assert_eq!(vfs.write_persistent(handle, b"durable", &mut disk, 0), Ok(7));
+        assert_eq!(
+            vfs.remove_file_persistent("/work/tmp.txt", &mut disk, 0),
+            Err(VfsError::Busy)
+        );
+
+        vfs.truncate_file_persistent("/work/tmp.txt", 2, &mut disk, 0)
+            .expect("truncate file");
+        let mut contents = [0u8; 8];
+        assert_eq!(vfs.read(handle, &mut contents), Ok(2));
+        assert_eq!(&contents[..2], b"du");
+        vfs.close(handle).expect("close file");
+
+        vfs.remove_file_persistent("/work/tmp.txt", &mut disk, 0)
+            .expect("unlink file");
+        vfs.remove_empty_dir_persistent("/work", &mut disk, 0)
+            .expect("remove empty directory");
+
+        let mut persisted = crate::sysfs2_disk::load_sysfs2(&mut disk, 0)
+            .expect("reload committed volume");
+        let fs = SimpleFs2Mut::parse(&mut persisted).expect("validate remounted volume");
+        assert_eq!(fs.lookup_child(fs.superblock.root_inode, "work"), Err(Sysfs2Error::NotFound));
+        assert_eq!(fs.superblock.generation, 6);
+    }
+}
