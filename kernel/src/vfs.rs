@@ -184,9 +184,9 @@ impl<'a> Vfs<'a> {
         }
         let parent_path = if parent_path.is_empty() { "/" } else { parent_path };
         let mut candidate = mounted.clone();
+        let parent = resolve_sysfs2_path(&mut candidate, parent_path)?;
         {
             let mut fs = SimpleFs2Mut::parse(&mut candidate).map_err(map_sysfs2_error)?;
-            let parent = resolve_sysfs2_path(&mut candidate, parent_path)?;
             fs.create_file(parent, name).map_err(map_sysfs2_error)?;
         }
         persist_mutation(device, start_lba, mounted, &candidate).map_err(|_| VfsError::IoError)?;
