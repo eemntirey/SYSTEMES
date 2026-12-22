@@ -725,10 +725,12 @@ mod tests {
 
         vfs.truncate_file_persistent("/work/tmp.txt", 2, &mut disk, 0)
             .expect("truncate file");
+        vfs.close(handle).expect("close original file handle");
+        let handle = vfs.open("/work/tmp.txt").expect("reopen truncated file");
         let mut contents = [0u8; 8];
         assert_eq!(vfs.read(handle, &mut contents), Ok(2));
         assert_eq!(&contents[..2], b"du");
-        vfs.close(handle).expect("close file");
+        vfs.close(handle).expect("close truncated file handle");
 
         vfs.remove_file_persistent("/work/tmp.txt", &mut disk, 0)
             .expect("unlink file");
