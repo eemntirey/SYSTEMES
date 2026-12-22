@@ -13,6 +13,9 @@ use systemes_kernel::{address_space::{AddressSpace, UserPagePermissions, USER_BA
 #[cfg(feature = "qemu-user-fs-test")]
 mod user_fs_test;
 
+#[cfg(any(feature = "qemu-sysfs2-ring3-write-test", feature = "qemu-sysfs2-ring3-verify-test"))]
+mod sysfs2_ring3_test;
+
 #[cfg(any(feature = "qemu-sysfs2-persist-write-test", feature = "qemu-sysfs2-persist-verify-test"))]
 mod sysfs2_persist_qemu;
 
@@ -37,6 +40,8 @@ const LAUNCH_USER_SHELL: bool = cfg!(feature = "qemu-user-shell-test")
         feature = "qemu-virtio-vfs-test",
         feature = "qemu-sysfs2-persist-write-test",
         feature = "qemu-sysfs2-persist-verify-test",
+        feature = "qemu-sysfs2-ring3-write-test",
+        feature = "qemu-sysfs2-ring3-verify-test",
         feature = "qemu-user-fs-test",
         feature = "qemu-smap-violation-test",
         feature = "qemu-smep-violation-test",
@@ -64,7 +69,7 @@ fn halt() -> ! {
     }
 }
 
-#[cfg(any(feature = "qemu-smp-scheduler-test", feature = "qemu-ring3-smp-test", feature = "qemu-ring3-task-test", feature = "qemu-syscall-pointer-isolation-test", feature = "qemu-sysfs2-persist-write-test", feature = "qemu-sysfs2-persist-verify-test"))]
+#[cfg(any(feature = "qemu-smp-scheduler-test", feature = "qemu-ring3-smp-test", feature = "qemu-ring3-task-test", feature = "qemu-syscall-pointer-isolation-test", feature = "qemu-sysfs2-persist-write-test", feature = "qemu-sysfs2-persist-verify-test", feature = "qemu-sysfs2-ring3-write-test", feature = "qemu-sysfs2-ring3-verify-test"))]
 fn qemu_debug_exit(code: u32) -> ! {
     // Do not let a local APIC tick preempt the final test/exit sequence.
     unsafe { asm!("cli", options(nomem, nostack)); }
@@ -1439,7 +1444,7 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
     // P1-1: mount the optional virtio-blk root filesystem. A missing or invalid
     // disk is reported and the boot continues without a root filesystem.
     report_root_filesystem(&mut frame_allocator);
-    #[cfg(feature = "qemu-user-fs-test")]
+    #[cfg(any(feature = "qemu-user-fs-test", feature = "qemu-sysfs2-ring3-write-test", feature = "qemu-sysfs2-ring3-verify-test"))]
     if systemes_kernel::scheduler::current_task_id().is_none() {
         if systemes_kernel::scheduler::initialize_cpu(bsp_cpu_index, &[]).is_err() {
             unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: scheduler reinitialization for user FS process failed\r\n"); }
@@ -1448,6 +1453,16 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
         systemes_kernel::scheduler::enable_preemption();
         unsafe { debug_write(b"SYSTEMES: BSP scheduler reinitialized for process-backed FS test\r\n"); }
     }
+    #[cfg(any(feature = "qemu-sysfs2-ring3-write-test", feature = "qemu-sysfs2-ring3-verify-test"))]
+    {
+        let verify = cfg!(feature = "qemu-sysfs2-ring3-verify-test");
+        if let Err(message) = sysfs2_ring3_test::run(&mut frame_allocator, page_table_root, verify) {
+            unsafe { debug_write(message); }
+            qemu_debug_exit(0x11);
+        }
+        qemu_debug_exit(0x10);
+    }
+
     #[cfg(feature = "qemu-user-fs-test")]
     if let Err(message) = user_fs_test::run(&mut frame_allocator, page_table_root) {
         // SAFETY: The debug console is initialized and the kernel remains in ring 0.
