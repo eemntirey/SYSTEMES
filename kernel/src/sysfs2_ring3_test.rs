@@ -299,7 +299,14 @@ pub fn run(
         return Err(b"SYSTEMES_KERNEL_FAIL: SYSFS2 Ring 3 test frame invalid\r\n");
     }
 
-    let (code, code_len) = if lifecycle { build_lifecycle_program(verify) } else { build_program(verify) };
+    let (code, code_len) = if lifecycle {
+        build_lifecycle_program(verify)
+    } else {
+        let (small, length) = build_program(verify);
+        let mut expanded = [0u8; 1024];
+        expanded[..length].copy_from_slice(&small[..length]);
+        (expanded, length)
+    };
     unsafe {
         core::ptr::write_bytes(code_frame as *mut u8, 0, page_size as usize);
         core::ptr::write_bytes(stack_frame as *mut u8, 0, page_size as usize);
