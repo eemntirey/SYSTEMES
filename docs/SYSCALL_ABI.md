@@ -16,7 +16,11 @@ return. Pointer arguments must refer to mapped user memory.
 | 6 | `SYS_OPEN` | `RDI`: user pointer to absolute UTF-8 path, `RSI`: path byte length (1–255) | File descriptor `>= 3`, or negative errno |
 | 7 | `SYS_CLOSE` | `RDI`: file descriptor `>= 3` (file or directory) | `0`, or negative errno |
 | 8 | `SYS_READDIR` | `RDI`: directory fd `>= 3` or user pointer to NUL-terminated path; `RSI`: writable user buffer; `RDX`: capacity | Newline-separated entry names; returns bytes written, `0` at EOF |
-| 9 | `SYS_CREATE` | `RDI`: user pointer to absolute UTF-8 path; `RSI`: path byte length (1–255) | `0` on durable file creation, or negative errno |\n| 10 | `SYS_MKDIR` | `RDI`: user pointer to absolute UTF-8 path; `RSI`: path byte length (1–255) | `0` on durable empty-directory creation, or negative errno |\n| 11 | `SYS_UNLINK` | `RDI`: user pointer to absolute UTF-8 path; `RSI`: path byte length (1–255) | `0` on durable regular-file removal, or negative errno |\n| 12 | `SYS_RMDIR` | `RDI`: user pointer to absolute UTF-8 path; `RSI`: path byte length (1–255) | `0` on durable empty-directory removal, or negative errno |\n| 13 | `SYS_TRUNCATE` | `RDI`: user pointer to absolute UTF-8 path; `RSI`: path byte length (1–255); `RDX`: new size in bytes (`u32`) | `0` on durable size change, or negative errno |
+| 9 | `SYS_CREATE` | `RDI`: user pointer to absolute UTF-8 path; `RSI`: path byte length (1–255) | `0` on durable file creation, or negative errno |
+| 10 | `SYS_MKDIR` | `RDI`: user pointer to absolute UTF-8 path; `RSI`: path byte length (1–255) | `0` on durable empty-directory creation, or negative errno |
+| 11 | `SYS_UNLINK` | `RDI`: user pointer to absolute UTF-8 path; `RSI`: path byte length (1–255) | `0` on durable regular-file removal, or negative errno |
+| 12 | `SYS_RMDIR` | `RDI`: user pointer to absolute UTF-8 path; `RSI`: path byte length (1–255) | `0` on durable empty-directory removal, or negative errno |
+| 13 | `SYS_TRUNCATE` | `RDI`: user pointer to absolute UTF-8 path; `RSI`: path byte length (1–255); `RDX`: new size in bytes (`u32`) | `0` on durable size change, or negative errno |
 
 `SYS_UPTIME` reads the same monotonic Local APIC timer counter used by the scheduler; it does not read wall-clock time or dereference user memory. Convert to whole seconds with floor division (`ticks / 100`). The unsigned counter wraps modulo `2^64` after `u64::MAX`; callers comparing samples across wrap-around must use wrapping arithmetic.
 
@@ -37,7 +41,10 @@ Errors are returned in `RAX` as negative errno values:
 | `-19` | `ENODEV` | No mounted root filesystem |
 | `-20` | `ENOTDIR` | `SYS_READDIR` target is a file, or a path component is not a directory |
 | `-21` | `EISDIR` | `SYS_READ` attempted on a directory handle |
-| `-75` | `EOVERFLOW` | `SYS_READDIR` buffer cannot fit the next complete name |\n| `-17` | `EEXIST` | A directory entry with that name already exists |\n| `-39` | `ENOTEMPTY` | `SYS_RMDIR` target directory is not empty |\n| `-16` | `EBUSY` | Target inode is still referenced by an open VFS handle |
+| `-75` | `EOVERFLOW` | `SYS_READDIR` buffer cannot fit the next complete name |
+| `-17` | `EEXIST` | A directory entry with that name already exists |
+| `-39` | `ENOTEMPTY` | `SYS_RMDIR` target directory is not empty |
+| `-16` | `EBUSY` | Target inode is still referenced by an open VFS handle |
 | `-22` | `EINVAL` | Invalid path or syscall argument |
 | `-24` | `EMFILE` | Process has reached the 16-open-file limit |
 | `-36` | `ENAMETOOLONG` | Path exceeds the supported length |
