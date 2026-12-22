@@ -40,6 +40,7 @@ pub const ERROR_IS_DIRECTORY: u64 = (-21i64) as u64;
 pub const ERROR_BUFFER_TOO_SMALL: u64 = (-75i64) as u64;
 pub const ERROR_ALREADY_EXISTS: u64 = (-17i64) as u64;
 pub const ERROR_DIRECTORY_NOT_EMPTY: u64 = (-39i64) as u64;
+pub const ERROR_BUSY: u64 = (-16i64) as u64;
 const MAX_OPEN_PATH: usize = 255;
 const FILE_READ_CHUNK: usize = 512;
 pub(crate) const SYS_EXIT_DISPATCHED: u64 = u64::MAX;
@@ -105,7 +106,8 @@ fn map_vfs_error(error: VfsError) -> u64 {
         VfsError::AlreadyExists => ERROR_ALREADY_EXISTS,
         VfsError::DirectoryNotEmpty => ERROR_DIRECTORY_NOT_EMPTY,
         VfsError::RootInode => ERROR_INVALID_ARGUMENT,
-        VfsError::Busy | VfsError::IoError => ERROR_IO,
+        VfsError::Busy => ERROR_BUSY,
+        VfsError::IoError => ERROR_IO,
     }
 }
 
