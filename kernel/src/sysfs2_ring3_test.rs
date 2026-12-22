@@ -39,15 +39,16 @@ fn emit_exit(code: &mut [u8], length: &mut usize) {
     emit(code, length, &[0x31, 0xFF, 0x0F, 0x05, 0x0F, 0x0B]);
 }
 
-fn build_program(verify: bool) -> ([u8; 256], usize, [usize; 2]) {
+fn build_program(verify: bool) -> ([u8; 256], usize) {
     let mut code = [0u8; 256];
     let mut length = 0usize;
-    let mut path_lea = 0usize;
-    let mut payload_lea = 0usize;
+    let mut create_path_lea = None;
+    let mut open_path_lea = None;
+    let mut payload_lea = None;
 
     if verify {
         emit_imm32(&mut code, &mut length, 0xB8, systemes_kernel::syscall::SYS_OPEN as u32);
-        path_lea = emit_lea_rdi(&mut code, &mut length);
+        open_path_lea = Some(emit_lea_rdi(&mut code, &mut length));
         emit_imm32(&mut code, &mut length, 0xBE, PATH.len() as u32);
         emit(&mut code, &mut length, &[0x0F, 0x05, 0x49, 0x89, 0xC4]);
         emit_store_rax(&mut code, &mut length, 0xF8);
@@ -63,20 +64,20 @@ fn build_program(verify: bool) -> ([u8; 256], usize, [usize; 2]) {
         emit_store_rax(&mut code, &mut length, 0xE8);
     } else {
         emit_imm32(&mut code, &mut length, 0xB8, systemes_kernel::syscall::SYS_CREATE as u32);
-        path_lea = emit_lea_rdi(&mut code, &mut length);
+        create_path_lea = Some(emit_lea_rdi(&mut code, &mut length));
         emit_imm32(&mut code, &mut length, 0xBE, PATH.len() as u32);
         emit(&mut code, &mut length, &[0x0F, 0x05]);
         emit_store_rax(&mut code, &mut length, 0xF8);
 
         emit_imm32(&mut code, &mut length, 0xB8, systemes_kernel::syscall::SYS_OPEN as u32);
-        let open_lea = emit_lea_rdi(&mut code, &mut length);
+        open_path_lea = Some(emit_lea_rdi(&mut code, &mut length));
         emit_imm32(&mut code, &mut length, 0xBE, PATH.len() as u32);
         emit(&mut code, &mut length, &[0x0F, 0x05, 0x49, 0x89, 0xC4]);
         emit_store_rax(&mut code, &mut length, 0xF0);
 
         emit_imm32(&mut code, &mut length, 0xB8, systemes_kernel::syscall::SYS_WRITE as u32);
         emit(&mut code, &mut length, &[0x4C, 0x89, 0xE7]);
-        payload_lea = emit_lea_rsi(&mut code, &mut length);
+        payload_lea = Some(emit_lea_rsi(&mut code, &mut length));
         emit_imm32(&mut code, &mut length, 0xBA, PAYLOAD.len() as u32);
         emit(&mut code, &mut length, &[0x0F, 0x05]);
         emit_store_rax(&mut code, &mut length, 0xE8);
@@ -84,30 +85,27 @@ fn build_program(verify: bool) -> ([u8; 256], usize, [usize; 2]) {
         emit_imm32(&mut code, &mut length, 0xB8, systemes_kernel::syscall::SYS_CLOSE as u32);
         emit(&mut code, &mut length, &[0x4C, 0x89, 0xE7, 0x0F, 0x05]);
         emit_store_rax(&mut code, &mut length, 0xE0);
-
-        // The second RIP-relative path reference is patched to the same path.
-        let path_offset = length;
-        emit(&mut code, &mut length, PATH);
-        let path_disp = (path_offset as i32) - (open_lea as i32 + 7);
-        code[open_lea + 3..open_lea + 7].copy_from_slice(&path_disp.to_le_bytes());
     }
 
+    // The user program must branch around all embedded path/payload bytes.
+    emit_exit(&mut code, &mut length);
     let path_offset = length;
     emit(&mut code, &mut length, PATH);
-    if verify {
-        let path_disp = (path_offset as i32) - (path_lea as i32 + 7);
-        code[path_lea + 3..path_lea + 7].copy_from_slice(&path_disp.to_le_bytes());
-    } else {
-        let path_disp = (path_offset as i32) - (path_lea as i32 + 7);
-        code[path_lea + 3..path_lea + 7].copy_from_slice(&path_disp.to_le_bytes());
+    if let Some(offset) = create_path_lea {
+        let displacement = (path_offset as i32) - (offset as i32 + 7);
+        code[offset + 3..offset + 7].copy_from_slice(&displacement.to_le_bytes());
+    }
+    if let Some(offset) = open_path_lea {
+        let displacement = (path_offset as i32) - (offset as i32 + 7);
+        code[offset + 3..offset + 7].copy_from_slice(&displacement.to_le_bytes());
+    }
+    if let Some(offset) = payload_lea {
         let payload_offset = length;
         emit(&mut code, &mut length, PAYLOAD);
-        let payload_disp = (payload_offset as i32) - (payload_lea as i32 + 7);
-        code[payload_lea + 3..payload_lea + 7].copy_from_slice(&payload_disp.to_le_bytes());
+        let displacement = (payload_offset as i32) - (offset as i32 + 7);
+        code[offset + 3..offset + 7].copy_from_slice(&displacement.to_le_bytes());
     }
-
-    emit_exit(&mut code, &mut length);
-    (code, length, [path_offset, length])
+    (code, length)
 }
 
 pub fn run(
@@ -134,7 +132,7 @@ pub fn run(
         return Err(b"SYSTEMES_KERNEL_FAIL: SYSFS2 Ring 3 test frame invalid\r\n");
     }
 
-    let (code, code_len, _) = build_program(verify);
+    let (code, code_len) = build_program(verify);
     unsafe {
         core::ptr::write_bytes(code_frame as *mut u8, 0, page_size as usize);
         core::ptr::write_bytes(stack_frame as *mut u8, 0, page_size as usize);
