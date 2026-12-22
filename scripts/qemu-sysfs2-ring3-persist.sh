@@ -56,7 +56,7 @@ run_phase() {
   local log="$OUT/$phase/debug.log"
   cp "$OVMF_VARS" "$firmware_vars"
   set +e
-  timeout 240s qemu-system-x86_64 -cpu max -machine q35 -m 512M \
+  timeout 240s qemu-system-x86_64 -machine q35 -m 512M \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
     -drive if=pflash,format=raw,unit=0,readonly=on,file="$OVMF_CODE" \
     -drive if=pflash,format=raw,unit=1,file="$firmware_vars" \
