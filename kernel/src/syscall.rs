@@ -159,7 +159,7 @@ fn open_user_file(user_path: u64, path_len: u64) -> u64 {
             let _ = crate::rootfs::with_root(|vfs| vfs.close(handle));
             error
         }
-
+    }
 }
 
 /// Create a persistent SYSFS2 file after copying and validating the user path.
@@ -242,9 +242,8 @@ fn write_user_file(descriptor: u64, user_buffer: u64, length: u64) -> u64 {
             }
 
             let count = match crate::rootfs::write_sysfs2_file(handle, &chunk[..chunk_len]) {
-                Some(Ok(count)) => count,
-                Some(Err(error)) => return if total == 0 { map_vfs_error(error) } else { total },
-                None => return if total == 0 { ERROR_NO_DEVICE } else { total },
+                Ok(count) => count,
+                Err(error) => return if total == 0 { map_vfs_error(error) } else { total },
             };
             if count > chunk_len {
                 return if total == 0 { ERROR_IO } else { total };
