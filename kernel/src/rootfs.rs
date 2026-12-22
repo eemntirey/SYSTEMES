@@ -73,27 +73,33 @@ fn map_block_error(error: crate::virtio_blk::VirtioBlkError) -> BlockDeviceError
 /// Returns the number of sectors that were read. On success the mounted VFS is
 /// published for `with_root`.
 pub fn mount(allocator: &mut PhysicalFrameAllocator) -> Result<u64, RootFsError> {
+    unsafe { crate::console::debug_write(b"SYSTEMES_TEST: rootfs mount start\r\n"); }
     // SAFETY: PCI enumeration only reads configuration space of the boot machine.
     let device = unsafe { pci::discover_virtio_blk() }.map_err(|_| RootFsError::DeviceNotFound)?;
     // SAFETY: the device was just discovered and no other code owns it.
+    unsafe { crate::console::debug_write(b"SYSTEMES_TEST: rootfs virtio device discovered\r\n"); }
     let mut block = unsafe { VirtioBlk::configure(device, allocator) }
         .map_err(|_| RootFsError::DeviceInitialization)?;
 
+    unsafe { crate::console::debug_write(b"SYSTEMES_TEST: rootfs virtio configured\r\n"); }
     let mut header = [0u8; SECTOR_BYTES];
     // SAFETY: sector 0 is always addressable and `header` is a 512-byte buffer.
     unsafe { block.read_sector(0, &mut header, allocator) }
         .map_err(|_| RootFsError::DiskRead)?;
 
+    unsafe { crate::console::debug_write(b"SYSTEMES_TEST: rootfs header read\r\n"); }
     if &header[0..6] == b"SYSFS2" {
         // Enforce the rootfs memory budget before load_sysfs2 allocates the image.
         let total_blocks = u32::from_le_bytes(header[14..18].try_into().map_err(|_| RootFsError::InvalidImage)?);
         let image_size = (total_blocks as usize).checked_mul(SECTOR_BYTES).ok_or(RootFsError::InvalidImage)?;
         if !valid_image_size(image_size) { return Err(RootFsError::InvalidImage); }
         // The loader performs journal recovery and complete SYSFS2 validation before mount.
+        unsafe { crate::console::debug_write(b"SYSTEMES_TEST: rootfs SYSFS2 load begin\r\n"); }
         let image = {
             let mut sector_device = unsafe { VirtioBlkSectorDevice::new(&mut block, allocator) };
             load_sysfs2(&mut sector_device, 0).map_err(|_| RootFsError::InvalidImage)?
         };
+        unsafe { crate::console::debug_write(b"SYSTEMES_TEST: rootfs SYSFS2 load complete\r\n"); }
         if !valid_image_size(image.len()) { return Err(RootFsError::InvalidImage); }
         let sectors = (image.len() / SECTOR_BYTES) as u64;
         let dma_frame = allocator.allocate_frame().ok_or(RootFsError::Allocation)?;
