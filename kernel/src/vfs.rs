@@ -280,7 +280,15 @@ impl<'a> Vfs<'a> {
         let inode = resolve_sysfs2_path(&mut candidate, path)?;
         {
             let mut fs = SimpleFs2Mut::parse(&mut candidate).map_err(map_sysfs2_error)?;
-            fs.truncate_file(inode, size).map_err(map_sysfs2_error)?;
+            let current = fs.inode(inode).map_err(map_sysfs2_error)?;
+            if size > current.size {
+                // Reuse the transactional extent-growth path; the gap and final byte
+                // are zero-filled, so extending truncate never exposes stale data.
+                fs.write_file_at_growing(inode, size as usize - 1, &[0])
+                    .map_err(map_sysfs2_error)?;
+            } else {
+                fs.truncate_file(inode, size).map_err(map_sysfs2_error)?;
+            }
         }
         persist_mutation(device, start_lba, mounted, &candidate).map_err(|_| VfsError::IoError)?;
         Ok(())
