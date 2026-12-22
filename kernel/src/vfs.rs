@@ -2,6 +2,8 @@
 
 use crate::simple_fs::{Inode, SimpleFs, SimpleFsError};
 use crate::simple_fs2::{SimpleFs2Mut, Sysfs2Error};
+use crate::sysfs2_disk::SectorDevice;
+use crate::sysfs2_journal::persist_mutation;
 use alloc::vec::Vec;
 
 const MAX_OPEN_FILES: usize = 16;
@@ -161,6 +163,60 @@ impl<'a> Vfs<'a> {
         let open = self.handles[slot].as_mut().ok_or(VfsError::BadHandle)?;
         open.offset = entry_offset;
         Ok(written)
+    }
+
+    /// Create an empty SYSFS2 file and persist its namespace/allocation changes.
+    /// SYSFS1 remains intentionally read-only.
+    pub fn create_file_persistent<D: SectorDevice>(
+        &mut self,
+        path: &str,
+        device: &mut D,
+        start_lba: u64,
+    ) -> Result<(), VfsError> {
+        let mounted = self.sysfs2.as_mut().ok_or(VfsError::NotMounted)?;
+        if path.is_empty() || !path.starts_with('/') || path == "/" {
+            return Err(VfsError::InvalidPath);
+        }
+        let (parent_path, name) = path.rsplit_once('/').ok_or(VfsError::InvalidPath)?;
+        if name.is_empty() || name == "." || name == ".." || name.len() > 46
+            || name.as_bytes().iter().any(|byte| *byte == 0 || *byte == b'/') {
+            return Err(if name.len() > 46 { VfsError::NameTooLong } else { VfsError::InvalidPath });
+        }
+        let parent_path = if parent_path.is_empty() { "/" } else { parent_path };
+        let mut candidate = mounted.clone();
+        {
+            let mut fs = SimpleFs2Mut::parse(&mut candidate).map_err(map_sysfs2_error)?;
+            let parent = resolve_sysfs2_path(&mut candidate, parent_path)?;
+            fs.create_file(parent, name).map_err(map_sysfs2_error)?;
+        }
+        persist_mutation(device, start_lba, mounted, &candidate).map_err(|_| VfsError::IoError)?;
+        Ok(())
+    }
+
+    /// Write at the current file offset and advance it only after durable commit.
+    pub fn write_persistent<D: SectorDevice>(
+        &mut self,
+        handle: FileHandle,
+        bytes: &[u8],
+        device: &mut D,
+        start_lba: u64,
+    ) -> Result<usize, VfsError> {
+        let slot = self.handles.iter()
+            .position(|open| open.is_some_and(|open| open.handle == handle))
+            .ok_or(VfsError::BadHandle)?;
+        let open = self.handles[slot].ok_or(VfsError::BadHandle)?;
+        let mounted = self.sysfs2.as_mut().ok_or(VfsError::NotMounted)?;
+        let mut candidate = mounted.clone();
+        let count = {
+            let mut fs = SimpleFs2Mut::parse(&mut candidate).map_err(map_sysfs2_error)?;
+            fs.write_file_at_growing(open.inode_index, open.offset, bytes).map_err(map_sysfs2_error)?
+        };
+        if count != 0 {
+            persist_mutation(device, start_lba, mounted, &candidate).map_err(|_| VfsError::IoError)?;
+            let updated = open.offset.checked_add(count).ok_or(VfsError::IoError)?;
+            self.handles[slot].as_mut().ok_or(VfsError::BadHandle)?.offset = updated;
+        }
+        Ok(count)
     }
 
     pub fn close(&mut self, handle: FileHandle) -> Result<(), VfsError> {
