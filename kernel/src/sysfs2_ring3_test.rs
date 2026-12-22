@@ -181,11 +181,12 @@ fn emit_read_fd(
     code: &mut [u8],
     length: &mut usize,
     capacity: u32,
-    stack_displacement: u8,
+    stack_displacement: i32,
     result_slot: u8,
 ) {
     emit_imm32(code, length, 0xB8, systemes_kernel::syscall::SYS_READ as u32);
-    emit(code, length, &[0x4C, 0x89, 0xE7, 0x48, 0x8D, 0x74, 0x24, stack_displacement]);
+    emit(code, length, &[0x4C, 0x89, 0xE7, 0x48, 0x8D, 0xB4, 0x24]);
+    emit(code, length, &stack_displacement.to_le_bytes());
     emit_imm32(code, length, 0xBA, capacity);
     emit(code, length, &[0x0F, 0x05]);
     emit_store_rax(code, length, result_slot);
@@ -202,7 +203,7 @@ fn build_lifecycle_program(verify: bool) -> ([u8; 1024], usize) {
 
     if verify {
         emit_open_path(&mut code, &mut length, 2, paths, &mut path_leas, &mut path_lease_count, 0xF8);
-        emit_read_fd(&mut code, &mut length, 12, 0x80, 0xF0);
+        emit_read_fd(&mut code, &mut length, 12, -128, 0xF0);
         emit_close_fd(&mut code, &mut length, 0xE8);
         // The temporary directory must remain absent after its removal.
         emit_open_path(&mut code, &mut length, 0, paths, &mut path_leas, &mut path_lease_count, 0xE0);
@@ -221,7 +222,7 @@ fn build_lifecycle_program(verify: bool) -> ([u8; 1024], usize) {
             paths, &mut path_leas, &mut path_lease_count, Some(3), 0xC8);
         emit_close_fd(&mut code, &mut length, 0xC0);
         emit_open_path(&mut code, &mut length, 1, paths, &mut path_leas, &mut path_lease_count, 0xB8);
-        emit_read_fd(&mut code, &mut length, 8, 0x80, 0xB0);
+        emit_read_fd(&mut code, &mut length, 8, -128, 0xB0);
         emit_close_fd(&mut code, &mut length, 0xA8);
         emit_path_call(&mut code, &mut length, systemes_kernel::syscall::SYS_UNLINK as u32, 1,
             paths, &mut path_leas, &mut path_lease_count, None, 0xA0);
@@ -240,7 +241,7 @@ fn build_lifecycle_program(verify: bool) -> ([u8; 1024], usize) {
         emit_path_call(&mut code, &mut length, systemes_kernel::syscall::SYS_TRUNCATE as u32, 2,
             paths, &mut path_leas, &mut path_lease_count, Some(12), 0x60);
         emit_open_path(&mut code, &mut length, 2, paths, &mut path_leas, &mut path_lease_count, 0x58);
-        emit_read_fd(&mut code, &mut length, 12, 0x40, 0x50);
+        emit_read_fd(&mut code, &mut length, 12, -256, 0x50);
         emit_close_fd(&mut code, &mut length, 0x48);
     }
 
@@ -270,6 +271,7 @@ pub fn run(
     allocator: &mut PhysicalFrameAllocator,
     kernel_root: u64,
     verify: bool,
+    lifecycle: bool,
 ) -> Result<(), &'static [u8]> {
     let phase = if verify { b"verify" as &[u8] } else { b"write" as &[u8] };
     unsafe {
@@ -362,7 +364,7 @@ pub fn run(
                 || read_slot(24) != 0
                 || read_slot(32) != no_entry
             {
-                return Err(b"SYSTEMES_KERNEL_FAIL: Ring 3 lifecycle reboot verification failed\\r\\n");
+                return Err(b"SYSTEMES_KERNEL_FAIL: Ring 3 lifecycle reboot verification failed\r\n");
             }
             let mut persisted = [0u8; 12];
             for (index, byte) in persisted.iter_mut().enumerate() {
@@ -371,23 +373,29 @@ pub fn run(
                 };
             }
             if &persisted[..4] != b"pers" || persisted[4..].iter().any(|byte| *byte != 0) {
-                return Err(b"SYSTEMES_KERNEL_FAIL: Ring 3 truncate growth exposed nonzero data\\r\\n");
+                return Err(b"SYSTEMES_KERNEL_FAIL: Ring 3 truncate growth exposed nonzero data\r\n");
             }
-            unsafe { debug_write(b"SYSTEMES_TEST: SYSFS2 Ring 3 lifecycle reboot READ verified\\r\\n"); }
+            unsafe { debug_write(b"SYSTEMES_TEST: SYSFS2 Ring 3 lifecycle reboot READ verified\r\n"); }
         } else {
             if read_slot(8) != 0 || read_slot(16) != 0
                 || read_slot(24) < systemes_kernel::file_descriptors::FIRST_FILE_DESCRIPTOR as u64
                 || read_slot(32) != TEMP_PAYLOAD.len() as u64
-                || read_slot(40) != 0 || read_slot(48) != 0
-                || read_slot(56) != 3 || read_slot(64) != 0
+                || read_slot(40) != 0
+                || read_slot(48) < systemes_kernel::file_descriptors::FIRST_FILE_DESCRIPTOR as u64
+                || read_slot(56) != 0 || read_slot(64) != 0
                 || read_slot(72) < systemes_kernel::file_descriptors::FIRST_FILE_DESCRIPTOR as u64
-                || read_slot(80) != KEEP_PAYLOAD.len() as u64
-                || read_slot(88) != 0 || read_slot(96) != 0
-                || read_slot(104) != 0
-                || read_slot(112) < systemes_kernel::file_descriptors::FIRST_FILE_DESCRIPTOR as u64
-                || read_slot(120) != 12 || read_slot(128) != 0
+                || read_slot(80) != 3 || read_slot(88) != 0
+                || read_slot(96) != 0 || read_slot(104) != 0
+                || read_slot(112) != no_entry
+                || read_slot(120) != 0
+                || read_slot(128) < systemes_kernel::file_descriptors::FIRST_FILE_DESCRIPTOR as u64
+                || read_slot(136) != KEEP_PAYLOAD.len() as u64
+                || read_slot(144) != 0 || read_slot(152) != 0
+                || read_slot(160) != 0
+                || read_slot(168) < systemes_kernel::file_descriptors::FIRST_FILE_DESCRIPTOR as u64
+                || read_slot(176) != 12 || read_slot(184) != 0
             {
-                return Err(b"SYSTEMES_KERNEL_FAIL: Ring 3 lifecycle syscall sequence failed\\r\\n");
+                return Err(b"SYSTEMES_KERNEL_FAIL: Ring 3 lifecycle syscall sequence failed\r\n");
             }
             let mut temporary = [0u8; 8];
             for (index, byte) in temporary.iter_mut().enumerate() {
@@ -396,18 +404,18 @@ pub fn run(
                 };
             }
             if &temporary[..3] != b"abc" {
-                return Err(b"SYSTEMES_KERNEL_FAIL: Ring 3 partial truncate content mismatch\\r\\n");
+                return Err(b"SYSTEMES_KERNEL_FAIL: Ring 3 partial truncate content mismatch\r\n");
             }
             let mut persisted = [0u8; 12];
             for (index, byte) in persisted.iter_mut().enumerate() {
                 *byte = unsafe {
-                    core::ptr::read_volatile((stack_base + page_bytes as u64 - 16 - 192 + index as u64) as *const u8)
+                    core::ptr::read_volatile((stack_base + page_bytes as u64 - 16 - 256 + index as u64) as *const u8)
                 };
             }
             if &persisted[..4] != b"pers" || persisted[4..].iter().any(|byte| *byte != 0) {
-                return Err(b"SYSTEMES_KERNEL_FAIL: Ring 3 truncate growth content mismatch\\r\\n");
+                return Err(b"SYSTEMES_KERNEL_FAIL: Ring 3 truncate growth content mismatch\r\n");
             }
-            unsafe { debug_write(b"SYSTEMES_TEST: SYSFS2 Ring 3 MKDIR/CREATE/WRITE/TRUNCATE/UNLINK/RMDIR verified\\r\\n"); }
+            unsafe { debug_write(b"SYSTEMES_TEST: SYSFS2 Ring 3 MKDIR/CREATE/WRITE/TRUNCATE/UNLINK/RMDIR verified\r\n"); }
         }
     } else if verify {
         if read_slot(8) < systemes_kernel::file_descriptors::FIRST_FILE_DESCRIPTOR as u64
