@@ -217,34 +217,36 @@ fn build_lifecycle_program(verify: bool) -> ([u8; 1024], usize) {
         emit_path_call(&mut code, &mut length, systemes_kernel::syscall::SYS_CREATE as u32, 1,
             paths, &mut path_leas, &mut path_lease_count, None, 0xF0);
         emit_open_path(&mut code, &mut length, 1, paths, &mut path_leas, &mut path_lease_count, 0xE8);
-        emit_write_fd(&mut code, &mut length, TEMP_PAYLOAD, 0, &mut payload_leas, &mut payload_lease_count, 0xE0);
-        emit_close_fd(&mut code, &mut length, 0xD8);
-
-        emit_open_path(&mut code, &mut length, 1, paths, &mut path_leas, &mut path_lease_count, 0xD0);
-        emit_path_call(&mut code, &mut length, systemes_kernel::syscall::SYS_TRUNCATE as u32, 1,
-            paths, &mut path_leas, &mut path_lease_count, Some(3), 0xC8);
-        emit_close_fd(&mut code, &mut length, 0xC0);
-        emit_open_path(&mut code, &mut length, 1, paths, &mut path_leas, &mut path_lease_count, 0xB8);
-        emit_read_fd(&mut code, &mut length, 8, -128, 0xB0);
-        emit_close_fd(&mut code, &mut length, 0xA8);
         emit_path_call(&mut code, &mut length, systemes_kernel::syscall::SYS_UNLINK as u32, 1,
-            paths, &mut path_leas, &mut path_lease_count, None, 0xA0);
-        emit_path_call(&mut code, &mut length, systemes_kernel::syscall::SYS_RMDIR as u32, 0,
+            paths, &mut path_leas, &mut path_lease_count, None, 0xE0);
+        emit_write_fd(&mut code, &mut length, TEMP_PAYLOAD, 0, &mut payload_leas, &mut payload_lease_count, 0xD8);
+        emit_close_fd(&mut code, &mut length, 0xD0);
+
+        emit_open_path(&mut code, &mut length, 1, paths, &mut path_leas, &mut path_lease_count, 0xC8);
+        emit_path_call(&mut code, &mut length, systemes_kernel::syscall::SYS_TRUNCATE as u32, 1,
+            paths, &mut path_leas, &mut path_lease_count, Some(3), 0xC0);
+        emit_close_fd(&mut code, &mut length, 0xB8);
+        emit_open_path(&mut code, &mut length, 1, paths, &mut path_leas, &mut path_lease_count, 0xB0);
+        emit_read_fd(&mut code, &mut length, 8, -128, 0xA8);
+        emit_close_fd(&mut code, &mut length, 0xA0);
+        emit_path_call(&mut code, &mut length, systemes_kernel::syscall::SYS_UNLINK as u32, 1,
             paths, &mut path_leas, &mut path_lease_count, None, 0x98);
-        emit_open_path(&mut code, &mut length, 0, paths, &mut path_leas, &mut path_lease_count, 0x90);
+        emit_path_call(&mut code, &mut length, systemes_kernel::syscall::SYS_RMDIR as u32, 0,
+            paths, &mut path_leas, &mut path_lease_count, None, 0x90);
+        emit_open_path(&mut code, &mut length, 0, paths, &mut path_leas, &mut path_lease_count, 0x88);
 
         emit_path_call(&mut code, &mut length, systemes_kernel::syscall::SYS_CREATE as u32, 2,
-            paths, &mut path_leas, &mut path_lease_count, None, 0x88);
-        emit_open_path(&mut code, &mut length, 2, paths, &mut path_leas, &mut path_lease_count, 0x80);
-        emit_write_fd(&mut code, &mut length, KEEP_PAYLOAD, 1, &mut payload_leas, &mut payload_lease_count, 0x78);
-        emit_close_fd(&mut code, &mut length, 0x70);
+            paths, &mut path_leas, &mut path_lease_count, None, 0x80);
+        emit_open_path(&mut code, &mut length, 2, paths, &mut path_leas, &mut path_lease_count, 0x78);
+        emit_write_fd(&mut code, &mut length, KEEP_PAYLOAD, 1, &mut payload_leas, &mut payload_lease_count, 0x70);
+        emit_close_fd(&mut code, &mut length, 0x68);
         emit_path_call(&mut code, &mut length, systemes_kernel::syscall::SYS_TRUNCATE as u32, 2,
-            paths, &mut path_leas, &mut path_lease_count, Some(4), 0x68);
+            paths, &mut path_leas, &mut path_lease_count, Some(4), 0x60);
         emit_path_call(&mut code, &mut length, systemes_kernel::syscall::SYS_TRUNCATE as u32, 2,
-            paths, &mut path_leas, &mut path_lease_count, Some(12), 0x60);
-        emit_open_path(&mut code, &mut length, 2, paths, &mut path_leas, &mut path_lease_count, 0x58);
-        emit_read_fd(&mut code, &mut length, 12, -256, 0x50);
-        emit_close_fd(&mut code, &mut length, 0x48);
+            paths, &mut path_leas, &mut path_lease_count, Some(12), 0x58);
+        emit_open_path(&mut code, &mut length, 2, paths, &mut path_leas, &mut path_lease_count, 0x50);
+        emit_read_fd(&mut code, &mut length, 12, -256, 0x48);
+        emit_close_fd(&mut code, &mut length, 0x40);
     }
 
     emit_exit(&mut code, &mut length);
@@ -382,21 +384,22 @@ pub fn run(
         } else {
             if read_slot(8) != 0 || read_slot(16) != 0
                 || read_slot(24) < systemes_kernel::file_descriptors::FIRST_FILE_DESCRIPTOR as u64
-                || read_slot(32) != TEMP_PAYLOAD.len() as u64
-                || read_slot(40) != 0
-                || read_slot(48) < systemes_kernel::file_descriptors::FIRST_FILE_DESCRIPTOR as u64
-                || read_slot(56) != 0 || read_slot(64) != 0
-                || read_slot(72) < systemes_kernel::file_descriptors::FIRST_FILE_DESCRIPTOR as u64
-                || read_slot(80) != 3 || read_slot(88) != 0
-                || read_slot(96) != 0 || read_slot(104) != 0
-                || read_slot(112) != no_entry
-                || read_slot(120) != 0
-                || read_slot(128) < systemes_kernel::file_descriptors::FIRST_FILE_DESCRIPTOR as u64
-                || read_slot(136) != KEEP_PAYLOAD.len() as u64
-                || read_slot(144) != 0 || read_slot(152) != 0
-                || read_slot(160) != 0
-                || read_slot(168) < systemes_kernel::file_descriptors::FIRST_FILE_DESCRIPTOR as u64
-                || read_slot(176) != 12 || read_slot(184) != 0
+                || read_slot(32) != (-16i64) as u64
+                || read_slot(40) != TEMP_PAYLOAD.len() as u64
+                || read_slot(48) != 0
+                || read_slot(56) < systemes_kernel::file_descriptors::FIRST_FILE_DESCRIPTOR as u64
+                || read_slot(64) != 0 || read_slot(72) != 0
+                || read_slot(80) < systemes_kernel::file_descriptors::FIRST_FILE_DESCRIPTOR as u64
+                || read_slot(88) != 3 || read_slot(96) != 0
+                || read_slot(104) != 0 || read_slot(112) != 0
+                || read_slot(120) != no_entry
+                || read_slot(128) != 0
+                || read_slot(136) < systemes_kernel::file_descriptors::FIRST_FILE_DESCRIPTOR as u64
+                || read_slot(144) != KEEP_PAYLOAD.len() as u64
+                || read_slot(152) != 0 || read_slot(160) != 0
+                || read_slot(168) != 0
+                || read_slot(176) < systemes_kernel::file_descriptors::FIRST_FILE_DESCRIPTOR as u64
+                || read_slot(184) != 12 || read_slot(192) != 0
             {
                 return Err(b"SYSTEMES_KERNEL_FAIL: Ring 3 lifecycle syscall sequence failed\r\n");
             }
