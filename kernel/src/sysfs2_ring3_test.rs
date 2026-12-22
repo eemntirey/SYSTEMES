@@ -30,8 +30,10 @@ fn emit_lea_rsi(code: &mut [u8], length: &mut usize) -> usize {
     offset
 }
 
-fn emit_store_rax(code: &mut [u8], length: &mut usize, displacement: u8) {
-    emit(code, length, &[0x48, 0x89, 0x44, 0x24, displacement]);
+fn emit_store_rax(code: &mut [u8], length: &mut usize, displacement: i16) {
+    let displacement = if displacement >= 128 { displacement - 256 } else { displacement };
+    emit(code, length, &[0x48, 0x89, 0x84, 0x24]);
+    emit(code, length, &(displacement as i32).to_le_bytes());
 }
 
 fn emit_exit(code: &mut [u8], length: &mut usize) {
@@ -124,7 +126,7 @@ fn emit_path_call(
     path_leas: &mut [(usize, usize); 32],
     path_lease_count: &mut usize,
     size: Option<u32>,
-    result_slot: u8,
+    result_slot: i16,
 ) {
     emit_imm32(code, length, 0xB8, syscall);
     let lea = emit_lea_rdi(code, length);
@@ -145,7 +147,7 @@ fn emit_open_path(
     paths: [&[u8]; 3],
     path_leas: &mut [(usize, usize); 32],
     path_lease_count: &mut usize,
-    result_slot: u8,
+    result_slot: i16,
 ) {
     emit_imm32(code, length, 0xB8, systemes_kernel::syscall::SYS_OPEN as u32);
     let lea = emit_lea_rdi(code, length);
@@ -156,7 +158,7 @@ fn emit_open_path(
     emit_store_rax(code, length, result_slot);
 }
 
-fn emit_close_fd(code: &mut [u8], length: &mut usize, result_slot: u8) {
+fn emit_close_fd(code: &mut [u8], length: &mut usize, result_slot: i16) {
     emit_imm32(code, length, 0xB8, systemes_kernel::syscall::SYS_CLOSE as u32);
     emit(code, length, &[0x4C, 0x89, 0xE7, 0x0F, 0x05]);
     emit_store_rax(code, length, result_slot);
@@ -169,7 +171,7 @@ fn emit_write_fd(
     payload_index: usize,
     payload_leas: &mut [(usize, usize); 4],
     payload_lease_count: &mut usize,
-    result_slot: u8,
+    result_slot: i16,
 ) {
     emit_imm32(code, length, 0xB8, systemes_kernel::syscall::SYS_WRITE as u32);
     emit(code, length, &[0x4C, 0x89, 0xE7]);
@@ -186,7 +188,7 @@ fn emit_read_fd(
     length: &mut usize,
     capacity: u32,
     stack_displacement: i32,
-    result_slot: u8,
+    result_slot: i16,
 ) {
     emit_imm32(code, length, 0xB8, systemes_kernel::syscall::SYS_READ as u32);
     emit(code, length, &[0x4C, 0x89, 0xE7, 0x48, 0x8D, 0xB4, 0x24]);
@@ -237,16 +239,16 @@ fn build_lifecycle_program(verify: bool) -> ([u8; 1024], usize) {
 
         emit_path_call(&mut code, &mut length, systemes_kernel::syscall::SYS_CREATE as u32, 2,
             paths, &mut path_leas, &mut path_lease_count, None, 0x80);
-        emit_open_path(&mut code, &mut length, 2, paths, &mut path_leas, &mut path_lease_count, 0x78);
-        emit_write_fd(&mut code, &mut length, KEEP_PAYLOAD, 1, &mut payload_leas, &mut payload_lease_count, 0x70);
-        emit_close_fd(&mut code, &mut length, 0x68);
+        emit_open_path(&mut code, &mut length, 2, paths, &mut path_leas, &mut path_lease_count, -136);
+        emit_write_fd(&mut code, &mut length, KEEP_PAYLOAD, 1, &mut payload_leas, &mut payload_lease_count, -144);
+        emit_close_fd(&mut code, &mut length, -152);
         emit_path_call(&mut code, &mut length, systemes_kernel::syscall::SYS_TRUNCATE as u32, 2,
-            paths, &mut path_leas, &mut path_lease_count, Some(4), 0x60);
+            paths, &mut path_leas, &mut path_lease_count, Some(4), -160);
         emit_path_call(&mut code, &mut length, systemes_kernel::syscall::SYS_TRUNCATE as u32, 2,
-            paths, &mut path_leas, &mut path_lease_count, Some(12), 0x58);
-        emit_open_path(&mut code, &mut length, 2, paths, &mut path_leas, &mut path_lease_count, 0x50);
-        emit_read_fd(&mut code, &mut length, 12, -256, 0x48);
-        emit_close_fd(&mut code, &mut length, 0x40);
+            paths, &mut path_leas, &mut path_lease_count, Some(12), -168);
+        emit_open_path(&mut code, &mut length, 2, paths, &mut path_leas, &mut path_lease_count, -176);
+        emit_read_fd(&mut code, &mut length, 12, -256, -184);
+        emit_close_fd(&mut code, &mut length, -192);
     }
 
     emit_exit(&mut code, &mut length);
