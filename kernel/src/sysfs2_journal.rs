@@ -235,7 +235,7 @@ fn commit_redo_inner<D: SectorDevice>(
 /// Changed file-data sectors are written and flushed before the bounded redo
 /// transaction. Bitmap, inode-table and directory sectors are committed through
 /// the journal. The mounted image is updated only after durable completion.
-pub fn persist_mutation<D: SectorDevice>(
+pub fn persist_mutation<D: SectorDevice + ?Sized>(
     device: &mut D,
     start_lba: u64,
     mounted: &mut [u8],
@@ -257,7 +257,7 @@ pub fn persist_mutation_with_pending_redo<D: SectorDevice>(
     with_transaction_lock(|| persist_mutation_inner(device, start_lba, mounted, mutated, true))
 }
 
-fn persist_mutation_inner<D: SectorDevice>(
+fn persist_mutation_inner<D: SectorDevice + ?Sized>(
     device: &mut D,
     start_lba: u64,
     mounted: &mut [u8],
