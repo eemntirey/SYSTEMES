@@ -340,13 +340,30 @@ pub fn run(
         .ok_or(b"SYSTEMES_KERNEL_FAIL: SYSFS2 Ring 3 process exit status missing\r\n" as &'static [u8])?;
     let stack_base = stack_frame as u64;
     let page_bytes = page_size as usize;
-    let read_slot = |offset: u64| unsafe {
-        core::ptr::read_volatile((stack_base + page_bytes as u64 - 16 - offset) as *const u64)
-    };
+    let mut result_slots = [0u64; 24];
+    for (index, slot) in result_slots.iter_mut().enumerate() {
+        *slot = unsafe {
+            core::ptr::read_volatile(
+                (stack_base + page_bytes as u64 - 16 - ((index as u64 + 1) * 8)) as *const u64
+            )
+        };
+    }
+    let read_slot = |offset: u64| result_slots[(offset / 8 - 1) as usize];
+
     let mut readback = [0u8; PAYLOAD.len()];
     for (index, byte) in readback.iter_mut().enumerate() {
         *byte = unsafe {
             core::ptr::read_volatile((stack_base + page_bytes as u64 - 16 - 64 + index as u64) as *const u8)
+        };
+    }
+    let mut lifecycle_primary = [0u8; 12];
+    let mut lifecycle_secondary = [0u8; 12];
+    for index in 0..12 {
+        lifecycle_primary[index] = unsafe {
+            core::ptr::read_volatile((stack_base + page_bytes as u64 - 16 - 128 + index as u64) as *const u8)
+        };
+        lifecycle_secondary[index] = unsafe {
+            core::ptr::read_volatile((stack_base + page_bytes as u64 - 16 - 256 + index as u64) as *const u8)
         };
     }
 
@@ -371,13 +388,7 @@ pub fn run(
             {
                 return Err(b"SYSTEMES_KERNEL_FAIL: Ring 3 lifecycle reboot verification failed\r\n");
             }
-            let mut persisted = [0u8; 12];
-            for (index, byte) in persisted.iter_mut().enumerate() {
-                *byte = unsafe {
-                    core::ptr::read_volatile((stack_base + page_bytes as u64 - 16 - 128 + index as u64) as *const u8)
-                };
-            }
-            if &persisted[..4] != b"pers" || persisted[4..].iter().any(|byte| *byte != 0) {
+            if &lifecycle_primary[..4] != b"pers" || lifecycle_primary[4..].iter().any(|byte| *byte != 0) {
                 return Err(b"SYSTEMES_KERNEL_FAIL: Ring 3 truncate growth exposed nonzero data\r\n");
             }
             unsafe { debug_write(b"SYSTEMES_TEST: SYSFS2 Ring 3 lifecycle reboot READ verified\r\n"); }
@@ -403,22 +414,10 @@ pub fn run(
             {
                 return Err(b"SYSTEMES_KERNEL_FAIL: Ring 3 lifecycle syscall sequence failed\r\n");
             }
-            let mut temporary = [0u8; 8];
-            for (index, byte) in temporary.iter_mut().enumerate() {
-                *byte = unsafe {
-                    core::ptr::read_volatile((stack_base + page_bytes as u64 - 16 - 128 + index as u64) as *const u8)
-                };
-            }
-            if &temporary[..3] != b"abc" {
+            if &lifecycle_primary[..3] != b"abc" {
                 return Err(b"SYSTEMES_KERNEL_FAIL: Ring 3 partial truncate content mismatch\r\n");
             }
-            let mut persisted = [0u8; 12];
-            for (index, byte) in persisted.iter_mut().enumerate() {
-                *byte = unsafe {
-                    core::ptr::read_volatile((stack_base + page_bytes as u64 - 16 - 256 + index as u64) as *const u8)
-                };
-            }
-            if &persisted[..4] != b"pers" || persisted[4..].iter().any(|byte| *byte != 0) {
+            if &lifecycle_secondary[..4] != b"pers" || lifecycle_secondary[4..].iter().any(|byte| *byte != 0) {
                 return Err(b"SYSTEMES_KERNEL_FAIL: Ring 3 truncate growth content mismatch\r\n");
             }
             unsafe { debug_write(b"SYSTEMES_TEST: SYSFS2 Ring 3 MKDIR/CREATE/WRITE/TRUNCATE/UNLINK/RMDIR verified\r\n"); }
