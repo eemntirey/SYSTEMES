@@ -655,6 +655,49 @@ impl<'a> SimpleFs2Mut<'a> {
         Ok(count)
     }
 
+    /// Write bytes and grow the file's contiguous extent when required.
+    /// The previous extent remains allocated until its contents have been copied
+    /// and the inode points at the replacement extent. Any error restores the image.
+    pub fn write_file_at_growing(&mut self, inode_index: u32, offset: usize, bytes: &[u8]) -> Result<usize, Sysfs2Error> {
+        let backup = alloc::vec::Vec::from(&*self.image);
+        let previous_superblock = self.superblock;
+        let result = (|| {
+            let inode = self.inode(inode_index)?;
+            if inode.is_directory() { return Err(Sysfs2Error::IsDirectory); }
+            let end = offset.checked_add(bytes.len()).ok_or(Sysfs2Error::FileTooLarge)?;
+            if end > u32::MAX as usize { return Err(Sysfs2Error::FileTooLarge); }
+            let required = (end as u32).checked_add(511).ok_or(Sysfs2Error::FileTooLarge)? / 512;
+            if required > inode.block_count {
+                let (new_first, new_count) = self.allocate_extent(required)?;
+                let new_start = self.data_offset(new_first)?;
+                let new_len = (new_count as usize).checked_mul(BLOCK_SIZE).ok_or(Sysfs2Error::InvalidExtent)?;
+                self.image.get_mut(new_start..new_start.checked_add(new_len).ok_or(Sysfs2Error::InvalidExtent)?)
+                    .ok_or(Sysfs2Error::InvalidExtent)?.fill(0);
+                if inode.size != 0 {
+                    let old_start = self.data_offset(inode.first_block)?;
+                    let old_end = old_start.checked_add(inode.size as usize).ok_or(Sysfs2Error::InvalidExtent)?;
+                    let old_bytes = self.image.get(old_start..old_end).ok_or(Sysfs2Error::InvalidExtent)?.to_vec();
+                    self.image.get_mut(new_start..new_start + old_bytes.len())
+                        .ok_or(Sysfs2Error::InvalidExtent)?.copy_from_slice(&old_bytes);
+                }
+                let record = self.inode_record_offset(inode_index)?;
+                put_u32(self.image, record + 6, new_first)?;
+                put_u32(self.image, record + 10, new_count)?;
+                for block in inode.first_block..inode.first_block.checked_add(inode.block_count).ok_or(Sysfs2Error::InvalidExtent)? {
+                    self.set_bit(false, block, false)?;
+                }
+            }
+            let count = self.write_file_at(inode_index, offset, bytes)?;
+            self.validate_integrity()?;
+            Ok(count)
+        })();
+        if result.is_err() {
+            self.image.copy_from_slice(&backup);
+            self.superblock = previous_superblock;
+        }
+        result
+    }
+
     pub fn write_file_at(&mut self, inode_index: u32, offset: usize, bytes: &[u8]) -> Result<usize, Sysfs2Error> {
         let inode = self.inode(inode_index)?;
         if inode.is_directory() { return Err(Sysfs2Error::IsDirectory); }
