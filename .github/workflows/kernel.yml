@@ -94,7 +94,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: sysfs2-qemu-two-boot-persistence
-          path: build/sysfs2-qemu/
+          path: |
+            build/sysfs2-qemu/
+            build/sysfs2-ring3-qemu/
           if-no-files-found: warn
 
   kernel-contract:
