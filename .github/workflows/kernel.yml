@@ -85,6 +85,10 @@ jobs:
         run: bash -n scripts/qemu-sysfs2-persist.sh
       - name: Run two independent QEMU boots against the same persistent disk
         run: bash scripts/qemu-sysfs2-persist.sh
+      - name: Run Ring 3 CREATE/WRITE persistence across two independent QEMU boots
+        run: |
+          bash -n scripts/qemu-sysfs2-ring3-persist.sh
+          bash scripts/qemu-sysfs2-ring3-persist.sh
       - name: Upload QEMU persistence evidence
         if: always()
         uses: actions/upload-artifact@v4
