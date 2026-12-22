@@ -5,13 +5,15 @@
 //! stopping the kernel.
 
 use alloc::{boxed::Box, vec::Vec};
+use crate::sysfs2_disk::{BlockDeviceError, SectorDevice, SECTOR_SIZE as SYSFS2_SECTOR_SIZE};
 
 use crate::{
     memory::PhysicalFrameAllocator,
     pci,
     simple_fs::SimpleFs,
+    sysfs2_disk::{load_sysfs2, VirtioBlkSectorDevice},
     sync::SpinLock,
-    vfs::Vfs,
+    vfs::{FileHandle, Vfs, VfsError},
     virtio_blk::VirtioBlk,
 };
 
@@ -30,6 +32,41 @@ pub enum RootFsError {
 }
 
 static ROOT: SpinLock<Option<Vfs<'static>>> = SpinLock::new(None);
+static ROOT_DISK: SpinLock<Option<RootDisk>> = SpinLock::new(None);
+
+struct RootDisk {
+    device: VirtioBlk,
+    dma_frame: u64,
+    start_lba: u64,
+}
+
+struct RootDiskSectorDevice<'a> { disk: &'a mut RootDisk }
+
+impl SectorDevice for RootDiskSectorDevice<'_> {
+    fn capacity_sectors(&self) -> u64 { self.disk.device.capacity_sectors() }
+    fn read_sector(&mut self, lba: u64, sector: &mut [u8; SYSFS2_SECTOR_SIZE]) -> Result<(), BlockDeviceError> {
+        // SAFETY: dma_frame was reserved at mount and is exclusively owned by RootDisk.
+        unsafe { self.disk.device.read_sector_with_dma_frame(lba, sector, self.disk.dma_frame) }
+            .map_err(map_block_error)
+    }
+    fn write_sector(&mut self, lba: u64, sector: &[u8; SYSFS2_SECTOR_SIZE]) -> Result<(), BlockDeviceError> {
+        // SAFETY: dma_frame was reserved at mount and is exclusively owned by RootDisk.
+        unsafe { self.disk.device.write_sector_with_dma_frame(lba, sector, self.disk.dma_frame) }
+            .map_err(map_block_error)
+    }
+    fn flush(&mut self) -> Result<(), BlockDeviceError> {
+        // SAFETY: the device is exclusively borrowed through ROOT_DISK.
+        unsafe { self.disk.device.flush() }.map_err(map_block_error)
+    }
+}
+
+fn map_block_error(error: crate::virtio_blk::VirtioBlkError) -> BlockDeviceError {
+    match error {
+        crate::virtio_blk::VirtioBlkError::SectorOutOfRange => BlockDeviceError::OutOfRange,
+        crate::virtio_blk::VirtioBlkError::UnsupportedRequest => BlockDeviceError::FlushUnsupported,
+        _ => BlockDeviceError::Io,
+    }
+}
 
 /// Read, validate and mount the SYSFS image exposed by virtio-blk.
 ///
@@ -46,6 +83,41 @@ pub fn mount(allocator: &mut PhysicalFrameAllocator) -> Result<u64, RootFsError>
     // SAFETY: sector 0 is always addressable and `header` is a 512-byte buffer.
     unsafe { block.read_sector(0, &mut header, allocator) }
         .map_err(|_| RootFsError::DiskRead)?;
+
+    if &header[0..6] == b"SYSFS2" {
+        // Enforce the rootfs memory budget before load_sysfs2 allocates the image.
+        let total_blocks = u32::from_le_bytes(header[14..18].try_into().map_err(|_| RootFsError::InvalidImage)?);
+        let image_size = (total_blocks as usize).checked_mul(SECTOR_BYTES).ok_or(RootFsError::InvalidImage)?;
+        if !valid_image_size(image_size) { return Err(RootFsError::InvalidImage); }
+        // The loader performs journal recovery and complete SYSFS2 validation before mount.
+        let image = {
+            let mut sector_device = unsafe { VirtioBlkSectorDevice::new(&mut block, allocator) };
+            load_sysfs2(&mut sector_device, 0).map_err(|_| RootFsError::InvalidImage)?
+        };
+        if !valid_image_size(image.len()) { return Err(RootFsError::InvalidImage); }
+        let sectors = (image.len() / SECTOR_BYTES) as u64;
+        let dma_frame = allocator.allocate_frame().ok_or(RootFsError::Allocation)?;
+        if dma_frame % crate::memory::PAGE_SIZE != 0
+            || dma_frame.checked_add(crate::memory::PAGE_SIZE).is_none_or(|end| end > crate::paging::IDENTITY_MAP_BYTES)
+        {
+            let _ = allocator.free_frame(dma_frame);
+            return Err(RootFsError::Allocation);
+        }
+        let mut vfs = Vfs::new();
+        if vfs.mount_sysfs2(image).is_err() {
+            let _ = allocator.free_frame(dma_frame);
+            return Err(RootFsError::Mount);
+        }
+        let mut root = ROOT.lock();
+        let mut disk = ROOT_DISK.lock();
+        if root.is_some() || disk.is_some() {
+            let _ = allocator.free_frame(dma_frame);
+            return Err(RootFsError::Mount);
+        }
+        *root = Some(vfs);
+        *disk = Some(RootDisk { device: block, dma_frame, start_lba: 0 });
+        return Ok(sectors);
+    }
 
     let image_size =
         SimpleFs::required_image_size(&header).map_err(|_| RootFsError::InvalidImage)?;
@@ -86,6 +158,36 @@ pub fn mount(allocator: &mut PhysicalFrameAllocator) -> Result<u64, RootFsError>
 fn valid_image_size(image_size: usize) -> bool {
     (SECTOR_BYTES..=MAX_ROOT_IMAGE_BYTES).contains(&image_size)
         && image_size % SECTOR_BYTES == 0
+}
+
+/// Run a journal-backed SYSFS2 block operation while retaining exclusive
+/// ownership of the mounted virtio device and its reserved DMA frame.
+pub(crate) fn with_sysfs2_disk<R>(f: impl FnOnce(&mut dyn SectorDevice, u64) -> R) -> Option<R> {
+    let mut disk = ROOT_DISK.lock();
+    let disk = disk.as_mut()?;
+    let start_lba = disk.start_lba;
+    let mut adapter = RootDiskSectorDevice { disk };
+    Some(f(&mut adapter, start_lba))
+}
+
+/// Create a file through the mounted SYSFS2 VFS and commit it to the block device.
+pub(crate) fn create_sysfs2_file(path: &str) -> Result<(), VfsError> {
+    match with_root(|vfs| with_sysfs2_disk(|device, start_lba| {
+        vfs.create_file_persistent(path, device, start_lba)
+    })) {
+        Some(Some(result)) => result,
+        _ => Err(VfsError::NotMounted),
+    }
+}
+
+/// Persist bytes at an open SYSFS2 VFS handle's current offset.
+pub(crate) fn write_sysfs2_file(handle: FileHandle, bytes: &[u8]) -> Result<usize, VfsError> {
+    match with_root(|vfs| with_sysfs2_disk(|device, start_lba| {
+        vfs.write_persistent(handle, bytes, device, start_lba)
+    })) {
+        Some(Some(result)) => result,
+        _ => Err(VfsError::NotMounted),
+    }
 }
 
 /// Run `f` on the mounted root filesystem, or return `None` when none is mounted.
