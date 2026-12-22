@@ -1392,6 +1392,8 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
         && !cfg!(any(
             feature = "qemu-sysfs2-ring3-write-test",
             feature = "qemu-sysfs2-ring3-verify-test",
+            feature = "qemu-sysfs2-ring3-lifecycle-write-test",
+            feature = "qemu-sysfs2-ring3-lifecycle-verify-test",
         ))
     {
         loop {
@@ -1451,7 +1453,7 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
     // P1-1: mount the optional virtio-blk root filesystem. A missing or invalid
     // disk is reported and the boot continues without a root filesystem.
     report_root_filesystem(&mut frame_allocator);
-    #[cfg(any(feature = "qemu-user-fs-test", feature = "qemu-sysfs2-ring3-write-test", feature = "qemu-sysfs2-ring3-verify-test"))]
+    #[cfg(any(feature = "qemu-user-fs-test", feature = "qemu-sysfs2-ring3-write-test", feature = "qemu-sysfs2-ring3-verify-test", feature = "qemu-sysfs2-ring3-lifecycle-write-test", feature = "qemu-sysfs2-ring3-lifecycle-verify-test"))]
     if systemes_kernel::scheduler::current_task_id().is_none() {
         if systemes_kernel::scheduler::initialize_cpu(bsp_cpu_index, &[]).is_err() {
             unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: scheduler reinitialization for user FS process failed\r\n"); }
@@ -1460,7 +1462,7 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
         systemes_kernel::scheduler::enable_preemption();
         unsafe { debug_write(b"SYSTEMES: BSP scheduler reinitialized for process-backed FS test\r\n"); }
     }
-    #[cfg(any(feature = "qemu-sysfs2-ring3-write-test", feature = "qemu-sysfs2-ring3-verify-test"))]
+    #[cfg(any(feature = "qemu-sysfs2-ring3-write-test", feature = "qemu-sysfs2-ring3-verify-test", feature = "qemu-sysfs2-ring3-lifecycle-write-test", feature = "qemu-sysfs2-ring3-lifecycle-verify-test"))]
     {
         let verify = cfg!(any(feature = "qemu-sysfs2-ring3-verify-test", feature = "qemu-sysfs2-ring3-lifecycle-verify-test"));
         let lifecycle = cfg!(any(feature = "qemu-sysfs2-ring3-lifecycle-write-test", feature = "qemu-sysfs2-ring3-lifecycle-verify-test"));
