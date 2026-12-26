@@ -364,19 +364,21 @@ impl<'a, D: SectorDevice> Fat32Volume<'a, D> {
                                 checksum: slot[13],
                             });
                             invalid_lfn = false;
-                        } else if let Some(pending) = pending_lfn.as_mut() {
-                            if ordinal == 0
-                                || ordinal != pending.expected_order
-                                || slot[13] != pending.checksum
-                            {
+                        } else {
+                            let sequence_matches = pending_lfn.as_ref().map(|pending| {
+                                ordinal != 0
+                                    && ordinal == pending.expected_order
+                                    && slot[13] == pending.checksum
+                            }) == Some(true);
+                            if !sequence_matches {
                                 pending_lfn = None;
                                 invalid_lfn = true;
                                 continue;
                             }
-                            copy_lfn_units(slot, &mut pending.units, ordinal)?;
-                            pending.expected_order = pending.expected_order.saturating_sub(1);
-                        } else {
-                            invalid_lfn = true;
+                            if let Some(pending) = pending_lfn.as_mut() {
+                                copy_lfn_units(slot, &mut pending.units, ordinal)?;
+                                pending.expected_order = pending.expected_order.saturating_sub(1);
+                            }
                         }
                         continue;
                     }
