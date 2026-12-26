@@ -2,7 +2,7 @@ name: SYSTEMES autonomous OS CI
 
 on:
   push:
-    branches: [main, Osreell, t11-elf-loader]
+    branches: [main, Osreell, t11-elf-loader, 'feat/**', 'integration/**']
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -11,6 +11,94 @@ permissions:
   contents: read
 
 jobs:
+  sysfs2-image-fixture:
+    name: SYSFS2 persistent-disk fixture validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Build deterministic SYSFS2 disk image
+        run: python3 scripts/make-sysfs2.py --output build/sysfs2.img
+      - name: Validate SYSFS2 layout, checksum and root inode
+        run: |
+          python3 - <<'PY'
+          import struct
+          from pathlib import Path
+
+          image = Path("build/sysfs2.img").read_bytes()
+          sector = 512
+          assert len(image) % sector == 0
+          sb = image[:sector]
+          assert sb[:6] == b"SYSFS2"
+          version, block_size, total = struct.unpack_from("<III", sb, 6)
+          assert (version, block_size) == (2, sector)
+          assert total * sector == len(image) - sector
+          assert struct.unpack_from("<Q", sb, 66)[0] == 0
+          stored_crc = struct.unpack_from("<I", sb, 74)[0]
+          check = bytearray(sb)
+          check[74:78] = bytes(4)
+          crc = 0xFFFFFFFF
+          for byte in check:
+              crc ^= byte
+              for _ in range(8):
+                  crc = (crc >> 1) ^ (0xEDB88320 if crc & 1 else 0)
+          assert ((~crc) & 0xFFFFFFFF) == stored_crc
+          inode_count = struct.unpack_from("<I", sb, 18)[0]
+          inode_bitmap, = struct.unpack_from("<I", sb, 26)
+          data_bitmap, = struct.unpack_from("<I", sb, 34)
+          inode_table, = struct.unpack_from("<I", sb, 50)
+          data_start, = struct.unpack_from("<I", sb, 58)
+          assert image[inode_bitmap * sector] & 1
+          assert image[data_bitmap * sector] & 1
+          root = image[inode_table * sector:(inode_table * sector) + 64]
+          mode, size, first, count = struct.unpack_from("<HIII", root)
+          assert (mode, size, first, count) == (1, 0, 0, 1)
+          assert root[14:18] == b"root"
+          assert data_start < total
+          assert inode_count > 0
+          print(f"SYSFS2 fixture valid: {total} filesystem sectors, generation=0")
+          PY
+      - name: Upload SYSFS2 fixture
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sysfs2-persistent-disk-fixture
+          path: build/sysfs2.img
+          if-no-files-found: error
+
+  sysfs2-qemu-persistence:
+    name: SYSFS2 QEMU two-boot persistence and redo recovery
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install QEMU, UEFI and image tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gnu-efi binutils dosfstools mtools xorriso qemu-system-x86 ovmf python3
+      - name: Install Rust target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-none
+      - name: Validate persistence test script syntax
+        run: bash -n scripts/qemu-sysfs2-persist.sh
+      - name: Run two independent QEMU boots against the same persistent disk
+        run: bash scripts/qemu-sysfs2-persist.sh
+      - name: Run Ring 3 CREATE/WRITE persistence across two independent QEMU boots
+        run: |
+          bash -n scripts/qemu-sysfs2-ring3-persist.sh
+          bash scripts/qemu-sysfs2-ring3-persist.sh
+      - name: Upload QEMU persistence evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sysfs2-qemu-two-boot-persistence
+          path: |
+            build/sysfs2-qemu/
+            build/sysfs2-ring3-qemu/
+          if-no-files-found: warn
+
   kernel-contract:
     name: no_std contract tests and x86_64 target check
     runs-on: ubuntu-latest

@@ -188,6 +188,11 @@ impl VirtioBlk {
         })
     }
 
+    /// Number of addressable 512-byte sectors reported by the device.
+    pub const fn capacity_sectors(&self) -> u64 {
+        self.capacity_sectors
+    }
+
     /// Read one 512-byte sector through the device DMA virtqueue.
     ///
     /// # Safety
@@ -274,6 +279,53 @@ impl VirtioBlk {
             .free_frame(data_frame)
             .map_err(|_| VirtioBlkError::InvalidFrame)?;
         result
+    }
+
+    /// Read a sector using a caller-owned, permanently reserved DMA frame.
+    ///
+    /// # Safety
+    /// The frame must be page-aligned, identity-mapped, exclusively reserved for
+    /// this device, and must not alias its queue, request, or status frames.
+    pub unsafe fn read_sector_with_dma_frame(
+        &mut self,
+        sector: u64,
+        destination: &mut [u8; SECTOR_SIZE],
+        data_frame: u64,
+    ) -> Result<(), VirtioBlkError> {
+        if sector >= self.capacity_sectors { return Err(VirtioBlkError::SectorOutOfRange); }
+        if data_frame % PAGE_SIZE != 0
+            || data_frame.checked_add(PAGE_SIZE).is_none_or(|end| end > crate::paging::IDENTITY_MAP_BYTES)
+            || data_frame == self.request_frame || data_frame == self.status_frame
+            || (data_frame >= self.queue_memory && data_frame < self.queue_memory + PAGE_SIZE * queue_memory_pages(self.queue_size) as u64)
+        { return Err(VirtioBlkError::InvalidFrame); }
+        unsafe { core::ptr::write_bytes(data_frame as *mut u8, 0, PAGE_SIZE as usize); }
+        unsafe { self.submit_read(sector, data_frame)?; }
+        unsafe { core::ptr::copy_nonoverlapping(data_frame as *const u8, destination.as_mut_ptr(), SECTOR_SIZE); }
+        Ok(())
+    }
+
+    /// Write a sector using a caller-owned, permanently reserved DMA frame.
+    ///
+    /// # Safety
+    /// The frame must be page-aligned, identity-mapped, exclusively reserved for
+    /// this device, and must not alias its queue, request, or status frames.
+    pub unsafe fn write_sector_with_dma_frame(
+        &mut self,
+        sector: u64,
+        source: &[u8; SECTOR_SIZE],
+        data_frame: u64,
+    ) -> Result<(), VirtioBlkError> {
+        if sector >= self.capacity_sectors { return Err(VirtioBlkError::SectorOutOfRange); }
+        if data_frame % PAGE_SIZE != 0
+            || data_frame.checked_add(PAGE_SIZE).is_none_or(|end| end > crate::paging::IDENTITY_MAP_BYTES)
+            || data_frame == self.request_frame || data_frame == self.status_frame
+            || (data_frame >= self.queue_memory && data_frame < self.queue_memory + PAGE_SIZE * queue_memory_pages(self.queue_size) as u64)
+        { return Err(VirtioBlkError::InvalidFrame); }
+        unsafe {
+            core::ptr::write_bytes(data_frame as *mut u8, 0, PAGE_SIZE as usize);
+            core::ptr::copy_nonoverlapping(source.as_ptr(), data_frame as *mut u8, SECTOR_SIZE);
+            self.submit_write(sector, data_frame)
+        }
     }
 
     /// Flush completed block writes to the device's stable-storage boundary.
