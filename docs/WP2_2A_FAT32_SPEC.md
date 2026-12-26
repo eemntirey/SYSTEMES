@@ -137,7 +137,8 @@ Formules (avec arithmétique vérifiée) :
 
 - Un nom purement 8.3 valide (base 1..8, extension 0..3, caractères autorisés) est écrit sans LFN, avec les bits de casse à 12 si le nom d'origine est en minuscules.
 - Sinon : génération d'un alias 8.3 (premiers caractères significatifs, `~N` numérique) + entrées LFN. L'alias est vérifié unique dans le répertoire ; en cas de collision, `N` est incrémenté. Rejet si l'alias ne peut pas être rendu unique.
-- La recherche d'un chemin compare d'abord le nom LFN exact, puis le nom 8.3 (comparaison insensible à la casse ASCII pour 8.3). Les noms en double dans un même répertoire sont refusés à l'écriture.
+- **Comparaison et unicité du namespace (LFN + 8.3)** : toute recherche et tout contrôle de doublon est insensible à la casse selon le *simple case folding* Unicode 15.1 (table C/S, sans normalisation canonique). La même comparaison s'applique entre le nom LFN demandé et les noms LFN **et alias 8.3** déjà présents, ainsi qu'entre l'alias 8.3 généré et les noms LFN et alias déjà présents. Un nom 8.3 sans LFN suit la même règle de comparaison ASCII pour ses caractères autorisés. Les collisions LFN↔LFN, LFN↔alias et alias↔alias sont refusées avant toute écriture. La graphie originale d'une entrée existante est conservée et affichée ; la comparaison ne renomme jamais un fichier.
+- **Pas de normalisation Unicode** : deux chaînes canoniquement équivalentes mais encodées différemment restent distinctes si leur simple case folding ne produit pas la même séquence. Les tables de case folding utilisées par le pilote doivent être figées à Unicode 15.1 afin que le comportement ne dépende pas de la version de l'outilchain.
 - Le pilote ne modifie pas la casse d'un nom existant.
 
 ### 4.4 Opérations de répertoire
@@ -192,6 +193,8 @@ Un fichier nouvellement créé ne doit jamais pouvoir lire les anciennes donnée
 ### 5.3 Ordres normatifs par opération
 
 **Ordre de publication LFN (marqueur de commit)** : pour toute création ou publication d'un nom avec LFN, écrire les slots LFN en premier, effectuer un `flush()`, puis écrire l'entrée courte 8.3 en dernier et effectuer un second `flush()` ; l'entrée courte est le marqueur de commit. Sans LFN, l'entrée courte seule est écrite puis flusheée. Pour toute suppression avec LFN, marquer l'entrée courte `0xE5` en premier et la flusher (commit de suppression), puis marquer les slots LFN `0xE5` et flusher avant de libérer la chaîne FAT. Une coupure avant le commit de création ne rend aucun nom visible ; elle peut laisser des entrées LFN orphelines et, si des clusters avaient déjà été alloués, des clusters orphelins zéro-remplis (perte d'espace, sans fuite de l'ancien contenu). Une coupure après le commit de suppression peut laisser des LFN orphelines et des clusters encore alloués, mais le nom court n'est plus visible.
+
+**Neutralisation des LFN orphelines avant publication** : avant d'écrire une nouvelle séquence LFN (ou une entrée courte sans LFN), le pilote examine les slots physiques immédiatement précédant le premier slot réservé à la nouvelle entrée. Tant que ces slots contigus portent l'attribut LFN `0x0F`, sans slot supprimé `0xE5` ni marqueur de fin `0x00` entre eux, ils forment une séquence LFN orpheline potentiellement réutilisable par checksum. Le pilote invalide chacun de ces slots en écrivant `0xE5` dans son premier octet, puis effectue un `flush()` réussi **avant** d'écrire les nouveaux slots LFN ou l'entrée courte. Il s'arrête au premier slot qui n'est pas une entrée LFN ; il ne modifie donc aucune séquence LFN terminée par une entrée courte existante. Si l'invalidation ou son flush échoue, la nouvelle publication est abandonnée et aucune nouvelle entrée courte n'est écrite. Pour une création avec LFN, cette neutralisation précède l'écriture de la nouvelle séquence ; pour une création 8.3, elle précède l'écriture de l'entrée courte. Les slots orphelins non adjacents au point de publication ne peuvent ainsi pas être rattachés au nouveau nom. Le cas de coupure « LFN flushé, entrée courte absente, puis nouvelle création adjacente avec checksum identique » est couvert par un test de régression qui vérifie que l'ancien nom ne réapparaît jamais.
 
 **Barrière avant toute mutation (correction Révision 8)** : aucun ordre de ce paragraphe (création, écriture, troncature, suppression, création/suppression de répertoire, croissance) ne commence tant que le volume n'est pas **marqué sale avec succès** : les deux écritures de l'entrée 1 (`ClnShutBit = 0` dans FAT#0 puis FAT#1, §5.4/§5.5) et leurs flushes doivent avoir **réussi**. En cas d'échec de l'une des deux écritures ou de l'un des deux flushes, la session n'ouvre **pas** en écriture : l'opération de montage échoue, **aucune mutation de contenu ou de métadonnée de fichier n'a commencé ; le volume peut conserver un indicateur de fermeture incorrecte** (FAT#0 déjà marqué sale après flush — c'est un changement du secteur d'état du volume, pas une mutation de fichier, et c'est l'état attendu : le volume est correctement détecté non propre au remontage). Un volume non marqué sale n'exécute jamais une mutation (§5.5, cycle de vie étape 1, §11 cas 18).
 
@@ -285,18 +288,22 @@ Un fichier nouvellement créé ne doit jamais pouvoir lire les anciennes donnée
 4. **Les erreurs ne déclarent jamais propre** : toute erreur de lecture, d'écriture ou de flush à n'importe quelle étape (mutation, synchronisation, fermeture) interdit de déclarer le volume propre — la fermeture n'est annoncée comme propre que si toutes les étapes ont réussi ; sinon le volume reste marqué sale et la fermeture est signalée comme non propre.
 5. **Ordre des copies FAT — distinction (correction Révision 7)** : les mises à jour de l'entrée 1 (marquage sale et rétablissement propre) **ne suivent pas** l'ordre ordinaire FAT#1 puis FAT#0 des entrées ordinaires : marquage sale = FAT#0 → FAT#1 ; rétablissement propre = FAT#1 → FAT#0. La règle de sûreté : **FAT#0 porte la valeur propre en dernier, jamais en premier** (§5.4).
 
-**Matrice de coupure des transitions de `ClnShutBit` (correction Révision 7)** — états observables après une coupure, FAT#0 étant la copie de référence en lecture :
+**Matrice de coupure des transitions de `ClnShutBit` (correction Révision 9)** — les états ne sont affirmés qu'aux frontières de flush réussi. Une écriture émise mais pas encore suivie de son flush a un résultat de persistance indéterminé ; FAT#0 reste la copie de référence en lecture.
 
-| Transition | Coupure après | FAT#0 | FAT#1 | Volume détecté au montage |
+| Transition | Frontière observée | FAT#0 | FAT#1 | Volume détecté au montage |
 |---|---|---|---|---|
-| Marquage sale | rien (état initial) | `1` | `1` | propre |
-| | écriture FAT#0 | `0` | `1` | **non propre** (FAT#0 déjà sale) |
-| | écriture FAT#1 | `0` | `0` | non propre |
-| Rétablissement propre | rien (état sale) | `0` | `0` | non propre |
-| | écriture FAT#1 | `0` | `1` | **non propre** (FAT#0 pas encore propre) |
-| | écriture FAT#0 (dernière) | `1` | `1` | propre — seule issue « propre » de la table |
+| Marquage sale | État initial, avant toute écriture | `1` | `1` | propre |
+| | Écriture FAT#0 émise, flush pas encore réussi | indéterminé (`0` ou `1`) | `1` | indéterminé |
+| | Flush FAT#0 réussi | `0` | `1` | **non propre** |
+| | Écriture FAT#1 émise, flush pas encore réussi | `0` | indéterminé (`0` ou `1`) | **non propre** (FAT#0 déjà sale) |
+| | Flush FAT#1 réussi | `0` | `0` | non propre |
+| Rétablissement propre | État initial, avant toute écriture | `0` | `0` | non propre |
+| | Écriture FAT#1 émise, flush pas encore réussi | `0` | indéterminé (`0` ou `1`) | **non propre** (FAT#0 reste sale) |
+| | Flush FAT#1 réussi | `0` | `1` | non propre |
+| | Écriture FAT#0 émise, flush final pas encore réussi | indéterminé (`0` ou `1`) | `1` | indéterminé |
+| | Flush FAT#0 final réussi | `1` | `1` | propre |
 
-Dans aucune ligne de cette matrice le volume n'est détecté propre alors qu'une coupure a interrompu une transition : le cas « propre » n'est atteint qu'après la complétion des deux écritures du rétablissement. C'est la garantie exigée : un arrêt brutal pendant le marquage sale ne peut jamais produire un volume que le prochain montage considère à tort comme propre.
+Un échec de `write_sector` ou de `flush()` avant la frontière indiquée laisse l'état de persistance indéterminé pour le secteur concerné ; il ne doit jamais être décrit comme une valeur garantie. Après le flush FAT#0 réussi du marquage sale, FAT#0 porte durablement l'état non propre avant toute mutation. Pendant le rétablissement propre, FAT#0 reste sale jusqu'à l'émission de sa dernière écriture ; à partir de cette écriture et jusqu'au flush final réussi, l'état remonté est indéterminé. La fermeture n'est déclarée propre qu'après ce dernier flush réussi. Ces garanties restent conditionnées au respect du contrat `flush()` par le périphérique ; elles ne constituent pas une preuve d'atomicité physique d'un secteur, qui demeure traitée séparément au §5.2. (contre-revue Révision 9)
 
 ### 5.6 FSInfo
 
