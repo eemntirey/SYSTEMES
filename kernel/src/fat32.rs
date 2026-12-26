@@ -27,6 +27,7 @@ pub enum Fat32Error {
     CorruptFat,
     CorruptChain,
     InvalidCluster,
+    DirectoryTooLarge,
 }
 
 impl From<BlockDeviceError> for Fat32Error {
@@ -318,6 +319,7 @@ impl<'a, D: SectorDevice> Fat32Volume<'a, D> {
         }
         let mut entries = Vec::new();
         let mut visited = BTreeSet::new();
+        let mut slots_scanned = 0usize;
         let mut current = first_cluster;
         loop {
             if !visited.insert(current) || visited.len() > self.layout.cluster_count as usize {
@@ -331,6 +333,10 @@ impl<'a, D: SectorDevice> Fat32Volume<'a, D> {
 
             'cluster: for sector in &sectors {
                 for slot in sector.chunks_exact(32) {
+                    slots_scanned = slots_scanned.checked_add(1).ok_or(Fat32Error::DirectoryTooLarge)?;
+                    if slots_scanned > 65_536 {
+                        return Err(Fat32Error::DirectoryTooLarge);
+                    }
                     let first = slot[0];
                     if first == 0x00 {
                         end_of_directory = true;
