@@ -756,6 +756,61 @@ mod tests {
     }
 
     #[test]
+    fn reads_a_file_across_cluster_boundaries() {
+        let mut disk = fixture();
+        let fat = 8 * SECTOR_SIZE;
+        disk.bytes[fat + 8..fat + 12].copy_from_slice(&3u32.to_le_bytes());
+        disk.bytes[fat + 12..fat + 16].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
+        disk.bytes[12 * SECTOR_SIZE..13 * SECTOR_SIZE].fill(b'A');
+        disk.bytes[13 * SECTOR_SIZE..14 * SECTOR_SIZE].fill(b'B');
+        let mut output = [0u8; 100];
+        let mut volume = Fat32Volume::mount(&mut disk, 0).unwrap();
+        assert_eq!(volume.read_file(2, 600, 500, &mut output), Ok(100));
+        assert_eq!(&output[..12], &[b'A'; 12]);
+        assert_eq!(&output[12..], &[b'B'; 88]);
+        assert_eq!(disk.writes, 0);
+    }
+
+    #[test]
+    fn rejects_a_cyclic_file_chain() {
+        let mut disk = fixture();
+        let fat = 8 * SECTOR_SIZE;
+        disk.bytes[fat + 8..fat + 12].copy_from_slice(&3u32.to_le_bytes());
+        disk.bytes[fat + 12..fat + 16].copy_from_slice(&2u32.to_le_bytes());
+        let mut output = [0u8; 1024];
+        let mut volume = Fat32Volume::mount(&mut disk, 0).unwrap();
+        assert_eq!(volume.read_file(2, 1024, 0, &mut output), Err(Fat32Error::CorruptChain));
+        assert_eq!(disk.writes, 0);
+    }
+
+    #[test]
+    fn decodes_a_complete_lfn_without_a_terminator_when_length_is_thirteen() {
+        let mut disk = fixture();
+        let fat = 8 * SECTOR_SIZE;
+        disk.bytes[fat + 8..fat + 12].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
+        let directory = 12 * SECTOR_SIZE;
+        let short_name = *b"LONGFI~1TXT";
+        let mut lfn = [0u8; 32];
+        lfn[0] = 0x41;
+        lfn[11] = 0x0F;
+        lfn[13] = lfn_checksum(&short_name);
+        let units: Vec<u16> = "Long File.txt".encode_utf16().collect();
+        assert_eq!(units.len(), 13);
+        let offsets = [1usize, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
+        for (unit, offset) in units.iter().zip(offsets.iter()) {
+            lfn[*offset..*offset + 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        disk.bytes[directory..directory + 32].copy_from_slice(&lfn);
+        disk.bytes[directory + 32..directory + 43].copy_from_slice(&short_name);
+        disk.bytes[directory + 43] = 0x20;
+        let mut volume = Fat32Volume::mount(&mut disk, 0).unwrap();
+        let entries = volume.read_dir(2).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "Long File.txt");
+        assert_eq!(disk.writes, 0);
+    }
+
+    #[test]
     fn reads_short_directory_entries_without_writing() {
         let mut disk = fixture();
         let fat = 8 * SECTOR_SIZE;
