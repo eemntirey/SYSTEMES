@@ -24,7 +24,7 @@ Documents liés : `docs/WP2_2A_FAT32_AUDIT_INTERFACES.md`, `docs/WP1_5B_SYSFS2_D
 | Région | Localisation | Remarque |
 |---|---|---|
 | Secteur de boot (BPB) | LBA `start + 0` | Secteur de secours à `BkBootSec` |
-| Secteur FSInfo | LBA `start + BPB_FSInfo` | Information **non fiable**, voir §5.6 ; copie éventuelle à `start + BkBootSec + 1` |
+| Secteur FSInfo | LBA `start + BPB_FSInfo` | Information **non fiable**, voir §5.6 ; copie de secours à `start + BkBootSec + BPB_FSInfo` |
 | FAT #0 | LBA `start + RsvdSecCnt` | Source de vérité en lecture |
 | FAT #1 | LBA `start + RsvdSecCnt + FATSz32` | Copie miroir |
 | Répertoire racine | Chaîne de clusters à partir de `RootClus` | Pas de zone fixe en FAT32 |
