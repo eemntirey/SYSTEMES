@@ -3,6 +3,10 @@
 //! WP2.2-B deliberately exposes no mutation API. SYSFS1/SYSFS2 remain separate
 //! backends and continue to use their existing code paths.
 
+use alloc::collections::BTreeSet;
+use alloc::vec;
+use alloc::vec::Vec;
+
 use crate::sysfs2_disk::{BlockDeviceError, SectorDevice, SECTOR_SIZE};
 
 const FAT32_EOC_MIN: u32 = 0x0FFF_FFF8;
@@ -282,6 +286,89 @@ impl<'a, D: SectorDevice> Fat32Volume<'a, D> {
             return Err(Fat32Error::CorruptChain);
         }
         Ok(Some(next))
+    }
+
+    /// Read a byte range from a regular file without modifying the device.
+    ///
+    /// The complete FAT chain is checked against the directory size before
+    /// bytes are copied, so short, overlong, reserved and cyclic chains fail.
+    pub fn read_file(
+        &mut self,
+        first_cluster: u32,
+        file_size: u32,
+        offset: u64,
+        output: &mut [u8],
+    ) -> Result<usize, Fat32Error> {
+        if file_size == 0 {
+            if first_cluster != 0 {
+                return Err(Fat32Error::CorruptChain);
+            }
+            return Ok(0);
+        }
+        if first_cluster < 2 || first_cluster > self.layout.last_cluster {
+            return Err(Fat32Error::InvalidCluster);
+        }
+        if offset >= u64::from(file_size) || output.is_empty() {
+            return Ok(0);
+        }
+
+        let cluster_bytes = u64::from(self.layout.sectors_per_cluster)
+            .checked_mul(SECTOR_SIZE as u64)
+            .ok_or(Fat32Error::InvalidCluster)?;
+        let expected_clusters = u64::from(file_size)
+            .checked_add(cluster_bytes - 1)
+            .ok_or(Fat32Error::InvalidCluster)?
+            / cluster_bytes;
+        if expected_clusters > u64::from(self.layout.cluster_count) {
+            return Err(Fat32Error::CorruptChain);
+        }
+
+        let mut chain = Vec::with_capacity(
+            usize::try_from(expected_clusters).map_err(|_| Fat32Error::CorruptChain)?,
+        );
+        let mut seen = BTreeSet::new();
+        let mut current = first_cluster;
+        for index in 0..expected_clusters {
+            if current < 2 || current > self.layout.last_cluster || !seen.insert(current) {
+                return Err(Fat32Error::CorruptChain);
+            }
+            chain.push(current);
+            match self.next_cluster(current)? {
+                Some(next) if index + 1 < expected_clusters => current = next,
+                None if index + 1 == expected_clusters => {}
+                _ => return Err(Fat32Error::CorruptChain),
+            }
+        }
+
+        let readable = (u64::from(file_size) - offset)
+            .min(u64::try_from(output.len()).map_err(|_| Fat32Error::InvalidCluster)?);
+        let mut remaining = usize::try_from(readable).map_err(|_| Fat32Error::InvalidCluster)?;
+        let mut destination_offset = 0usize;
+        let mut file_offset = offset;
+
+        while remaining > 0 {
+            let cluster_index = usize::try_from(file_offset / cluster_bytes)
+                .map_err(|_| Fat32Error::InvalidCluster)?;
+            let within_cluster = file_offset % cluster_bytes;
+            let sector_index = within_cluster / SECTOR_SIZE as u64;
+            let within_sector = (within_cluster % SECTOR_SIZE as u64) as usize;
+            let cluster = *chain.get(cluster_index).ok_or(Fat32Error::CorruptChain)?;
+            let cluster_lba = self.layout.cluster_lba(cluster)?;
+            let lba = cluster_lba
+                .checked_add(sector_index)
+                .ok_or(Fat32Error::InvalidCluster)?;
+            let mut sector = [0u8; SECTOR_SIZE];
+            self.device.read_sector(lba, &mut sector)?;
+            let count = remaining.min(SECTOR_SIZE - within_sector);
+            output[destination_offset..destination_offset + count]
+                .copy_from_slice(&sector[within_sector..within_sector + count]);
+            destination_offset += count;
+            remaining -= count;
+            file_offset = file_offset
+                .checked_add(count as u64)
+                .ok_or(Fat32Error::InvalidCluster)?;
+        }
+        Ok(destination_offset)
     }
 
     pub fn read_cluster(
