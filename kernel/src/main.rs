@@ -13,6 +13,9 @@ use systemes_kernel::{address_space::{AddressSpace, UserPagePermissions, USER_BA
 #[cfg(feature = "qemu-user-fs-test")]
 mod user_fs_test;
 
+#[cfg(any(feature = "qemu-sysfs2-persist-write-test", feature = "qemu-sysfs2-persist-verify-test"))]
+mod sysfs2_persist_qemu;
+
 #[allow(dead_code)]
 const LAUNCH_USER_SHELL: bool = cfg!(feature = "qemu-user-shell-test")
     || !cfg!(any(
@@ -32,6 +35,8 @@ const LAUNCH_USER_SHELL: bool = cfg!(feature = "qemu-user-shell-test")
         feature = "qemu-ring3-test",
         feature = "qemu-syscall-test",
         feature = "qemu-virtio-vfs-test",
+        feature = "qemu-sysfs2-persist-write-test",
+        feature = "qemu-sysfs2-persist-verify-test",
         feature = "qemu-user-fs-test",
         feature = "qemu-smap-violation-test",
         feature = "qemu-smep-violation-test",
@@ -59,7 +64,7 @@ fn halt() -> ! {
     }
 }
 
-#[cfg(any(feature = "qemu-smp-scheduler-test", feature = "qemu-ring3-smp-test", feature = "qemu-ring3-task-test", feature = "qemu-syscall-pointer-isolation-test"))]
+#[cfg(any(feature = "qemu-smp-scheduler-test", feature = "qemu-ring3-smp-test", feature = "qemu-ring3-task-test", feature = "qemu-syscall-pointer-isolation-test", feature = "qemu-sysfs2-persist-write-test", feature = "qemu-sysfs2-persist-verify-test"))]
 fn qemu_debug_exit(code: u32) -> ! {
     // Do not let a local APIC tick preempt the final test/exit sequence.
     unsafe { asm!("cli", options(nomem, nostack)); }
@@ -448,6 +453,7 @@ fn qemu_migration_integrity_probe(slot: usize) -> u8 {
 
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
+#[allow(unreachable_code)] // QEMU persistence test features terminate through isa-debug-exit.
 pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
     
     unsafe { debug_write(b"SYSTEMES: kernel entry reached\r\n") };
@@ -633,6 +639,23 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
         halt();
     }
     unsafe { debug_write(b"SYSTEMES: 1 MiB dynamic kernel heap initialized\r\n"); }
+    #[cfg(any(feature = "qemu-sysfs2-persist-write-test", feature = "qemu-sysfs2-persist-verify-test"))]
+    {
+        let result = if cfg!(feature = "qemu-sysfs2-persist-write-test") {
+            sysfs2_persist_qemu::write_phase(&mut frame_allocator)
+        } else {
+            sysfs2_persist_qemu::verify_phase(&mut frame_allocator)
+        };
+        match result {
+            Ok(()) => qemu_debug_exit(0x10),
+            Err(message) => {
+                unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: SYSFS2 QEMU persistence test: "); }
+                unsafe { debug_write(message.as_bytes()); }
+                unsafe { debug_write(b"\r\n"); }
+                qemu_debug_exit(0x11);
+            }
+        }
+    }
     #[cfg(feature = "qemu-virtio-vfs-test")]
     if let Err(error) = run_qemu_virtio_vfs_test(&mut frame_allocator) {
         let message = match error {
