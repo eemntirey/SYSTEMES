@@ -4,7 +4,7 @@ Date : 2026-12-26
 Dépôt : `eemntirey/SYSTEMES`  
 Branche cible : `main`  
 Branche d'intégration : `integration/systemes-main-consolidation`  
-Mise à jour post-fusion : 2026-12-26 — `main` = `cf89c624` (PR #128 fusionnée manuellement), CI post-fusion #808 : 16/16 `success`
+Mise à jour post-fusion : 2026-12-26 — `main` = `cf89c624` (PR #128 fusionnée manuellement), CI post-fusion #808 : 16/16 `success` ; PR documentaire #129, run #809 sur la 1re tête `5f7c5e6b` : 16/16 `success` après 2 relances (incident de la section 9.4)
 
 ## 1. Références SHA
 
@@ -178,7 +178,31 @@ L'arbre de `cf89c624` étant identique à `f689cd02` (`git diff` vide), cette va
 4. historique : **12/12 runs verts** de ce job avant cet incident ;
 5. reproduction locale (conteneur, même scénario que le job CI) : **6/6 passes**, dont **4 boots 2-CPU** consécutifs.
 
-**Résolution :** 3e tentative du job → `success` (08:20:01 → 08:21:53 UTC) ; le SHA `f689cd02` est donc **32/32 verts**. Le conteneur local exécutait la **même version QEMU (8.2.2, paquet Ubuntu 24.04) que le runner `ubuntu-latest`**, ce qui écarte une différence de version d'émulation : la cause la plus probable est un hang ou un ralentissement lié aux conditions du runner partagé (charge / temps de vol) dans du code non modifié — les deux logs `debug-2.log` étant octet-à-octet identiques, un hang déterministe dans le test de préemption reste également possible mais n'a pu être reproduit localement (6/6). Suivi recommandé : si l'échec se reproduit, ouvrir une PR dédiée sur le test de préemption WP1.3f (hors périmètre de cette consolidation, voir section 10.6).
+**Résolution :** 3e tentative du job → `success` (08:20:01 → 08:21:53 UTC) ; le SHA `f689cd02` est donc **32/32 verts**. Précision sur les versions : le runner `ubuntu-latest` installe QEMU **10.2.1** (`1:10.2.1+ds-1ubuntu3.4`, vérifié dans les logs des jobs) alors que le conteneur local exécute QEMU **8.2.2** (Ubuntu 24.04) — les versions **diffèrent**, mais la même 10.2.1 du runner a passé ce job sur le code identique (runs 806 et 808) et la 8.2.2 locale passe également : la version d'émulation n'est donc pas le discriminant. La cause la plus probable est un hang ou un ralentissement lié aux conditions de l'hôte runner (charge / temps de vol) dans du code non modifié — les deux logs `debug-2.log` étant octet-à-octet identiques, un hang déterministe dans le test de préemption reste également possible mais n'a pu être reproduit localement (6/6). Suivi recommandé : si l'échec se reproduit, ouvrir une PR dédiée sur le test de préemption WP1.3f (hors périmètre de cette consolidation, voir section 10.6).
+
+### 9.4 Incident CI : hang `status 124` du job `SYSFS2 QEMU two-boot persistence and redo recovery` sur la PR #129 (analysé — PR de documentation seule)
+
+**Contexte :** la PR #129 (mise à jour de ce rapport) ne modifie qu'un fichier Markdown : `git diff cf89c624 5f7c5e6b` = **1 fichier, `docs/CONSOLIDATION_FINAL_REPORT.md`**. L'arbre kernel/scripts/CI est donc **identique** à celui des runs 803→808 verts (6 succès consécutifs, dont #808 sur `cf89c624`).
+
+**Symptôme :** sur le run #809 (`pull_request`, head `5f7c5e6b`), le job a échoué aux tentatives 1 et 2 (09:34:46→09:39:35 et 09:45:04→09:50:29 UTC), à chaque fois avec exactement : `QEMU Ring 3 lifecycle-write boot exited with status 124 (expected 33)` — le `timeout 240s` du script a tué le 3e boot (`lifecycle-write`). Les boots `write` (~4 s) et `verify` (~2,5 s) du **même run** ont passé, y compris dans les tentatives échouées.
+
+**Point d'arrêt identique (2/2) :** le `debug.log` du boot `lifecycle-write` s'arrête après la dernière ligne `SYSTEMES_TEST: Ring 3 SYSFS2 persistence phase write started`, c'est-à-dire **entre** `kernel/src/sysfs2_ring3_test.rs:301` et `:351` : allocation des frames code/pile, `AddressSpace::create`, `map_user_page`, `create_process_with_task`, `prepare_process_thread`, `publish_process_task`. Provenance du code de cette fenêtre, vérifiée par `git log f8e895de..5f7c5e6b` : le harnais `sysfs2_ring3_test.rs` a été **créé par la chaîne WP1.5b** (8 commits), mais les fonctions appelées (`address_space.rs`, `process.rs`, `scheduler.rs`) sont **totalement inchangées** par la chaîne (historique vide sur ces fichiers) ; et l'ensemble est **identique à celui des 6 runs verts 803→808**. Le boot n'atteint jamais `entering SYSFS2 Ring 3 syscall process`. Les boots `write`/`verify` traversent la **même fenêtre** du même harnais et la franchissent (en ~4 s et ~2,5 s, dans les mêmes tentatives échouées) : le blocage n'est donc **pas déterministe**.
+
+**Ce que le log QEMU exclut :** le stderr de QEMU ne contient que `qemu-system-x86_64: terminating on signal 15 from pid … (timeout)` — **aucun triple fault, aucun reset, aucune erreur KVM/QEMU** : le guest s'est silencieusement arrêté (spin ou `hlt`) alors que QEMU restait sain. Même signature que l'incident 9.3 (hang guest, tué par timeout, aucune assertion, aucun `SYSTEMES_KERNEL_FAIL:`).
+
+**Pourquoi ce n'est pas la PR :** diff limité à un fichier `docs/` (aucun binaire, aucun script impacté) ; le même arbre de code a passé ce job 6 fois aujourd'hui (runs 803→808) ; reproduction locale verte (ci-dessous).
+
+**Résolution :** relance du seul job échoué → 3e tentative **`success`** (10:00:40 → 10:02:21 UTC) ; run #809 `completed/success`, **16/16 checks verts** sur `5f7c5e6b`. Reproduction locale : **5/5 exécutions consécutives** de `scripts/qemu-sysfs2-ring3-persist.sh` complet sur l'arbre exact (20 boots au total, dont 5 boots `lifecycle-write`) — aucun hang.
+
+**Historique du job — distinction des deux modes d'échec :**
+
+| Runs | Conclusions du job | Mode |
+|---|---|---|
+| 795→802 | 8 échecs **déterministes** | `status 35` + `SYSTEMES_KERNEL_FAIL: Ring 3 partial truncate content mismatch` = le défaut #127, corrigé par `b3e6a0ff` (vérifié sur le log du run 802) |
+| 803→808 | 6 succès | après correctif, y compris `cf89c624` (#808) |
+| 809 (PR #129) | 2 échecs `status 124` puis succès | hang intermittent du présent incident, distinct du défaut #127 |
+
+**Diagnostic :** hang intermittent **non régressif** dans la fenêtre de création du processus/tâche Ring 3 (aucune assertion atteinte, QEMU sain, stderr limité à `terminating on signal 15`), non déterministe (write/verify franchissent la même fenêtre), non reproductible localement (QEMU 8.2.2 : 5/5), apparaissant sous les conditions de l'hôte runner (QEMU 10.2.1 installé par le job, charge/temps de vol). Le harnais concerné étant issu de la chaîne WP1.5b, une cause racine dans son orchestration (ou son interaction avec `process.rs`/`scheduler.rs` inchangés) reste possible sans être démontrée : aucune modification de code, de test ou de timeout n'a été effectuée (voir la section 10.6 pour le suivi).
 
 ## 10. Fonctionnalités incomplètes, limites connues et risques résiduels
 
@@ -190,4 +214,7 @@ L'arbre de `cf89c624` étant identique à `f689cd02` (`git diff` vide), cette va
    - `dead_code` / `unused_assignments` dans `sysfs2_ring3_test.rs` lors de la compilation des tests hôtes (parce que le module y est inclus pour `layout_tests`).
 4. **Fins de ligne Windows (`core.autocrlf`) :** la config Git globale Windows (`true`) et locale (`.git/config`: `false`) peuvent faire apparaître des fichiers LF comme modifiés si `git status` est lancé sans `-c core.autocrlf=false`. Ajouter un `.gitattributes` pourra être traité dans une PR d'hygiène séparée.
 5. **Revue humaine et fusion :** effectuée — la PR #128 a été revue puis fusionnée **manuellement** sur `main` le 2026-12-26 (merge commit `cf89c624`, méthode « Create a merge commit », aucun auto-merge), après validation de la CI sur la tête exacte `f689cd02` (32/32 checks verts).
-6. **Intermittence CI du job `Ring 3 schedulable task termination` :** sur le run `push` du SHA `f689cd02`, ce job a échoué deux fois (initiale + première relance), au même point d'arrêt, puis est passé à la troisième tentative et sur le run `pull_request` du même SHA. Analyse détaillée en section 9.3 : il s'agit d'un hang/timeout `360s` dans un test de préemption par timer **antérieur et non modifié** par cette consolidation, sans lien avec le correctif `f689cd02`. Reste à surveiller — si l'échec se reproduit, ouvrir une PR dédiée sur le test de préemption WP1.3f (hors périmètre de cette consolidation).
+6. **Intermittence CI — deux incidents le 2026-12-26, non régressifs :** deux jobs QEMU distincts ont subi des hangs tués par `timeout` (status 124) **sans aucune assertion** (`SYSTEMES_KERNEL_FAIL:` absent), puis sont repassés verts à la 3e tentative :
+   - `Ring 3 schedulable task termination` (section 9.3) : hang dans le test de préemption par timer (WP1.3f, code **entièrement antérieur** à la consolidation — `address_space.rs` inchangé), SHA `f689cd02` — 2 échecs puis vert ;
+   - `SYSFS2 QEMU two-boot persistence and redo recovery` (section 9.4) : hang dans la fenêtre de création du processus Ring 3, sur la PR #129 (`5f7c5e6b`, diff **docs seul**) — harnais issu de la chaîne WP1.5b mais **identique à celui des 6 runs verts 803→808**, appels vers `process.rs`/`scheduler.rs` inchangés — 2 échecs puis vert.
+   Repros locales vertes (6/6 et 5/5), boots voisins verts dans les mêmes tentatives échouées, QEMU sain dans les deux cas (stderr limité à `terminating on signal 15`). **Aucun timeout n'a été relevé et aucun test n'a été supprimé ou modifié.** Si les échecs se reproduisent, ouvrir des PR dédiées avec instrumentation ciblée (test de préemption WP1.3f ; orchestration du harnais `sysfs2_ring3_test::run` et son interaction scheduler/process) — hors périmètre de cette consolidation.
