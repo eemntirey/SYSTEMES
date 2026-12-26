@@ -725,19 +725,46 @@ mod tests {
         vfs.create_dir_persistent("/work", &mut disk, 0).expect("create directory");
         vfs.create_file_persistent("/work/tmp.txt", &mut disk, 0).expect("create file");
         let handle = vfs.open("/work/tmp.txt").expect("open file");
-        assert_eq!(vfs.write_persistent(handle, b"durable", &mut disk, 0), Ok(7));
+        assert_eq!(vfs.write_persistent(handle, b"abcdefgh", &mut disk, 0), Ok(8));
+        let verify_handle = vfs.open("/work/tmp.txt").expect("open pre-truncate file");
+        let mut before_truncate = [0u8; 8];
+        assert_eq!(vfs.read(verify_handle, &mut before_truncate), Ok(8));
+        assert_eq!(&before_truncate, b"abcdefgh");
+        vfs.close(verify_handle).expect("close pre-truncate file");
+
+        let (inode_index, original_extent) = {
+            let fs = SimpleFs2Mut::parse(vfs.sysfs2.as_mut().expect("mounted SYSFS2 image"))
+                .expect("parse pre-truncate image");
+            let directory = fs
+                .lookup_child(fs.superblock.root_inode, "work")
+                .expect("lookup work directory");
+            let inode_index = fs.lookup_child(directory, "tmp.txt").expect("lookup file");
+            let inode = fs.inode(inode_index).expect("read pre-truncate inode");
+            assert_eq!(inode.size, 8);
+            (inode_index, (inode.first_block, inode.block_count))
+        };
         assert_eq!(
             vfs.remove_file_persistent("/work/tmp.txt", &mut disk, 0),
             Err(VfsError::Busy)
         );
 
-        vfs.truncate_file_persistent("/work/tmp.txt", 2, &mut disk, 0)
+        vfs.truncate_file_persistent("/work/tmp.txt", 3, &mut disk, 0)
             .expect("truncate file");
+        {
+            let fs = SimpleFs2Mut::parse(vfs.sysfs2.as_mut().expect("mounted SYSFS2 image"))
+                .expect("parse truncated image");
+            let inode = fs.inode(inode_index).expect("read truncated inode");
+            assert_eq!(inode.size, 3);
+            assert_eq!((inode.first_block, inode.block_count), original_extent);
+            let mut after_truncate = [0u8; 8];
+            assert_eq!(fs.read_file_at(&inode, 0, &mut after_truncate), Ok(3));
+            assert_eq!(&after_truncate[..3], b"abc");
+        }
         vfs.close(handle).expect("close original file handle");
         let handle = vfs.open("/work/tmp.txt").expect("reopen truncated file");
         let mut contents = [0u8; 8];
-        assert_eq!(vfs.read(handle, &mut contents), Ok(2));
-        assert_eq!(&contents[..2], b"du");
+        assert_eq!(vfs.read(handle, &mut contents), Ok(3));
+        assert_eq!(&contents[..3], b"abc");
         vfs.close(handle).expect("close truncated file handle");
 
         vfs.truncate_file_persistent("/work/tmp.txt", 700, &mut disk, 0)
@@ -745,8 +772,8 @@ mod tests {
         let handle = vfs.open("/work/tmp.txt").expect("open extended file");
         let mut extended = alloc::vec![0xFF; 700];
         assert_eq!(vfs.read(handle, &mut extended), Ok(700));
-        assert_eq!(&extended[..2], b"du");
-        assert!(extended[2..].iter().all(|byte| *byte == 0));
+        assert_eq!(&extended[..3], b"abc");
+        assert!(extended[3..].iter().all(|byte| *byte == 0));
         vfs.close(handle).expect("close extended file");
 
         vfs.remove_file_persistent("/work/tmp.txt", &mut disk, 0)
