@@ -1180,6 +1180,7 @@ pub extern "C" fn systemes_task_exit_handler() -> usize {
     // Exception gates and the trampoline already clear IF, but SYSCALL entry
     // inherits IF from user mode. No interrupts may fire during the handoff.
     unsafe { asm!("cli", options(nomem, nostack)); }
+    unsafe { crate::console::debug_write(b"SYSTEMES_TRACE: task exit handler enter\r\n"); }
     TASK_EXIT_STACK_USES.fetch_add(1, Ordering::AcqRel);
 
     let status = user_exit_status();
@@ -1228,8 +1229,10 @@ pub extern "C" fn systemes_task_exit_handler() -> usize {
     // The exiting task is never saved as Runnable and its continuation stack is
     // never restored. `schedule_after_exit` installs the next task's CR3 and
     // Ring 3 continuation state before returning its RSP.
+    unsafe { crate::console::debug_write(b"SYSTEMES_TRACE: task exit scheduling\r\n"); }
     let next_rsp = crate::scheduler::schedule_after_exit(0);
     if next_rsp == 0 {
+        unsafe { crate::console::debug_write(b"SYSTEMES_TRACE: task exit no runnable task\r\n"); }
         unsafe {
             asm!("cli", options(nomem, nostack));
             loop {
@@ -1237,6 +1240,7 @@ pub extern "C" fn systemes_task_exit_handler() -> usize {
             }
         }
     }
+    unsafe { crate::console::debug_write(b"SYSTEMES_TRACE: task exit handoff ready\r\n"); }
     crate::scheduler::systemes_fpu_restore_current();
     TASK_EXIT_HANDOFFS.fetch_add(1, Ordering::AcqRel);
     next_rsp
