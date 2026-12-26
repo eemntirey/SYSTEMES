@@ -357,7 +357,7 @@ impl<'a, D: SectorDevice> Fat32Volume<'a, D> {
                         let order = slot[0];
                         let ordinal = order & 0x1F;
                         if order & 0x40 != 0 {
-                            if ordinal == 0 || ordinal > 20 || order & 0xA0 != 0 {
+                            if pending_lfn.is_some() || ordinal == 0 || ordinal > 20 || order & 0xA0 != 0 {
                                 pending_lfn = None;
                                 invalid_lfn = true;
                                 continue;
@@ -397,7 +397,7 @@ impl<'a, D: SectorDevice> Fat32Volume<'a, D> {
                     let short_name: [u8; 11] = slot[..11]
                         .try_into()
                         .map_err(|_| Fat32Error::InvalidDirectoryEntry)?;
-                    let short_display = decode_short_name(&short_name, slot[12])?;
+                    let short_display = decode_short_name(&short_name, slot[12]).ok();
                     let long_display = if let Some(pending) = pending_lfn.take() {
                         if pending.expected_order != 0
                             || lfn_checksum(&short_name) != pending.checksum
@@ -414,7 +414,13 @@ impl<'a, D: SectorDevice> Fat32Volume<'a, D> {
                     } else {
                         None
                     };
-                    let name = long_display.unwrap_or(short_display);
+                    let name = match long_display {
+                        Some(name) => name,
+                        None => match short_display {
+                            Some(name) => name,
+                            None => continue,
+                        },
+                    };
                     if name == "." || name == ".." {
                         continue;
                     }
