@@ -401,7 +401,7 @@ mod tests {
         disk.bytes[21] = 0xF1;
         disk.bytes[4 * SECTOR_SIZE + 21] = 0xF1;
         disk.bytes[8 * SECTOR_SIZE] = 0xF1;
-        assert_eq!(Fat32Volume::mount(&mut disk, 0), Err(Fat32Error::InvalidBootSector));
+        assert!(matches!(Fat32Volume::mount(&mut disk, 0), Err(Fat32Error::InvalidBootSector)));
         assert_eq!(disk.writes, 0);
     }
 
@@ -409,7 +409,7 @@ mod tests {
     fn rejects_mismatched_backup_boot_sector() {
         let mut disk = fixture();
         disk.bytes[4 * SECTOR_SIZE + 11] = 0;
-        assert_eq!(Fat32Volume::mount(&mut disk, 0), Err(Fat32Error::SignatureMismatch));
+        assert!(matches!(Fat32Volume::mount(&mut disk, 0), Err(Fat32Error::SignatureMismatch)));
     }
 
     #[test]
