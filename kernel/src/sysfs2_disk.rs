@@ -81,6 +81,13 @@ pub enum Sysfs2DiskError {
 
 /// Read and fully validate a SYSFS2 volume from a block device.
 pub fn load_sysfs2<D: SectorDevice>(device: &mut D, start_lba: u64) -> Result<Vec<u8>, Sysfs2DiskError> {
+    crate::sysfs2_journal::with_transaction_lock(|| load_sysfs2_locked(device, start_lba))
+}
+
+/// Read, recover and validate one complete volume while holding the same
+/// transaction coordinator used by mutations. This prevents a mount snapshot
+/// from mixing sectors from two different committed generations.
+fn load_sysfs2_locked<D: SectorDevice>(device: &mut D, start_lba: u64) -> Result<Vec<u8>, Sysfs2DiskError> {
     let mut first = [0u8; SECTOR_SIZE];
     device.read_sector(start_lba, &mut first).map_err(Sysfs2DiskError::Block)?;
     if &first[0..6] != b"SYSFS2"
@@ -106,7 +113,7 @@ pub fn load_sysfs2<D: SectorDevice>(device: &mut D, start_lba: u64) -> Result<Ve
         let offset = block as usize * SECTOR_SIZE;
         image[offset..offset + SECTOR_SIZE].copy_from_slice(&sector);
     }
-    crate::sysfs2_journal::recover_sysfs2(device, start_lba, &mut image)
+    crate::sysfs2_journal::recover_sysfs2_locked(device, start_lba, &mut image)
         .map_err(|_| Sysfs2DiskError::InvalidSuperblock)?;
     SimpleFs2Mut::parse(&mut image).map_err(Sysfs2DiskError::Filesystem)?;
     Ok(image)
