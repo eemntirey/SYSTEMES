@@ -779,6 +779,55 @@ mod tests {
     }
 
     #[test]
+    fn ignores_an_lfn_whose_checksum_does_not_match_the_short_entry() {
+        let mut disk = fixture();
+        disk.bytes[8 * SECTOR_SIZE + 8..8 * SECTOR_SIZE + 12]
+            .copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
+        let directory = 12 * SECTOR_SIZE;
+        let short_name = *b"LONGFI~1TXT";
+        let mut lfn = [0u8; 32];
+        lfn[0] = 0x41;
+        lfn[11] = 0x0F;
+        lfn[13] = lfn_checksum(&short_name).wrapping_add(1);
+        let units: Vec<u16> = "Long File.txt".encode_utf16().collect();
+        let offsets = [1usize, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
+        for (unit, offset) in units.iter().zip(offsets.iter()) {
+            lfn[*offset..*offset + 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        disk.bytes[directory..directory + 32].copy_from_slice(&lfn);
+        disk.bytes[directory + 32..directory + 43].copy_from_slice(&short_name);
+        disk.bytes[directory + 43] = 0x20;
+        let mut volume = Fat32Volume::mount(&mut disk, 0).unwrap();
+        assert!(volume.read_dir(2).unwrap().is_empty());
+        assert_eq!(disk.writes, 0);
+    }
+
+    #[test]
+    fn rejects_a_directory_chain_cycle() {
+        let mut disk = fixture();
+        let fat = 8 * SECTOR_SIZE;
+        disk.bytes[fat + 8..fat + 12].copy_from_slice(&3u32.to_le_bytes());
+        disk.bytes[fat + 12..fat + 16].copy_from_slice(&2u32.to_le_bytes());
+        let directory = 12 * SECTOR_SIZE;
+        disk.bytes[directory..directory + SECTOR_SIZE].fill(0xE5);
+        disk.bytes[13 * SECTOR_SIZE..14 * SECTOR_SIZE].fill(0xE5);
+        let mut volume = Fat32Volume::mount(&mut disk, 0).unwrap();
+        assert_eq!(volume.read_dir(2), Err(Fat32Error::CorruptChain));
+        assert_eq!(disk.writes, 0);
+    }
+
+    #[test]
+    fn rejects_a_directory_without_an_end_marker() {
+        let mut disk = fixture();
+        disk.bytes[8 * SECTOR_SIZE + 8..8 * SECTOR_SIZE + 12]
+            .copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
+        disk.bytes[12 * SECTOR_SIZE..13 * SECTOR_SIZE].fill(0xE5);
+        let mut volume = Fat32Volume::mount(&mut disk, 0).unwrap();
+        assert_eq!(volume.read_dir(2), Err(Fat32Error::DirectoryEndMarkerMissing));
+        assert_eq!(disk.writes, 0);
+    }
+
+    #[test]
     fn reads_a_file_across_cluster_boundaries() {
         let mut disk = fixture();
         let fat = 8 * SECTOR_SIZE;
