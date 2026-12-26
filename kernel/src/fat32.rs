@@ -28,6 +28,7 @@ pub enum Fat32Error {
     CorruptChain,
     InvalidCluster,
     DirectoryTooLarge,
+    DirectoryEndMarkerMissing,
 }
 
 impl From<BlockDeviceError> for Fat32Error {
@@ -449,7 +450,7 @@ impl<'a, D: SectorDevice> Fat32Volume<'a, D> {
             }
             match self.next_cluster(current)? {
                 Some(next) => current = next,
-                None => break,
+                None => return Err(Fat32Error::DirectoryEndMarkerMissing),
             }
         }
         Ok(entries)
