@@ -1,8 +1,9 @@
 # WP2.2-A — Spécification FAT32 lecture/écriture
 
 Date : 2026-12-26
+Révision : 1 (2026-12-26) — intégration des exigences de la revue : §9 restructuré (9.1–9.6), validation structurelle §2.1, ordres §5.2/§5.3, indicateurs §5.5.
 Branche : `feat/wp2-2-fat32`, depuis `main` à `c03992630e215c47d39390ea2c6a5a032ecf2f1c`.
-Statut : décisions §9 validées le 2026-12-26 avec conditions complémentaires intégrées (§2.1, §5.3, §5.5, §5.8). Aucun code pilote dans ce document. WP2.2-B autorisé après revue complète de ce document et de l'audit.
+Statut : spécification à valider avant WP2.2-B — décisions §9 validées en revue (2026-12-26) ; revue complète des deux documents en cours avant implémentation WP2.2-B. Aucun code pilote dans ce document.
 Documents liés : `docs/WP2_2A_FAT32_AUDIT_INTERFACES.md`, `docs/WP1_5B_SYSFS2_DESIGN.md`, `docs/SYSCALL_ABI.md`.
 
 ---
@@ -35,6 +36,7 @@ Nom du secteur de boot : `BS`, taille 512 octets. Le pilote lit `BS` au montage,
 
 | Offset | Taille | Champ | Règle de validation |
 |---:|---:|---|---|
+| 0 | 3 | saut (`jump boot`) | opcode `0xEB` ou `0xE9` (secteur de boot FAT valide) |
 | 11 | 2 | `BytsPerSec` | exactement 512 |
 | 13 | 1 | `SecPerClus` | puissance de 2 dans `1..=128` |
 | 14 | 2 | `RsvdSecCnt` | ≥ 1 ; doit contenir `BkBootSec` et `FSInfo` |
@@ -60,15 +62,17 @@ Formules (avec arithmétique vérifiée) :
 
 **Écart assumé par rapport à la règle Microsoft** : la règle « FAT32 si `cluster_count >= 65525` » n'est pas imposée, car `mkfs.vfat -F 32` produit des volumes FAT32 valides avec moins de clusters. Le pilote se fonde sur la structure BPB (`FATSz16 == 0`, `FATSz32 > 0`, `RootEntCnt == 0`). `cluster_count` doit être ≥ 1.
 
-**Validation structurelle stricte obligatoire (conditions validées)** — en plus du tableau ci-dessus, le montage refuse le volume si l'un des contrôles échoue :
+**Validation structurelle stricte (conditions validées, décision §9.3)** — en plus du tableau ci-dessus, le montage refuse le volume si l'un des contrôles suivants échoue :
 
-- Rejet explicite de FAT12/FAT16 : `FATSz16 != 0`, `RootEntCnt != 0`, `TotSec16 != 0` ou `FATSz32 == 0` → `UnsupportedGeometry`. Un volume FAT12/FAT16 ne doit jamais être relu comme FAT32.
-- `FSVer == 0` ; variante inconnue → `UnsupportedGeometry`.
-- `RootClus` dans `[2, cluster_count + 2[` ; `RootClus == 0` ou `1` → `InvalidBootSector`.
-- Capacité de la FAT : `FATSz32 * 128 >= cluster_count + 2` (4 octets par entrée, 128 entrées par secteur). Capacité insuffisante → `InvalidBootSector`.
-- Cohérence des secteurs réservés : `RsvdSecCnt >= 2`, `FSInfo > 0`, `BkBootSec > 0`, `FSInfo < RsvdSecCnt`, `BkBootSec < RsvdSecCnt`, `FSInfo != BkBootSec`.
-- Cohérence des copies FAT et des limites de volume : `RsvdSecCnt + NumFATs * FATSz32 < TotSec32` (au moins un secteur de données) et `TotSec32 <= capacity_sectors() - start_lba` ; bornes `end_lba <= capacity_sectors()`.
-- Toutes les additions et multiplications (offsets LBA, tailles en octets, index de clusters) sont calculées en arithmétique vérifiée (`checked_add`, `checked_mul`, `checked_div`) ; tout débordement ou plage disque invalide rejette le volume (`InvalidGeometry` / `VolumeTooLarge`). Aucune plage ne doit dépasser `[start_lba, start_lba + TotSec32)`.
+- Champs structurels exclusivement FAT32 : `RootEntCnt == 0`, `FATSz16 == 0`, `TotSec16 == 0` et `FATSz32 != 0` (non nul) ; toute autre combinaison → `UnsupportedGeometry`.
+- `FSVer` supporté : exactement 0 ; variante inconnue → `UnsupportedGeometry`.
+- `RootClus` dans les limites du volume : `2 <= RootClus < cluster_count + 2` ; `RootClus == 0` ou `1` → `InvalidBootSector`.
+- Capacité de la FAT suffisante pour représenter tous les clusters : `FATSz32 * 128 >= cluster_count + 2` (4 octets par entrée, 128 entrées par secteur ; équivalent à `FATSz32 * 512 / 4 >= cluster_count + 2`). Capacité insuffisante → `InvalidBootSector`.
+- Cohérence des secteurs réservés : `RsvdSecCnt >= 2`, `FSInfo > 0`, `BkBootSec > 0`, `FSInfo < RsvdSecCnt`, `BkBootSec < RsvdSecCnt`, `FSInfo != BkBootSec` — `FSInfo` et `BkBootSec` dans le secteur réservé.
+- Cohérence des copies FAT et des limites du volume : `RsvdSecCnt + NumFATs * FATSz32 < TotSec32` (au moins un secteur de données) et `TotSec32 <= capacity_sectors() - start_lba` ; bornes `end_lba <= capacity_sectors()` ; `data_start + cluster_count * SecPerClus <= end_lba` ; aucun chevauchement entre les régions (secteur de boot/FSInfo, copies FAT, zone de données).
+- Rejet des débordements arithmétiques et des plages disque invalides (déjà mentionné §1, rappelé ici) : toutes les additions et multiplications (offsets LBA, tailles en octets, index de clusters) sont calculées en arithmétique vérifiée (`checked_add`, `checked_mul`, `checked_div`) ; tout débordement ou plage disque invalide rejette le volume (`InvalidGeometry` / `VolumeTooLarge`). Aucune plage ne doit dépasser `[start_lba, start_lba + TotSec32)`.
+
+**Garde anti-confusion FAT12/FAT16** : l'acceptation d'un petit volume FAT32 (`cluster_count < 65525`) ne doit jamais conduire à accepter une structure FAT12/FAT16 mal interprétée comme FAT32 : l'ensemble des champs structurels (`RootEntCnt == 0`, `FATSz16 == 0`, `FATSz32 > 0`, `TotSec16 == 0`, zone de données non vide) doit correspondre exclusivement à la structure FAT32 ; toute ambiguïté entraîne le rejet (`UnsupportedGeometry`).
 
 ### 2.2 Validation du secteur de secours
 
@@ -135,10 +139,19 @@ Formules (avec arithmétique vérifiée) :
 
 ### 4.4 Opérations de répertoire
 
-- **Création de répertoire** : choisir un cluster libre, le zéro-remplir et l'initialiser (`.` vers lui-même, `..` vers le parent ou 0 si racine, reste à 0x00), flush, attacher le cluster dans les FAT, puis publier l'entrée dans le parent (§5.3).
+- **Création de répertoire** : choisir un cluster libre, écrire des zéros dans le cluster (flush), l'initialiser (`.` vers lui-même, `..` vers le parent ou 0 si racine, reste à 0x00) (flush), attacher le cluster dans les FAT (§5.4), puis publier l'entrée dans le parent (§5.3).
 - **Suppression de fichier** : refusée si un handle VFS ouvert référence l'entrée (`Busy`). Marquer l'entrée courte `0xE5` et les entrées LFN associées `0xE5`, flush, puis libérer la chaîne dans les FAT (§5.3).
 - **Suppression de répertoire** : uniquement s'il ne contient que `.` et `..`. Même ordre : retirer l'entrée du parent, flush, libérer le cluster du répertoire.
 - **Croissance d'un répertoire** : quand la recherche d'un slot libre échoue, allouer un nouveau cluster, le mettre à zéro, l'attacher à la chaîne du répertoire dans les FAT, flush, puis utiliser ses slots. La fin logique `0x00` doit rester présente après le dernier nom.
+
+### 4.5 Horodatages
+
+- Source : `rtc::now_epoch_seconds()` (`kernel/src/rtc.rs:310`), epoch Unix **UTC**. Le noyau n'a pas de notion de fuseau horaire : les champs FAT sont écrits en UTC, sans conversion.
+- Conversion epoch → format FAT (résolution 2 s pour l'heure) : `date = ((année − 1980) << 9) | (mois << 5) | jour`, `heure = (h << 11) | (min << 5) | (sec / 2)`.
+- Epoch hors de la plage FAT32 (avant 1980-01-01 ou après 2107-12-31) ou RTC indisponible (`None`) : champs écrits à zéro (valeur « inconnue » acceptée par FAT32). Jamais de panic, jamais de refus d'opération pour un horodatage manquant.
+- Champs renseignés : création (`CrtTime`/`CrtDate`) à la création de l'entrée ; modification (`WrtTime`/`WrtDate`) à chaque écriture de données ou de métadonnées de l'entrée ; dernier accès (`LstAccDt`) mis à jour à la création seulement.
+- **Une lecture ne modifie jamais le disque** : `LstAccDt` n'est pas actualisé lors des lectures (pas d'écriture cachée derrière une opération de lecture, conformément au principe §5.1).
+- Informatif uniquement : aucune logique du pilote (allocation, cohérence, décision de montage, détection de conflit) ne dépend d'un horodatage.
 
 ---
 
@@ -157,25 +170,26 @@ FAT32 n'a pas de journal. Le pilote **ne garantit ni atomicité multi-secteurs n
 
 Chaque étape « flush » appelle `SectorDevice::flush()` et vérifie le résultat. Si une lecture, une écriture ou `flush()` retourne une erreur (dont `FlushUnsupported`), l'opération échoue avec `DurabilityUnsupported`/`IoError` **avant** toute publication, et aucune écriture ultérieure de l'opération n'est tentée. Le handle VFS n'avance pas son offset (règle déjà appliquée par `Vfs::write_persistent`). Une erreur disque n'est jamais présentée comme un succès (§5.8).
 
-**Ordre de sécurité pour toute allocation (zéro-remplissage avant FAT, obligatoire)** :
+**Ordre de sécurité pour toute allocation (zéro-remplissage avant FAT, obligatoire)** — ordre imposé par la revue :
 1. Choisir les clusters libres en lisant la FAT#0, **sans les marquer**.
 2. Écrire des zéros dans tous les secteurs de ces clusters.
-3. Flush.
-4. Mettre à jour les entrées FAT : FAT#1, flush, puis FAT#0, flush.
-5. Écrire les données si nécessaire, flush.
-6. Publier l'entrée de répertoire, flush. **Commit.**
-7. Confirmer le succès.
+3. Effectuer le flush requis.
+4. Mettre à jour les entrées FAT : FAT#1, flush, puis FAT#0, flush (invariant Copies FAT, §5.4).
+5. Publier l'entrée de répertoire, flush. **Commit.**
+6. Confirmer le succès de l'opération.
+
+Pour une opération avec données (extension de fichier), l'écriture des données et son flush interviennent après l'étape 4 (FAT) et avant l'étape 5 (publication), voir §5.3.
 
 Un fichier nouvellement créé ne doit jamais pouvoir lire les anciennes données de clusters précédemment libérés : les clusters sont zéro-remplis et flusheés avant toute marque FAT ou publication.
 
 ### 5.3 Ordres normatifs par opération
 
 **Création de fichier vide**
-1. Choisir un cluster libre dans FAT#0 (lecture seule).
-2. Zéro-remplir tous les secteurs du cluster, flush.
-3. Écrire EOC dans FAT#1, flush ; FAT#0, flush.
+1. Choisir un cluster libre en lisant FAT#0 (lecture seule, sans le marquer).
+2. Écrire des zéros dans tous les secteurs du cluster, flush.
+3. Marquer le cluster dans FAT#1, flush, puis FAT#0, flush.
 4. Écrire l'entrée de répertoire (courte + LFN), flush. **Commit.**
-- Coupure avant 4 : cluster orphelin possible (perte d'espace), aucun nom visible, et aucun ancien contenu lisible car le cluster a été zéro-rempli avant marquage.
+- Coupure avant 4 : cluster orphelin (perte d'espace), aucun nom visible, cluster zéro-rempli (aucune fuite de données).
 
 **Écriture dans un fichier existant, sans nouvelle allocation**
 1. Écrire les secteurs de données concernés en place, flush.
@@ -184,14 +198,14 @@ Un fichier nouvellement créé ne doit jamais pouvoir lire les anciennes donnée
 - Coupure entre 1 et 2 en extension : ancienne taille visible, octets au-delà de l'ancienne taille ignorés.
 
 **Extension avec allocation de clusters**
-1. Choisir les nouveaux clusters libres dans FAT#0 (lecture seule), sans les marquer.
-2. Zéro-remplir tous les secteurs des nouveaux clusters, flush.
-3. Écrire les données dans les nouveaux clusters, flush.
-4. Marquer la chaîne complète dans FAT#1 (nouveaux clusters EOC, dernier ancien cluster lié au premier nouveau), flush ; écrire FAT#0, flush.
+1. Choisir la chaîne de nouveaux clusters libres dans FAT#0 (lecture seule), sans les marquer.
+2. Écrire des zéros dans tous les secteurs des nouveaux clusters, flush.
+3. Mettre à jour FAT#1 : nouveaux clusters marqués EOC, dernier ancien cluster lié au premier nouveau, flush, puis FAT#0, flush.
+4. Écrire les données dans les nouveaux clusters, flush.
 5. Écrire l'entrée de répertoire (nouvelle taille), flush. **Commit.**
-- Ordre imposé : zéro-remplissage et données avant toute modification FAT, FAT avant publication.
+- Ordre imposé : zéro-remplissage avant toute modification FAT, FAT avant publication ; les données sont écrites après les FAT, avant la publication.
 - Les nouveaux clusters ne sont jamais référencés par une entrée visible avant l'étape 5.
-- Une coupure avant 4 laisse le fichier intact (clusters libres dans la FAT, contenant zéro ou données non référencées). Entre 4 et 5, la chaîne FAT peut être plus longue que la taille visible : clusters orphelins rattachés au fichier (récupérables par un outil externe), pas de corruption des données visibles.
+- Une coupure avant 3 laisse le fichier intact : les nouveaux clusters sont zéro-remplis et encore libres dans la FAT (aucune fuite de données). Entre 3 et 5, la chaîne FAT peut être plus longue que la taille visible : clusters orphelins zéro-remplis rattachés au fichier (récupérables par un outil externe), pas de corruption des données visibles.
 
 **Troncature (diminution)**
 1. Écrire l'entrée de répertoire avec la nouvelle taille, flush. **Commit.**
@@ -207,7 +221,7 @@ Un fichier nouvellement créé ne doit jamais pouvoir lire les anciennes donnée
 
 **Création de répertoire**
 1. Choisir un cluster libre dans FAT#0 (lecture seule).
-2. Zéro-remplir le cluster ; écrire `.` et `..`, flush.
+2. Écrire des zéros dans le cluster, flush ; écrire `.` et `..`, flush.
 3. Attacher le cluster dans FAT#1, flush ; FAT#0, flush.
 4. Publier l'entrée (courte + LFN) dans le parent, flush. **Commit.**
 
@@ -215,12 +229,12 @@ Un fichier nouvellement créé ne doit jamais pouvoir lire les anciennes donnée
 1. Retirer l'entrée du parent (`0xE5` + LFN), flush. **Commit.**
 2. Libérer le cluster dans les FAT, flush.
 
-**Croissance de répertoire** : choisir le cluster libre, le zéro-remplir, flush, l'attacher en FAT#1 puis FAT#0 (flush), puis écrire les entrées. Le lien FAT est publié avant les entrées qui l'utilisent, et le cluster est zéro-rempli avant le lien FAT.
+**Croissance de répertoire** : choisir un cluster libre dans FAT#0, le zéro-remplir, flush, l'attacher dans les FAT (FAT#1, flush, puis FAT#0, flush), puis écrire les entrées. Le lien FAT est publié avant les entrées qui l'utilisent, et le cluster est zéro-rempli avant le lien FAT.
 
 ### 5.4 Deux copies de la FAT
 
-- **Ordre unique : écrire FAT#1, flush, puis FAT#0, flush.** Toute publication d'entrée de répertoire ou de taille intervient après les deux flushs.
-- **Les lectures et le parcours de chaînes utilisent FAT#0 uniquement.**
+- **Ordre unique : écrire FAT#1, flush, puis FAT#0, flush** (invariant Copies FAT, §9.4). Toute publication d'entrée de répertoire ou de taille intervient après les deux flushs.
+- **Les lectures et le parcours de chaînes utilisent FAT#0 uniquement** (lecture de référence sur FAT#0, invariant Copies FAT, §9.4).
 - Le pilote garantit que FAT#1 et FAT#0 sont mises à jour avec les mêmes valeurs dans le même ordre pour toute opération terminée.
 - **Limite explicite** : une coupure entre les étapes 1 et 2 (écriture de FAT#1 puis FAT#0) peut laisser les copies divergentes sur des clusters non encore publiés. Le montage ne compare pas toute la FAT (coût proportionnel à la taille de la FAT sur un pilote synchrone ; non borné pour un gros volume). Une fonction de vérification complète peut être fournie aux tests et à un outil externe, mais **aucune réparation automatique n'est faite**.
 - La divergence ne peut concerner que des clusters non référencés par le namespace visible (grâce à l'ordre de publication). Un volume SYSTEMES n'est pas garanti « chkdsk-clean » après coupure.
@@ -229,12 +243,15 @@ Un fichier nouvellement créé ne doit jamais pouvoir lire les anciennes donnée
 ### 5.5 Indicateurs volume sale / arrêt incorrect (`ClnShutBit`, `HrdErrBit`)
 
 - Convention FAT32 (Microsoft) : dans l'entrée 1 de la FAT, bit 27 = `ClnShutBit` (1 = arrêt propre, 0 = volume sale) ; bit 26 = `HrdErrBit` (1 = erreur disque signalée par un outil externe). Le libellé précédent « bit dirty à 1 » était inversé et est corrigé ici.
+- Le pilote gère **les deux indicateurs** de l'entrée 1 : bit 27 (`ClnShutBit`, volume sale) et bit 26 (`HrdErrBit`, arrêt incorrect / erreur disque signalée par un outil externe). Toute mise à jour de l'un de ces indicateurs est appliquée de façon cohérente dans les deux copies FAT (FAT#1 puis FAT#0, avec flush après chaque copie) — invariant Copies FAT (§9.4).
 - **Volume propre** = `ClnShutBit == 1` et `HrdErrBit == 0` dans FAT#0. Toute autre combinaison rend le volume **sale**. Un volume sale reste lisible en lecture seule.
 - Montage en lecture/écriture sur volume propre : avant la première mutation de la session, le pilote écrit l'entrée 1 avec `ClnShutBit = 0` dans **FAT#1 puis FAT#0**, avec flush après chaque copie (§5.4). Il conserve `HrdErrBit` tel quel.
 - Fermeture propre du volume : `ClnShutBit` est remis à 1 dans FAT#1 puis FAT#0, avec flush. Si une étape échoue, la fermeture n'est pas annoncée comme propre.
 - Montage sur volume sale : **lecture seule par défaut**. Le montage inscriptible exige l'option explicite `allow_unclean`. Cette option permet d'écrire sans réparation : elle **ne rend pas le volume propre** et ne répare aucune métadonnée. À la fermeture propre, `ClnShutBit` est remis à 1 dans les deux copies ; `HrdErrBit` est préservé.
+- **Comportement au montage** : volume propre → montage lecture/écriture ; volume sale → montage lecture seule par défaut ; écriture sur volume sale uniquement avec l'option explicite `allow_unclean` ; aucun balayage ni réparation automatique au montage ; un volume sale reste toujours lisible en lecture seule (décision §9.1).
 - **État exposé au VFS** : le résultat de `mount_fat32` porte `unclean: bool`, `allow_unclean: bool`, `writable: bool` et la raison de lecture seule. Le VFS expose cet état (par exemple `fat32_mount_state()`). Toute mutation sur un volume sale sans `allow_unclean` est refusée avec `ReadOnlyVolume` (errno `EROFS`, voir §7.3). Aucune réparation automatique n'est effectuée, ni au montage, ni avant/après une mutation.
 - Une coupure QEMU (arrêt brutal, `isa-debug-exit`) laisse le volume sale et lisible ; l'écriture suivante exige `allow_unclean` ou un `chkdsk`/`fsck.vfat` externe. C'est le comportement attendu, pas un échec.
+- Autoriser l'écriture sur un volume sale ne signifie pas que le volume est réparé : l'état « sale » n'est effacé qu'à la fermeture propre du volume (fin de vie du montage), où `ClnShutBit` est remis à 1 dans les deux copies FAT. L'état du volume (sale, non réparé) est exposé au VFS dès le montage (le backend ne le masque pas).
 
 ### 5.6 FSInfo
 
@@ -259,17 +276,21 @@ Un fichier nouvellement créé ne doit jamais pouvoir lire les anciennes donnée
 
 Aucune de ces coupures ne doit rendre un fichier existant non lisible avec des données d'une autre opération : les clusters ne sont réutilisés qu'après libération confirmée et sont zéro-remplis avant toute réutilisation.
 
+Note : les clusters orphelins du tableau ci-dessus proviennent d'allocations zéro-remplies avant toute marque FAT (§5.2/§5.3) : une coupure ne peut donc jamais exposer l'ancien contenu d'un cluster libéré — seule de l'espace peut être perdue (et, dans le cas de l'extension après écriture des données, des données du fichier lui-même restées invisibles faute de taille publiée).
+
 ### 5.8 Invariants verrouillés (conditions validées)
 
 | Invariant | Exigence | Mise en œuvre prévue |
 |---|---|---|
 | Chaînes FAT | Nombre maximal de clusters parcourus borné par `cluster_count`, détection des boucles et des références invalides (`< 2`, `>= cluster_count + 2`, mauvais cluster, libre dans une chaîne) | Compteur de visites + marquage ou borne ; `CorruptChain` remonté, jamais de boucle infinie |
 | Copies FAT | FAT#1 écrite avant FAT#0 pour toute mise à jour, lecteur de référence sur FAT#0 uniquement | Ordre §5.4 appliqué à chaque écriture FAT, y compris entrée 1 et bit dirty |
-| Publication | Une entrée de répertoire ne référence jamais une chaîne non initialisée ni des données non flusheées | Ordre §5.3 : zéro-remplissage → données → FAT#1/#0 flusheés → entrée de répertoire |
+| Publication | Une entrée de répertoire ne référence jamais une chaîne non initialisée ni des données non flusheées | Ordre §5.3 : zéro-remplissage → FAT#1/#0 flusheées → données → entrée de répertoire |
 | Concurrence | Sérialisation des mutations d'un même volume ; un seul écrivain à la fois | Verrou `ROOT` puis verrou `ROOT_DISK` dans cet ordre ; aucune mutation FAT32 hors de ce verrou ; mutations refusées si le volume est sale sans `allow_unclean` |
 | Erreurs disque | Une erreur de lecture, d'écriture ou de flush n'est jamais présentée comme un succès | Arrêt immédiat, aucune publication supplémentaire, erreur remontée (§5.2) |
 
 **Cohérence ≠ atomicité** : ces invariants garantissent qu'une entrée publiée ne pointe que vers des données et des chaînes valides, et qu'aucun contenu d'un ancien fichier ne fuit. Ils ne garantissent pas une atomicité multi-secteurs : une coupure pendant une mutation peut laisser des métadonnées partiellement modifiées (clusters orphelins, copies FAT divergentes sur clusters non publiés, volume sale). Aucun mécanisme ne prétend annuler une opération interrompue.
+
+Ces mêmes invariants, avec leurs références, sont réaffirmés et opposables au §9.4.
 
 ---
 
@@ -330,7 +351,7 @@ Chaque sous-étape est indépendante, sur la branche `feat/wp2-2-fat32`, avec so
 | WP2.2-B | Lecture seule : BPB, validation de géométrie/secteur de secours, FAT#0, parcours de chaînes borné, entrées 8.3 et LFN, `read_dir`, `read`, montage FAT32 dans un module isolé | Tests hôtes sur images FAT32 générées ; aucune écriture disque |
 | WP2.2-C | Écriture : bit dirty, ordre §5.3, allocation/libération, zéro-remplissage, alias 8.3, création/écriture/troncature/suppression/répertoire, FSInfo « inconnu » | Tests hôtes avec `MemoryDisk` + modèle de coupure à chaque frontière de flush ; comparaison de l'image avec `fsck.vfat`/`mtools` hors CI si disponible |
 | WP2.2-D | VFS : champ backend FAT32, identité `FatFileRef`, mapping d'erreurs, montage dans `rootfs` par détection BPB, helpers neutres, syscalls `OPEN/READ/WRITE/CLOSE/READDIR/CREATE/MKDIR/UNLINK/RMDIR/TRUNCATE` | Tests VFS hôtes + tests de non-régression SYSFS2 inchangés |
-| WP2.2-E | Persistance QEMU : script deux boots avec image FAT32 créée par `mkfs.vfat -F 32`, boot 1 écrit `persist.txt`, arrêt brutal, boot 2 relit le contenu | Script QEMU + marqueurs de log, contenu comparé au sha256 attendu |
+| WP2.2-E | Persistance QEMU : script deux boots avec image FAT32 créée par `mkfs.vfat -F 32`, boot 1 écrit `persist.txt`, arrêt brutal, boot 2 relit le contenu | Script QEMU + marqueurs de log, contenu comparé au sha256 attendu ; contre-vérification hôte indépendante avec `mtype` (mtools) sur la même image |
 | WP2.2-F | Audit final, matrice crash FAT32, tests de régression complets, CI 16 jobs | CI entière verte sur le SHA exact du PR |
 
 ### Critères de sortie de chaque étape
@@ -345,20 +366,39 @@ Chaque sous-étape est indépendante, sur la branche `feat/wp2-2-fat32`, avec so
 
 ## 9. Décisions validées avant WP2.2-B
 
-Statut : **validées le 2026-12-26 par le demandeur**, avec les conditions complémentaires intégrées dans ce document.
+### 9.1 Décision 1 — Volume marqué sale : montage en lecture seule (validée)
 
-1. **Volume sale** : validé. Volume propre → lecture/écriture ; volume sale → lecture seule par défaut ; écriture uniquement avec l'option explicite `allow_unclean` ; aucune réparation automatique ; état exposé au VFS (§5.5). Indicateurs `ClnShutBit`/`HrdErrBit` mis à jour de façon cohérente dans les deux copies FAT.
-2. **Zéro-remplissage** : validé, exigence de sécurité. Ordre obligatoire : choisir les clusters libres → zéro-remplir → flush → mettre à jour FAT#1 puis FAT#0 → publier l'entrée de répertoire → confirmer le succès (§5.3). Aucune lecture de données anciennes possible.
-3. **Validation structurelle du BPB** : validée sous conditions. Accepter `mkfs.vfat -F 32` sous le seuil de 65 525 clusters, mais appliquer les contrôles stricts : `RootEntCnt = 0`, `FATSz16 = 0`, `FATSz32 > 0`, `FSVer = 0`, `RootClus` dans les limites, capacité FAT suffisante, cohérence des secteurs réservés, des copies FAT et des limites de volume, rejet des débordements et plages invalides, rejet explicite de FAT12/FAT16 (§2.1).
-4. **Copies FAT** : ordre FAT#1 puis FAT#0, lecture sur FAT#0 seule, pas de balayage complet au montage, pas de réparation automatique (§5.4).
-5. **FSInfo** : réduit à l'état « inconnu » après mutation, jamais utilisé pour valider un cluster libre (§5.6).
-6. **Limite de noms LFN** : politique de conversion et de rejet (§6), et décision séparée sur la limite de 46 octets par composant du VFS.
-7. **Hors périmètre WP2.2** : pas de `rename`, pas de `fsync` utilisateur, pas de partitions.
-8. **Backend VFS** : champ dédié dans `Vfs` plutôt qu'une refonte en trait (§7.1).
-9. **Invariants verrouillés** : chaînes bornées avec détection de boucles et de références invalides ; FAT#1 avant FAT#0 ; aucune publication vers une chaîne non initialisée ; sérialisation des mutations d'un même volume ; aucune erreur disque présentée comme un succès (§5.8).
-10. **Cohérence ≠ atomicité** : FAT32 n'est pas transactionnel ; une coupure peut laisser des métadonnées partiellement modifiées ; aucun journal FAT32 (§5.1, §5.8, §10).
+Comportement : volume propre → montage lecture/écriture ; volume sale → montage lecture seule par défaut ; écriture sur volume sale uniquement avec l'option explicite `allow_unclean` ; aucun balayage ou réparation automatique au montage. Écrire sur un volume sale ne le répare pas : l'état (sale, non réparé) est exposé au VFS. Le pilote gère les indicateurs FAT32 de volume sale et d'arrêt incorrect, avec mise à jour cohérente des copies FAT concernées. (Référence : §5.5.)
 
-### Périmètre de WP2.2-B (autorisé après revue de ce document)
+### 9.2 Décision 2 — Zéro-remplissage des clusters alloués (validée, exigence de sécurité)
+
+Ordre obligatoire : 1. choisir les clusters libres ; 2. écrire des zéros dans tous leurs secteurs ; 3. effectuer le flush requis ; 4. mettre à jour les entrées FAT (toujours FAT#1 puis FAT#0, §5.4) ; 5. publier l'entrée de répertoire ; 6. confirmer le succès de l'opération. Un fichier nouvellement créé ne doit jamais pouvoir lire les anciennes données présentes sur les clusters précédemment libérés. (Références : §5.3, §5.6.)
+
+### 9.3 Décision 3 — Validation structurelle du BPB (validée sous conditions)
+
+Accepter les volumes créés avec `mkfs.vfat -F 32` même avec `cluster_count < 65525`, avec validation structurelle stricte : `RootEntCnt == 0`, `FATSz16 == 0`, `FATSz32` non nul, `FSVer` pris en charge, `RootClus` dans les limites du volume, capacité de la FAT suffisante pour représenter tous les clusters, cohérence des secteurs réservés, des copies FAT et des limites du volume, rejet des débordements arithmétiques et des plages disque invalides. L'acceptation d'un petit volume FAT32 ne doit jamais conduire à accepter une structure FAT12/FAT16 mal interprétée comme FAT32. (Référence : §2.1.)
+
+### 9.4 Invariants verrouillés (opposables à WP2.2-B)
+
+| Invariant | Exigence | Référence |
+|---|---|---|
+| Chaînes FAT | Nombre maximal de clusters parcourus, détection des boucles et références invalides | §3 |
+| Copies FAT | FAT#1 écrite avant FAT#0 ; lecture de référence sur FAT#0 | §5.4 |
+| Publication | Une entrée de répertoire ne référence jamais une chaîne non initialisée | §5 (point de commit, §5.1) |
+| Concurrence | Sérialisation des mutations d'un même volume | §7.1 (verrous ROOT puis ROOT_DISK) |
+| Erreurs disque | Une erreur de lecture, d'écriture ou de flush n'est jamais présentée comme une opération réussie | §1, §5.2 |
+
+Ces invariants sont opposables : tout code de WP2.2-B/C doit les respecter, et ils doivent être couverts par des tests.
+
+### 9.5 Garanties de cohérence vs garanties d'atomicité
+
+Les garanties de cohérence (ordre d'écriture, barrières de flush, invariants §9.4) doivent être distinguées des garanties d'atomicité : FAT32 n'est pas transactionnel. Une coupure pendant une mutation peut laisser des métadonnées partiellement modifiées (états tabulés §5.7). Le pilote, ses commentaires et ses tests ne doivent jamais promettre l'atomicité multi-secteurs.
+
+### 9.6 Statut
+
+Les décisions §9.1 à §9.3 sont validées en revue (2026-12-26). L'implémentation de WP2.2-B (périmètre lecture seule défini au §8) n'est autorisée qu'après la revue complète de ce document et de `docs/WP2_2A_FAT32_AUDIT_INTERFACES.md`. Aucun code de pilote n'est écrit avant la fin de la revue complète.
+
+### Périmètre de WP2.2-B (autorisé après la revue complète, §9.6)
 
 - **Dans le périmètre** : lecture et validation du secteur de boot, parsing du BPB, lecture des entrées FAT, parcours borné des chaînes de clusters, lecture des répertoires 8.3 et LFN, tests unitaires sur images FAT32 synthétiques.
 - **Hors périmètre** : écriture disque, allocation, suppression, modification du VFS.
