@@ -115,15 +115,15 @@ fn crc32(bytes: &[u8], zero_range: Option<(usize, usize)>) -> u32 {
 fn all_zero(bytes: &[u8]) -> bool {
     bytes.iter().all(|byte| *byte == 0)
 }
-fn read<D: SectorDevice>(device: &mut D, lba: u64) -> Result<[u8; SECTOR_SIZE], JournalError> {
+fn read<D: SectorDevice + ?Sized>(device: &mut D, lba: u64) -> Result<[u8; SECTOR_SIZE], JournalError> {
     let mut sector = [0u8; SECTOR_SIZE];
     device.read_sector(lba, &mut sector).map_err(JournalError::Block)?;
     Ok(sector)
 }
-fn write<D: SectorDevice>(device: &mut D, lba: u64, sector: &[u8; SECTOR_SIZE]) -> Result<(), JournalError> {
+fn write<D: SectorDevice + ?Sized>(device: &mut D, lba: u64, sector: &[u8; SECTOR_SIZE]) -> Result<(), JournalError> {
     device.write_sector(lba, sector).map_err(JournalError::Block)
 }
-fn flush<D: SectorDevice>(device: &mut D) -> Result<(), JournalError> {
+fn flush<D: SectorDevice + ?Sized>(device: &mut D) -> Result<(), JournalError> {
     device.flush().map_err(JournalError::Block)
 }
 fn absolute_lba(start_lba: u64, relative: u32) -> Result<u64, JournalError> {
@@ -145,7 +145,7 @@ pub fn commit_redo<D: SectorDevice>(
     with_transaction_lock(|| commit_redo_inner(device, start_lba, volume, metadata_images, true))
 }
 
-fn commit_redo_inner<D: SectorDevice>(
+fn commit_redo_inner<D: SectorDevice + ?Sized>(
     device: &mut D,
     start_lba: u64,
     volume: &mut [u8],
@@ -235,7 +235,7 @@ fn commit_redo_inner<D: SectorDevice>(
 /// Changed file-data sectors are written and flushed before the bounded redo
 /// transaction. Bitmap, inode-table and directory sectors are committed through
 /// the journal. The mounted image is updated only after durable completion.
-pub fn persist_mutation<D: SectorDevice>(
+pub fn persist_mutation<D: SectorDevice + ?Sized>(
     device: &mut D,
     start_lba: u64,
     mounted: &mut [u8],
@@ -257,7 +257,7 @@ pub fn persist_mutation_with_pending_redo<D: SectorDevice>(
     with_transaction_lock(|| persist_mutation_inner(device, start_lba, mounted, mutated, true))
 }
 
-fn persist_mutation_inner<D: SectorDevice>(
+fn persist_mutation_inner<D: SectorDevice + ?Sized>(
     device: &mut D,
     start_lba: u64,
     mounted: &mut [u8],
@@ -421,7 +421,7 @@ pub fn recover_sysfs2<D: SectorDevice>(
 
 /// Recovery entry point for callers that already hold the global transaction
 /// coordinator (notably the complete mount/read/recovery sequence).
-pub(crate) fn recover_sysfs2_locked<D: SectorDevice>(
+pub(crate) fn recover_sysfs2_locked<D: SectorDevice + ?Sized>(
     device: &mut D,
     start_lba: u64,
     volume: &mut [u8],
@@ -429,7 +429,7 @@ pub(crate) fn recover_sysfs2_locked<D: SectorDevice>(
     recover_sysfs2_inner(device, start_lba, volume)
 }
 
-fn recover_sysfs2_inner<D: SectorDevice>(
+fn recover_sysfs2_inner<D: SectorDevice + ?Sized>(
     device: &mut D,
     start_lba: u64,
     volume: &mut [u8],

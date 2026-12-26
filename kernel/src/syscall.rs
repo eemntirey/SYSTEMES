@@ -20,6 +20,7 @@ pub const SYS_UPTIME: u64 = 5;
 pub const SYS_OPEN: u64 = 6;
 pub const SYS_CLOSE: u64 = 7;
 pub const SYS_READDIR: u64 = 8;
+pub const SYS_CREATE: u64 = 9;
 pub const API_VERSION: u64 = 1;
 pub const ERROR_NO_SYS: u64 = (-38i64) as u64;
 pub const ERROR_BAD_FD: u64 = (-9i64) as u64;
@@ -68,6 +69,18 @@ fn validate_open_path(bytes: &[u8]) -> Result<&str, u64> {
         || components.split('/').any(|part| part.is_empty() || part == "." || part == "..")
     {
         return Err(ERROR_INVALID_ARGUMENT);
+    }
+    Ok(path)
+}
+
+fn validate_create_path(bytes: &[u8]) -> Result<&str, u64> {
+    let path = validate_open_path(bytes)?;
+    if path == "/" {
+        return Err(ERROR_INVALID_ARGUMENT);
+    }
+    let name = path.rsplit('/').next().ok_or(ERROR_INVALID_ARGUMENT)?;
+    if name.len() > 46 {
+        return Err(ERROR_NAME_TOO_LONG);
     }
     Ok(path)
 }
@@ -146,6 +159,104 @@ fn open_user_file(user_path: u64, path_len: u64) -> u64 {
             let _ = crate::rootfs::with_root(|vfs| vfs.close(handle));
             error
         }
+    }
+}
+
+/// Create a persistent SYSFS2 file after copying and validating the user path.
+fn create_user_file(user_path: u64, path_len: u64) -> u64 {
+    if path_len == 0 {
+        return ERROR_INVALID_ARGUMENT;
+    }
+    if path_len > MAX_OPEN_PATH as u64 {
+        return ERROR_NAME_TOO_LONG;
+    }
+    if !is_user_range(user_path, path_len) {
+        return ERROR_BAD_ADDRESS;
+    }
+    // SAFETY: The complete bounded source range is validated before page-table inspection.
+    if !unsafe { user_range_is_mapped(user_path, path_len, false) } {
+        return ERROR_BAD_ADDRESS;
+    }
+
+    let mut path_bytes = [0u8; MAX_OPEN_PATH];
+    {
+        let _guard = crate::uaccess::UserAccessGuard::new();
+        for (index, byte) in path_bytes[..path_len as usize].iter_mut().enumerate() {
+            // SAFETY: The source range is mapped and SMAP is scoped to this copy.
+            *byte = unsafe { core::ptr::read_volatile((user_path + index as u64) as *const u8) };
+        }
+    }
+    let path = match validate_create_path(&path_bytes[..path_len as usize]) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+
+    // Keep the process alive across the persistent VFS and block-device operation.
+    let Some((_pid, _process_pin)) = crate::process::pin_current_ring3_process() else {
+        return ERROR_BAD_FD;
+    };
+    match crate::rootfs::create_sysfs2_file(path) {
+        Ok(()) => 0,
+        Err(error) => map_vfs_error(error),
+    }
+}
+
+/// Copy user bytes in bounded chunks and commit each chunk before reporting it written.
+fn write_user_file(descriptor: u64, user_buffer: u64, length: u64) -> u64 {
+    let descriptor = match u32::try_from(descriptor) {
+        Ok(descriptor) if descriptor >= crate::file_descriptors::FIRST_FILE_DESCRIPTOR => descriptor,
+        _ => return ERROR_BAD_FD,
+    };
+    if length != 0 {
+        if !is_user_range(user_buffer, length) {
+            return ERROR_BAD_ADDRESS;
+        }
+        // SAFETY: The complete source range is canonical and bounded before page-table inspection.
+        if !unsafe { user_range_is_mapped(user_buffer, length, false) } {
+            return ERROR_BAD_ADDRESS;
+        }
+    }
+
+    match with_current_process_file_table(|table| {
+        let handle = match table.get(descriptor) {
+            Ok(handle) => handle,
+            Err(error) => return map_file_table_error(error),
+        };
+        if length == 0 {
+            return 0;
+        }
+
+        let mut total = 0u64;
+        let mut chunk = [0u8; FILE_READ_CHUNK];
+        while total < length {
+            let chunk_len = core::cmp::min(length - total, FILE_READ_CHUNK as u64) as usize;
+            {
+                let _guard = crate::uaccess::UserAccessGuard::new();
+                for (index, byte) in chunk[..chunk_len].iter_mut().enumerate() {
+                    let Some(address) = user_buffer.checked_add(total + index as u64) else {
+                        return if total == 0 { ERROR_BAD_ADDRESS } else { total };
+                    };
+                    // SAFETY: The complete source range was validated and SMAP is scoped.
+                    *byte = unsafe { core::ptr::read_volatile(address as *const u8) };
+                }
+            }
+
+            let count = match crate::rootfs::write_sysfs2_file(handle, &chunk[..chunk_len]) {
+                Ok(count) => count,
+                Err(error) => return if total == 0 { map_vfs_error(error) } else { total },
+            };
+            if count > chunk_len {
+                return if total == 0 { ERROR_IO } else { total };
+            }
+            total += count as u64;
+            if count < chunk_len {
+                break;
+            }
+        }
+        total
+    }) {
+        Ok(result) => result,
+        Err(error) => error,
     }
 }
 
@@ -380,6 +491,7 @@ pub(crate) extern "C" fn systemes_syscall_dispatch(frame: *mut SyscallFrame) -> 
             ticks
         }
         SYS_OPEN => open_user_file(frame.rdi, frame.rsi),
+        SYS_CREATE => create_user_file(frame.rdi, frame.rsi),
         SYS_CLOSE => close_user_file(frame.rdi),
         SYS_READDIR => {
             let result = read_user_directory(frame.rdi, frame.rsi, frame.rdx);
@@ -396,7 +508,9 @@ pub(crate) extern "C" fn systemes_syscall_dispatch(frame: *mut SyscallFrame) -> 
             SYS_EXIT_DISPATCHED
         }
         SYS_WRITE => {
-            if frame.rdi != 1 {
+            if frame.rdi >= crate::file_descriptors::FIRST_FILE_DESCRIPTOR as u64 {
+                write_user_file(frame.rdi, frame.rsi, frame.rdx)
+            } else if frame.rdi != 1 {
                 ERROR_BAD_FD
             } else {
                 let buf = frame.rsi;
@@ -636,6 +750,33 @@ mod tests {
         assert_eq!(validate_open_path(b"/bad\xFF"), Err(ERROR_INVALID_ARGUMENT));
         assert_eq!(validate_open_path(b"/bad\0name"), Err(ERROR_INVALID_ARGUMENT));
         assert_eq!(validate_open_path(&vec![b'a'; 256]), Err(ERROR_NAME_TOO_LONG));
+    }
+
+    #[test]
+    fn create_path_requires_a_non_root_absolute_path_and_valid_final_name() {
+        assert_eq!(validate_create_path(b"/created.txt"), Ok("/created.txt"));
+        assert_eq!(validate_create_path(b"/docs/created.txt"), Ok("/docs/created.txt"));
+        assert_eq!(validate_create_path(b"/"), Err(ERROR_INVALID_ARGUMENT));
+        assert_eq!(validate_create_path(b"relative.txt"), Err(ERROR_INVALID_ARGUMENT));
+        assert_eq!(validate_create_path(b"/docs/../created.txt"), Err(ERROR_INVALID_ARGUMENT));
+        assert_eq!(validate_create_path(b"/a"), Ok("/a"));
+    }
+
+    #[test]
+    fn create_syscall_rejects_untrusted_user_path() {
+        let mut frame = valid_frame(SYS_CREATE);
+        frame.rdi = crate::address_space::USER_BASE - 1;
+        frame.rsi = 5;
+        assert_eq!(systemes_syscall_dispatch(&mut frame), ERROR_BAD_ADDRESS);
+    }
+
+    #[test]
+    fn file_write_rejects_untrusted_user_source_before_descriptor_lookup() {
+        let mut frame = valid_frame(SYS_WRITE);
+        frame.rdi = crate::file_descriptors::FIRST_FILE_DESCRIPTOR as u64;
+        frame.rsi = crate::address_space::USER_BASE - 1;
+        frame.rdx = 5;
+        assert_eq!(systemes_syscall_dispatch(&mut frame), ERROR_BAD_ADDRESS);
     }
 
     #[test]
