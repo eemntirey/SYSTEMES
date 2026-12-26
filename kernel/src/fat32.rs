@@ -996,11 +996,23 @@ mod tests {
     }
 
     #[test]
-    fn rejects_reserved_or_bad_cluster_values() {
+    fn rejects_reserved_bad_free_and_out_of_range_chain_values() {
+        for value in [0u32, 1, 0x0FFF_FFF0, 0x0FFF_FFF6, 0x0FFF_FFF7, 190] {
+            let mut disk = fixture();
+            let fat = 8 * SECTOR_SIZE;
+            disk.bytes[fat + 8..fat + 12].copy_from_slice(&value.to_le_bytes());
+            let mut volume = Fat32Volume::mount(&mut disk, 0).unwrap();
+            assert_eq!(volume.next_cluster(2), Err(Fat32Error::CorruptChain), "value={value:#x}");
+            assert_eq!(disk.writes, 0);
+        }
+
         let mut disk = fixture();
-        let volume = Fat32Volume::mount(&mut disk, 0).unwrap();
+        let fat = 8 * SECTOR_SIZE;
+        disk.bytes[fat + 8..fat + 12].copy_from_slice(&FAT32_EOC_MIN.to_le_bytes());
+        let mut volume = Fat32Volume::mount(&mut disk, 0).unwrap();
+        assert_eq!(volume.next_cluster(2), Ok(None));
         assert_eq!(volume.layout.last_cluster, 189);
         assert_eq!(FAT32_RESERVED_MIN, 0x0FFF_FFF0);
-        assert_eq!(FAT32_EOC_MIN, 0x0FFF_FFF8);
+        assert_eq!(disk.writes, 0);
     }
 }
