@@ -747,6 +747,30 @@ mod tests {
     }
 
     #[test]
+    fn rejects_a_volume_extending_beyond_device_capacity() {
+        let mut disk = fixture();
+        disk.bytes[32..36].copy_from_slice(&201u32.to_le_bytes());
+        assert!(matches!(Fat32Volume::mount(&mut disk, 0), Err(Fat32Error::VolumeTooLarge)));
+        assert_eq!(disk.writes, 0);
+    }
+
+    #[test]
+    fn rejects_a_fat_too_small_for_the_declared_cluster_count() {
+        let mut disk = fixture();
+        disk.bytes[36..40].copy_from_slice(&1u32.to_le_bytes());
+        assert!(matches!(Fat32Volume::mount(&mut disk, 0), Err(Fat32Error::InvalidBootSector)));
+        assert_eq!(disk.writes, 0);
+    }
+
+    #[test]
+    fn rejects_overlapping_fsinfo_and_backup_boot_geometry() {
+        let mut disk = fixture();
+        disk.bytes[48..50].copy_from_slice(&4u16.to_le_bytes());
+        assert!(matches!(Fat32Volume::mount(&mut disk, 0), Err(Fat32Error::InvalidBootSector)));
+        assert_eq!(disk.writes, 0);
+    }
+
+    #[test]
     fn mounts_a_structurally_valid_small_fat32_volume_read_only() {
         let mut disk = fixture();
         let volume = Fat32Volume::mount(&mut disk, 0).unwrap();
