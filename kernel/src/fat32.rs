@@ -328,6 +328,7 @@ impl<'a, D: SectorDevice> Fat32Volume<'a, D> {
             if !visited.insert(current) || visited.len() > self.layout.cluster_count as usize {
                 return Err(Fat32Error::CorruptChain);
             }
+            let next_cluster = self.next_cluster(current)?;
             let mut sectors = vec![[0u8; SECTOR_SIZE]; usize::from(self.layout.sectors_per_cluster)];
             self.read_cluster(current, &mut sectors)?;
             let mut end_of_directory = false;
@@ -448,7 +449,7 @@ impl<'a, D: SectorDevice> Fat32Volume<'a, D> {
             if end_of_directory {
                 break;
             }
-            match self.next_cluster(current)? {
+            match next_cluster {
                 Some(next) => current = next,
                 None => return Err(Fat32Error::DirectoryEndMarkerMissing),
             }
@@ -505,6 +506,7 @@ impl<'a, D: SectorDevice> Fat32Volume<'a, D> {
             if current < 2 || current > self.layout.last_cluster {
                 return Err(Fat32Error::CorruptChain);
             }
+            let next = self.next_cluster(current)?;
             let cluster_start = index
                 .checked_mul(cluster_bytes)
                 .ok_or(Fat32Error::InvalidCluster)?;
@@ -539,7 +541,7 @@ impl<'a, D: SectorDevice> Fat32Volume<'a, D> {
                 }
             }
 
-            match self.next_cluster(current)? {
+            match next {
                 Some(next) if index + 1 < expected_clusters => current = next,
                 None if index + 1 == expected_clusters => {}
                 _ => return Err(Fat32Error::CorruptChain),
