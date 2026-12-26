@@ -759,12 +759,14 @@ mod tests {
     }
 
     #[test]
-    fn rejects_corrupt_reserved_fat_entries_at_mount() {
-        let mut disk = fixture();
-        let fat = 8 * SECTOR_SIZE;
-        disk.bytes[fat..fat + 4].copy_from_slice(&0x0FFF_FFF7u32.to_le_bytes());
-        assert!(matches!(Fat32Volume::mount(&mut disk, 0), Err(Fat32Error::CorruptFat)));
-        assert_eq!(disk.writes, 0);
+    fn rejects_corrupt_fat_zero_and_fat_one_reserved_entries_at_mount() {
+        for (offset, value) in [(0usize, 0x0FFF_FFF7u32), (4usize, 0x0FFF_FFF8u32)] {
+            let mut disk = fixture();
+            let fat = 8 * SECTOR_SIZE;
+            disk.bytes[fat + offset..fat + offset + 4].copy_from_slice(&value.to_le_bytes());
+            assert!(matches!(Fat32Volume::mount(&mut disk, 0), Err(Fat32Error::CorruptFat)));
+            assert_eq!(disk.writes, 0);
+        }
     }
 
     #[test]
