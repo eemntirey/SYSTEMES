@@ -83,6 +83,8 @@ run_phase() {
   case "$phase" in
     write) grep -q 'SYSTEMES_TEST: SYSFS2 Ring 3 CREATE/OPEN/WRITE/CLOSE committed' "$log" ;;
     verify) grep -q 'SYSTEMES_TEST: SYSFS2 Ring 3 reboot OPEN/READ/CLOSE verified' "$log" ;;
+    lifecycle-write) grep -q 'SYSTEMES_TEST: SYSFS2 Ring 3 MKDIR/CREATE/WRITE/TRUNCATE/UNLINK/RMDIR verified' "$log" ;;
+    lifecycle-verify) grep -q 'SYSTEMES_TEST: SYSFS2 Ring 3 lifecycle reboot READ verified' "$log" ;;
     *) echo "Unknown phase: $phase"; exit 1 ;;
   esac
 }
@@ -94,6 +96,8 @@ test -n "$OVMF_VARS"
 
 build_phase write qemu-sysfs2-ring3-write-test
 build_phase verify qemu-sysfs2-ring3-verify-test
+build_phase lifecycle-write qemu-sysfs2-ring3-lifecycle-write-test
+build_phase lifecycle-verify qemu-sysfs2-ring3-lifecycle-verify-test
 echo "Booting Ring 3 CREATE/WRITE against a fresh SYSFS2 disk"
 run_phase write
 sync
@@ -102,4 +106,12 @@ echo "Rebooting against the exact same SYSFS2 disk and verifying through Ring 3 
 run_phase verify
 sync
 sha256sum "$DISK" | tee "$OUT/disk-after-ring3-verify.sha256"
-echo "SYSFS2 Ring 3 two-boot persistence test passed"
+echo "Running Ring 3 file lifecycle: mkdir/create/write/truncate/unlink/rmdir"
+run_phase lifecycle-write
+sync
+sha256sum "$DISK" | tee "$OUT/disk-after-ring3-lifecycle-write.sha256"
+echo "Rebooting to verify lifecycle survivor and deleted namespace"
+run_phase lifecycle-verify
+sync
+sha256sum "$DISK" | tee "$OUT/disk-after-ring3-lifecycle-verify.sha256"
+echo "SYSFS2 Ring 3 two-boot persistence and file lifecycle test passed"

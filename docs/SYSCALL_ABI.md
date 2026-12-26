@@ -17,10 +17,14 @@ return. Pointer arguments must refer to mapped user memory.
 | 7 | `SYS_CLOSE` | `RDI`: file descriptor `>= 3` (file or directory) | `0`, or negative errno |
 | 8 | `SYS_READDIR` | `RDI`: directory fd `>= 3` or user pointer to NUL-terminated path; `RSI`: writable user buffer; `RDX`: capacity | Newline-separated entry names; returns bytes written, `0` at EOF |
 | 9 | `SYS_CREATE` | `RDI`: user pointer to absolute UTF-8 path; `RSI`: path byte length (1–255) | `0` on durable file creation, or negative errno |
+| 10 | `SYS_MKDIR` | `RDI`: user pointer to absolute UTF-8 path; `RSI`: path byte length (1–255) | `0` on durable empty-directory creation, or negative errno |
+| 11 | `SYS_UNLINK` | `RDI`: user pointer to absolute UTF-8 path; `RSI`: path byte length (1–255) | `0` on durable regular-file removal, or negative errno |
+| 12 | `SYS_RMDIR` | `RDI`: user pointer to absolute UTF-8 path; `RSI`: path byte length (1–255) | `0` on durable empty-directory removal, or negative errno |
+| 13 | `SYS_TRUNCATE` | `RDI`: user pointer to absolute UTF-8 path; `RSI`: path byte length (1–255); `RDX`: new size in bytes (`u32`) | `0` on durable size change, or negative errno |
 
 `SYS_UPTIME` reads the same monotonic Local APIC timer counter used by the scheduler; it does not read wall-clock time or dereference user memory. Convert to whole seconds with floor division (`ticks / 100`). The unsigned counter wraps modulo `2^64` after `u64::MAX`; callers comparing samples across wrap-around must use wrapping arithmetic.
 
-`SYS_READ` keeps descriptor `1` as the blocking serial console for compatibility with the shell. Descriptors `>= 3` refer to files opened by `SYS_OPEN`; reads advance the per-open-file offset and return `0` at EOF. `SYS_WRITE` uses descriptor `1` for serial output and descriptors `>= 3` for persistent file writes; each bounded 512-byte chunk is committed before its bytes are counted as written. `SYS_CREATE` creates a new empty file in the mounted writable SYSFS2 volume; it rejects `/`, relative paths, traversal components and invalid UTF-8. SYSFS1 remains read-only. Reading a directory descriptor returns `EISDIR`. Descriptors `0` and `2` are currently invalid. `SYS_READDIR` accepts either an open directory descriptor or an absolute, NUL-terminated user path (up to 255 bytes). In fd mode it advances the directory handle's entry offset; in path mode it opens a temporary directory handle and closes it before returning. The output buffer is validated and receives complete UTF-8 names separated by `\n`; if the next complete name cannot fit in an empty buffer, the syscall returns `EOVERFLOW`. `SYS_OPEN` copies the path into a bounded kernel buffer, requires valid UTF-8 and an absolute path, and resolves nested components (for example `/docs/readme.txt`). The root path `/` opens the root directory. Relative paths, empty components, `.` and `..`, and embedded NUL are rejected with `EINVAL`; a path longer than 255 bytes or a component longer than the SYSFS name field returns `ENAMETOOLONG`. Storage decision (five-line rationale):
+`SYS_READ` keeps descriptor `1` as the blocking serial console for compatibility with the shell. Descriptors `>= 3` refer to files opened by `SYS_OPEN`; reads advance the per-open-file offset and return `0` at EOF. `SYS_WRITE` uses descriptor `1` for serial output and descriptors `>= 3` for persistent file writes; each bounded 512-byte chunk is committed before its bytes are counted as written. `SYS_CREATE` creates a new empty file in the mounted writable SYSFS2 volume. `SYS_MKDIR` creates an empty directory; `SYS_UNLINK` removes only regular files; `SYS_RMDIR` removes only empty directories (recursive removal is not supported); `SYS_TRUNCATE` changes a regular file's logical size and zeroes the affected byte range. Namespace/allocation changes are committed through the redo journal. Unlink/rmdir return `EBUSY` when a live VFS handle references the target. These mutations reject `/`, relative paths, traversal components and invalid UTF-8. SYSFS1 remains read-only. Reading a directory descriptor returns `EISDIR`. Descriptors `0` and `2` are currently invalid. `SYS_READDIR` accepts either an open directory descriptor or an absolute, NUL-terminated user path (up to 255 bytes). In fd mode it advances the directory handle's entry offset; in path mode it opens a temporary directory handle and closes it before returning. The output buffer is validated and receives complete UTF-8 names separated by `\n`; if the next complete name cannot fit in an empty buffer, the syscall returns `EOVERFLOW`. `SYS_OPEN` copies the path into a bounded kernel buffer, requires valid UTF-8 and an absolute path, and resolves nested components (for example `/docs/readme.txt`). The root path `/` opens the root directory. Relative paths, empty components, `.` and `..`, and embedded NUL are rejected with `EINVAL`; a path longer than 255 bytes or a component longer than the SYSFS name field returns `ENAMETOOLONG`. Storage decision (five-line rationale):
 - At boot, the kernel reads the SYSFS image from virtio-blk once and validates its complete size before allocation.
 - The image is copied into a kernel-owned `Vec`, then `Box::leak` gives the mounted `SimpleFs` a `'static` backing slice.
 - The 64 KiB image cap bounds the permanent memory cost and prevents a hostile superblock from exhausting the heap.
@@ -38,6 +42,9 @@ Errors are returned in `RAX` as negative errno values:
 | `-20` | `ENOTDIR` | `SYS_READDIR` target is a file, or a path component is not a directory |
 | `-21` | `EISDIR` | `SYS_READ` attempted on a directory handle |
 | `-75` | `EOVERFLOW` | `SYS_READDIR` buffer cannot fit the next complete name |
+| `-17` | `EEXIST` | A directory entry with that name already exists |
+| `-39` | `ENOTEMPTY` | `SYS_RMDIR` target directory is not empty |
+| `-16` | `EBUSY` | Target inode is still referenced by an open VFS handle |
 | `-22` | `EINVAL` | Invalid path or syscall argument |
 | `-24` | `EMFILE` | Process has reached the 16-open-file limit |
 | `-36` | `ENAMETOOLONG` | Path exceeds the supported length |
@@ -52,7 +59,7 @@ kernel tasks. `SYS_UPTIME` is monotonic modulo its unsigned 64-bit wrap-around. 
 
 ## Périmètre non implémenté — ABI v1
 
-L'ABI actuellement livrée est strictement limitée aux numéros **0 à 8** du tableau ci-dessus. Les appels suivants ne sont pas implémentés et aucun numéro ne leur est attribué par ce document :
+L'ABI v1 actuellement implémentée couvre les numéros **0 à 13** du tableau ci-dessus. Les appels suivants ne sont pas implémentés et aucun numéro ne leur est attribué par ce document :
 
 - Processus : `fork`, `exec`, `waitpid`.
 - Mémoire : `mmap`, `munmap`, `brk`.

@@ -186,6 +186,46 @@ pub(crate) fn create_sysfs2_file(path: &str) -> Result<(), VfsError> {
     }
 }
 
+/// Create a directory through SYSFS2 and commit it to the block device.
+pub(crate) fn create_sysfs2_dir(path: &str) -> Result<(), VfsError> {
+    match with_root(|vfs| with_sysfs2_disk(|device, start_lba| {
+        vfs.create_dir_persistent(path, device, start_lba)
+    })) {
+        Some(Some(result)) => result,
+        _ => Err(VfsError::NotMounted),
+    }
+}
+
+/// Remove a regular file through SYSFS2 and durably reclaim its inode and extent.
+pub(crate) fn remove_sysfs2_file(path: &str) -> Result<(), VfsError> {
+    match with_root(|vfs| with_sysfs2_disk(|device, start_lba| {
+        vfs.remove_file_persistent(path, device, start_lba)
+    })) {
+        Some(Some(result)) => result,
+        _ => Err(VfsError::NotMounted),
+    }
+}
+
+/// Remove an empty directory through SYSFS2 and durably reclaim its inode and extent.
+pub(crate) fn remove_sysfs2_empty_dir(path: &str) -> Result<(), VfsError> {
+    match with_root(|vfs| with_sysfs2_disk(|device, start_lba| {
+        vfs.remove_empty_dir_persistent(path, device, start_lba)
+    })) {
+        Some(Some(result)) => result,
+        _ => Err(VfsError::NotMounted),
+    }
+}
+
+/// Truncate a regular file through SYSFS2 and durably commit the new logical size.
+pub(crate) fn truncate_sysfs2_file(path: &str, size: u32) -> Result<(), VfsError> {
+    match with_root(|vfs| with_sysfs2_disk(|device, start_lba| {
+        vfs.truncate_file_persistent(path, size, device, start_lba)
+    })) {
+        Some(Some(result)) => result,
+        _ => Err(VfsError::NotMounted),
+    }
+}
+
 /// Persist bytes at an open SYSFS2 VFS handle's current offset.
 pub(crate) fn write_sysfs2_file(handle: FileHandle, bytes: &[u8]) -> Result<usize, VfsError> {
     match with_root(|vfs| with_sysfs2_disk(|device, start_lba| {
