@@ -114,6 +114,7 @@ fn build_program(verify: bool) -> ([u8; 256], usize) {
 const LIFECYCLE_DIR: &[u8] = b"/work";
 const LIFECYCLE_TEMP: &[u8] = b"/work/tmp.txt";
 const LIFECYCLE_KEEP: &[u8] = b"/lifecycle.txt";
+const LIFECYCLE_PRIMARY_READ_BUFFER_DISTANCE: i32 = 512;
 const TEMP_PAYLOAD: &[u8] = b"abcdefgh";
 const KEEP_PAYLOAD: &[u8] = b"persistent";
 
@@ -198,7 +199,7 @@ fn emit_read_fd(
     emit_store_rax(code, length, result_slot);
 }
 
-fn build_lifecycle_program(verify: bool) -> ([u8; 1024], usize) {
+pub(crate) fn build_lifecycle_program(verify: bool) -> ([u8; 1024], usize) {
     let mut code = [0u8; 1024];
     let mut length = 0usize;
     let paths = [LIFECYCLE_DIR, LIFECYCLE_TEMP, LIFECYCLE_KEEP];
@@ -209,7 +210,13 @@ fn build_lifecycle_program(verify: bool) -> ([u8; 1024], usize) {
 
     if verify {
         emit_open_path(&mut code, &mut length, 2, paths, &mut path_leas, &mut path_lease_count, 0xF8);
-        emit_read_fd(&mut code, &mut length, 12, -128, 0xF0);
+        emit_read_fd(
+            &mut code,
+            &mut length,
+            12,
+            -LIFECYCLE_PRIMARY_READ_BUFFER_DISTANCE,
+            0xF0,
+        );
         emit_close_fd(&mut code, &mut length, 0xE8);
         // The temporary directory must remain absent after its removal.
         emit_open_path(&mut code, &mut length, 0, paths, &mut path_leas, &mut path_lease_count, 0xE0);
@@ -229,7 +236,14 @@ fn build_lifecycle_program(verify: bool) -> ([u8; 1024], usize) {
             paths, &mut path_leas, &mut path_lease_count, Some(3), 0xC0);
         emit_close_fd(&mut code, &mut length, 0xB8);
         emit_open_path(&mut code, &mut length, 1, paths, &mut path_leas, &mut path_lease_count, 0xB0);
-        emit_read_fd(&mut code, &mut length, 8, -128, 0xA8);
+        // Keep readback away from result slots written by later syscalls.
+        emit_read_fd(
+            &mut code,
+            &mut length,
+            8,
+            -LIFECYCLE_PRIMARY_READ_BUFFER_DISTANCE,
+            0xA8,
+        );
         emit_close_fd(&mut code, &mut length, 0xA0);
         emit_path_call(&mut code, &mut length, systemes_kernel::syscall::SYS_UNLINK as u32, 1,
             paths, &mut path_leas, &mut path_lease_count, None, 0x98);
@@ -369,7 +383,11 @@ pub fn run(
     let mut lifecycle_secondary = [0u8; 12];
     for index in 0..12 {
         lifecycle_primary[index] = unsafe {
-            core::ptr::read_volatile((stack_base + page_bytes as u64 - 16 - 128 + index as u64) as *const u8)
+            core::ptr::read_volatile(
+                (stack_base + page_bytes as u64 - 16
+                    - LIFECYCLE_PRIMARY_READ_BUFFER_DISTANCE as u64
+                    + index as u64) as *const u8,
+            )
         };
         lifecycle_secondary[index] = unsafe {
             core::ptr::read_volatile((stack_base + page_bytes as u64 - 16 - 256 + index as u64) as *const u8)
@@ -452,4 +470,83 @@ pub fn run(
     }
 
     Ok(())
+}
+
+/// Host-side layout contract for the lifecycle program: syscall result slots
+/// and SYS_READ stack buffers live on the same user stack, so a slot that
+/// overlaps a buffer silently overwrites the bytes just read from disk
+/// (`Ring 3 partial truncate content mismatch` in QEMU).
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    /// `[start, end)` ranges of `lea rsi, [rsp + disp32]` read buffers, each
+    /// followed by the `mov edx, capacity` of SYS_READ.
+    fn read_buffers(code: &[u8]) -> alloc::vec::Vec<(i32, i32)> {
+        let mut buffers = alloc::vec::Vec::new();
+        let mut index = 0;
+        while index + 13 <= code.len() {
+            if code[index..index + 4] == [0x48, 0x8D, 0xB4, 0x24] {
+                let displacement =
+                    i32::from_le_bytes(code[index + 4..index + 8].try_into().unwrap());
+                assert_eq!(
+                    code[index + 8], 0xBA,
+                    "read buffer lea must be followed by mov edx, capacity"
+                );
+                let capacity =
+                    u32::from_le_bytes(code[index + 9..index + 13].try_into().unwrap());
+                buffers.push((displacement, displacement + capacity as i32));
+                index += 13;
+            } else {
+                index += 1;
+            }
+        }
+        buffers
+    }
+
+    /// `[start, end)` ranges of `mov [rsp + disp32], rax` result slots.
+    fn result_stores(code: &[u8]) -> alloc::vec::Vec<(i32, i32)> {
+        let mut stores = alloc::vec::Vec::new();
+        let mut index = 0;
+        while index + 8 <= code.len() {
+            if code[index..index + 4] == [0x48, 0x89, 0x84, 0x24] {
+                let displacement =
+                    i32::from_le_bytes(code[index + 4..index + 8].try_into().unwrap());
+                stores.push((displacement, displacement + 8));
+                index += 8;
+            } else {
+                index += 1;
+            }
+        }
+        stores
+    }
+
+    fn assert_layout_is_disjoint(verify: bool) {
+        let (program, length) = build_lifecycle_program(verify);
+        let code = &program[..length];
+        let buffers = read_buffers(code);
+        let stores = result_stores(code);
+        assert!(!buffers.is_empty(), "lifecycle program must read into a stack buffer");
+        assert!(stores.len() >= 4, "lifecycle program must store syscall results");
+        for (store_start, store_end) in &stores {
+            for (buffer_start, buffer_end) in &buffers {
+                assert!(
+                    *store_end <= *buffer_start || *buffer_end <= *store_start,
+                    "syscall result store [{store_start}, {store_end}) overlaps read \
+                     buffer [{buffer_start}, {buffer_end}): the store overwrites bytes \
+                     that SYS_READ returned"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lifecycle_write_program_does_not_store_over_the_read_buffer() {
+        assert_layout_is_disjoint(false);
+    }
+
+    #[test]
+    fn lifecycle_verify_program_does_not_store_over_the_read_buffer() {
+        assert_layout_is_disjoint(true);
+    }
 }

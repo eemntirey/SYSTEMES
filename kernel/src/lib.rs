@@ -102,6 +102,25 @@ impl BootInfo {
 extern crate std;
 
 #[cfg(test)]
+extern crate self as systemes_kernel;
+
+#[cfg(test)]
+use core::arch::asm;
+#[cfg(test)]
+use crate::{
+    address_space::{AddressSpace, UserPagePermissions, USER_BASE},
+    console::debug_write,
+    memory::PhysicalFrameAllocator,
+    paging::IDENTITY_MAP_BYTES,
+};
+
+// The Ring 3 SYSFS2 test program is compiled on the host as well so its stack
+// layout contract (result slots vs. SYS_READ buffers) stays regression-tested.
+#[cfg(test)]
+#[path = "sysfs2_ring3_test.rs"]
+mod sysfs2_ring3_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
