@@ -569,7 +569,7 @@ impl<'a, D: SectorDevice> Fat32Volume<'a, D> {
 fn lfn_slot_valid(slot: &[u8]) -> bool {
     slot.len() == 32
         && slot[11] == 0x0F
-        && slot[0] & 0xA0 == 0
+        && (slot[0] & 0xA0) == 0
         && slot[12] == 0
         && slot[26] == 0
         && slot[27] == 0
