@@ -143,8 +143,8 @@ Formules (avec arithmétique vérifiée) :
 ### 4.4 Opérations de répertoire
 
 - **Création de répertoire** : choisir un cluster libre, écrire des zéros dans le cluster (flush), l'initialiser (`.` vers lui-même, `..` vers le parent ou 0 si racine, reste à 0x00) (flush), attacher le cluster dans les FAT (§5.4), puis publier l'entrée dans le parent (§5.3).
-- **Suppression de fichier** : refusée si un handle VFS ouvert référence l'entrée (`Busy`). Marquer l'entrée courte `0xE5` et les entrées LFN associées `0xE5`, flush, puis libérer la chaîne dans les FAT (§5.3).
-- **Suppression de répertoire** : uniquement s'il ne contient que `.` et `..`. Même ordre : retirer l'entrée du parent, flush, **puis libérer toute la chaîne de clusters du répertoire** (parcours borné, §3 — pas seulement son premier cluster), pas seulement un cluster (§5.3).
+- **Suppression de fichier** : refusée si un handle VFS ouvert référence l'entrée (`Busy`). Marquer l'entrée courte `0xE5` et la flusher avant de nettoyer les entrées LFN ; libérer ensuite la chaîne dans les FAT (§5.3).
+- **Suppression de répertoire** : uniquement s'il ne contient que `.` et `..`. Même ordre : marquer l'entrée courte du parent `0xE5` et la flusher, nettoyer ensuite les entrées LFN, puis libérer toute la chaîne de clusters du répertoire (parcours borné, §3 — pas seulement son premier cluster) (§5.3).
 - **Croissance d'un répertoire** : quand la recherche d'un slot libre échoue, allouer un nouveau cluster, le mettre à zéro, l'attacher à la chaîne du répertoire dans les FAT, flush, puis utiliser ses slots. La fin logique `0x00` doit rester présente après le dernier nom. **Un répertoire est limité à 65 536 entrées (2^16, slots de 32 octets) ; à la limite, toute création d'entrée supplémentaire (fichier, dossier, LFN) échoue avec `NoSpace`/`ENOSPC` (§7.3) sans déclencher d'allocation.**
 
 ### 4.5 Horodatages
@@ -167,7 +167,7 @@ FAT32 n'a pas de journal. Le pilote **ne garantit ni atomicité multi-secteurs n
 - que chaque opération suit un ordre fixe et testable ;
 - que le montage ne tente jamais de réparation destructive.
 
-**Point de commit = écriture de l'entrée de répertoire (ou de la taille) publiant la nouvelle état, après flush des données et des FAT.** Avant ce point, l'ancien état reste visible. Après ce point, la nouvelle état est visible. Une coupure entre deux étapes produit uniquement les états listés au §5.7.
+**Point de commit = publication de l'entrée courte 8.3** (ou mise à jour de sa taille), après flush des données et des FAT. Pour une création avec LFN, toutes les entrées LFN sont écrites et flusheées **avant** l'entrée courte ; l'entrée courte est écrite en dernier et son écriture est le marqueur de publication. Pour une suppression, l'entrée courte est marquée supprimée (`0xE5`) et flusheée **avant** le nettoyage des entrées LFN et la libération de la chaîne. Avant le commit, l'ancien état reste visible ; après le commit, le nouveau nom/état est publié. Une coupure entre deux étapes produit les états listés au §5.7.
 
 ### 5.2 Barrières de flush et erreurs disque
 
@@ -191,10 +191,13 @@ Un fichier nouvellement créé ne doit jamais pouvoir lire les anciennes donnée
 
 ### 5.3 Ordres normatifs par opération
 
+**Ordre de publication LFN (marqueur de commit)** : pour toute création ou publication d'un nom avec LFN, écrire les slots LFN en premier, effectuer un `flush()`, puis écrire l'entrée courte 8.3 en dernier et effectuer un second `flush()` ; l'entrée courte est le marqueur de commit. Sans LFN, l'entrée courte seule est écrite puis flusheée. Pour toute suppression avec LFN, marquer l'entrée courte `0xE5` en premier et la flusher (commit de suppression), puis marquer les slots LFN `0xE5` et flusher avant de libérer la chaîne FAT. Une coupure avant le commit de création laisse au plus des entrées LFN orphelines invisibles ; une coupure après le commit de suppression peut laisser des LFN orphelines et des clusters encore alloués, mais le nom court n'est plus visible.
+
 **Barrière avant toute mutation (correction Révision 8)** : aucun ordre de ce paragraphe (création, écriture, troncature, suppression, création/suppression de répertoire, croissance) ne commence tant que le volume n'est pas **marqué sale avec succès** : les deux écritures de l'entrée 1 (`ClnShutBit = 0` dans FAT#0 puis FAT#1, §5.4/§5.5) et leurs flushes doivent avoir **réussi**. En cas d'échec de l'une des deux écritures ou de l'un des deux flushes, la session n'ouvre **pas** en écriture : l'opération de montage échoue, **aucune mutation de contenu ou de métadonnée de fichier n'a commencé ; le volume peut conserver un indicateur de fermeture incorrecte** (FAT#0 déjà marqué sale après flush — c'est un changement du secteur d'état du volume, pas une mutation de fichier, et c'est l'état attendu : le volume est correctement détecté non propre au remontage). Un volume non marqué sale n'exécute jamais une mutation (§5.5, cycle de vie étape 1, §11 cas 18).
 
 **Création de fichier vide**
-1. Écrire l'entrée de répertoire (courte + LFN) avec `FileSize = 0` et `FstClus = 0`, flush. **Commit.**
+1. Si le nom utilise LFN, écrire les entrées LFN et flush.
+2. Écrire l'entrée courte 8.3 avec `FileSize = 0` et `FstClus = 0`, puis flush. **Commit.** (Pour un nom 8.3 pur, seule l'étape 2 est nécessaire.)
 - Aucun cluster n'est alloué et les FAT ne sont pas modifiées (correction Révision 4) : un fichier de taille nulle n'a pas de chaîne. L'allocation n'intervient qu'au premier contenu écrit (§ « Extension avec allocation » ci-dessous).
 - Coupure avant 1 : aucun nom visible, aucune allocation.
 
@@ -225,8 +228,9 @@ Un fichier nouvellement créé ne doit jamais pouvoir lire les anciennes donnée
 - La croissance par troncature suit l'ordre « extension » (§ ci-dessus) avec zéro-remplissage de la zone ajoutée.
 
 **Suppression de fichier**
-1. Écrire `0xE5` sur l'entrée courte et ses LFN dans le répertoire, flush. **Commit.**
-2. Libérer la chaîne dans FAT#1, flush ; FAT#0, flush.
+1. Écrire `0xE5` sur l'entrée courte 8.3, flush. **Commit de suppression.**
+2. Si le nom possède des entrées LFN, les marquer `0xE5`, puis flush.
+3. Libérer la chaîne dans FAT#1, flush ; FAT#0, flush.
 - Jamais libérer avant le commit : un cluster ne peut pas être réalloué alors que le nom est encore visible.
 - Coupure entre 1 et 2 : fichier invisible, clusters perdus jusqu'à réparation externe.
 
@@ -234,11 +238,13 @@ Un fichier nouvellement créé ne doit jamais pouvoir lire les anciennes donnée
 1. Choisir un cluster libre dans FAT#0 (lecture seule).
 2. Écrire des zéros dans le cluster, flush ; écrire `.` et `..`, flush.
 3. Attacher le cluster dans FAT#1, flush ; FAT#0, flush.
-4. Publier l'entrée (courte + LFN) dans le parent, flush. **Commit.**
+4. Si le nom utilise LFN, écrire les entrées LFN dans le parent et flush.
+5. Écrire l'entrée courte 8.3 dans le parent en dernier, puis flush. **Commit.** (Pour un nom 8.3 pur, seule l'étape 5 est nécessaire.)
 
 **Suppression de répertoire vide**
-1. Retirer l'entrée du parent (`0xE5` + LFN), flush. **Commit.**
-2. Libérer **toute la chaîne** de clusters du répertoire (parcours borné, §3) dans FAT#1, flush ; FAT#0, flush.
+1. Marquer l'entrée courte 8.3 du parent `0xE5`, puis flush. **Commit de suppression.**
+2. Si le nom possède des entrées LFN, les marquer `0xE5`, puis flush.
+3. Libérer **toute la chaîne** de clusters du répertoire (parcours borné, §3) dans FAT#1, flush ; FAT#0, flush.
 - Un répertoire peut croître sur plusieurs clusters (§4.4) : la libération porte sur la chaîne complète, jamais sur un seul cluster (correction Révision 4).
 
 **Croissance de répertoire** : choisir un cluster libre dans FAT#0, le zéro-remplir, flush, l'attacher dans les FAT (FAT#1, flush, puis FAT#0, flush), puis écrire les entrées. Le lien FAT est publié avant les entrées qui l'utilisent, et le cluster est zéro-rempli avant le lien FAT.
@@ -495,3 +501,4 @@ Chaque constat de la contre-revue (verdict WP2.2-A « changes requested », puis
 | 17 | Complétion d'API vs atomicité face à une coupure (P1, §5.2/§5.7, précision Révision 8) | Vérifier séparément : (1) le contrat logiciel de `write_sector` — résultat de l'appel, erreurs et absence de succès prématuré ; (2) les injections de panne sur `MemoryDisk` et virtio-blk — conformité du code au modèle simulé, y compris si le modèle injecte une écriture partielle. **Ces tests ne prouvent pas** la *power-fail atomicity* du périphérique réel. Pour promettre ancien ou nouvel état après coupure, exiger une garantie documentée couvrant le support et la chaîne de stockage effectivement utilisés, plus une qualification matérielle adaptée. Sans cette preuve indépendante, ne pas affirmer qu'un secteur ne peut pas être déchiré ; seule la remontée correcte des erreurs est contractuelle |
 | 18 | `ClnShutBit` — barrière avant mutation (P1, §5.3/§5.5, correction Révision 8) | Aucune mutation de contenu ou de métadonnée de fichier ne commence avant la réussite des deux écritures du marquage sale et de leurs flushes (FAT#0 puis FAT#1) ; échec d'une écriture ou d'un flush → session non ouverte en écriture, erreur remontée, zéro écriture de données/métadonnées de fichier avant les deux flushes. **Le secteur d'état du volume peut néanmoins avoir changé** : FAT#0 peut rester marqué sale si son premier flush a réussi ; le test doit accepter cet état et ne pas exiger un disque entièrement inchangé (§5.3/§5.5) |
 | 19 | Taille maximale d'un fichier FAT32 (limite `DIR_FileSize` u32, §3) | Avec un périphérique de test suffisamment grand : taille finale `u32::MAX` acceptée si les clusters sont disponibles ; toute tentative de taille `u32::MAX + 1` ou tout débordement de `offset + longueur` est refusé avant la première écriture disque (`NoSpace`/`ENOSPC`), sans modification des données, FAT ou entrée de répertoire |
+| 20 | Entrée courte comme marqueur de commit pour LFN (§5.1/§5.3) | Création : les slots LFN sont écrits + flusheés avant l'entrée courte 8.3 ; une coupure avant l'entrée courte ne rend aucun nom visible. Suppression : l'entrée courte est marquée `0xE5` + flusheée avant le nettoyage LFN et la libération FAT ; une coupure après ce commit ne laisse au plus que des LFN orphelines et des clusters encore alloués. Le journal d'E/S vérifie strictement ces ordres |
