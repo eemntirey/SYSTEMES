@@ -4,7 +4,7 @@
 //! backends and continue to use their existing code paths.
 
 use alloc::collections::BTreeSet;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -587,7 +587,8 @@ fn decode_lfn(units: &[u16]) -> Option<String> {
     }
     let name_units = &units[..length];
     if name_units.iter().any(|unit| {
-        (0x0001..=0x001F).contains(unit)
+        *unit == 0xFFFF
+            || (0x0001..=0x001F).contains(unit)
             || (0xD800..=0xDFFF).contains(unit)
             || matches!(*unit, 0x0022 | 0x002A | 0x002F | 0x003A | 0x003C | 0x003E | 0x003F | 0x005C | 0x007C)
     }) {
@@ -750,6 +751,22 @@ mod tests {
         assert_eq!(volume.layout.cluster_lba(2), Ok(12));
         assert_eq!(volume.layout.cluster_lba(1), Err(Fat32Error::InvalidCluster));
         assert_eq!(volume.layout.cluster_lba(volume.layout.last_cluster + 1), Err(Fat32Error::InvalidCluster));
+    }
+
+    #[test]
+    fn reads_short_directory_entries_without_writing() {
+        let mut disk = fixture();
+        let fat = 8 * SECTOR_SIZE;
+        disk.bytes[fat + 8..fat + 12].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
+        let directory = 12 * SECTOR_SIZE;
+        disk.bytes[directory..directory + 11].copy_from_slice(b"HELLO   TXT");
+        disk.bytes[directory + 11] = 0x20;
+        let mut volume = Fat32Volume::mount(&mut disk, 0).unwrap();
+        let entries = volume.read_dir(2).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "HELLO.TXT");
+        assert_eq!(entries[0].size, 0);
+        assert_eq!(disk.writes, 0);
     }
 
     #[test]
