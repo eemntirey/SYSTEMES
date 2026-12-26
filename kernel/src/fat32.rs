@@ -779,6 +779,35 @@ mod tests {
     }
 
     #[test]
+    fn accepts_an_lfn_sequence_split_across_directory_clusters() {
+        let mut disk = fixture();
+        let fat = 8 * SECTOR_SIZE;
+        disk.bytes[fat + 8..fat + 12].copy_from_slice(&3u32.to_le_bytes());
+        disk.bytes[fat + 12..fat + 16].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
+        let short_name = *b"LONGFI~1TXT";
+        let mut lfn = [0u8; 32];
+        lfn[0] = 0x41;
+        lfn[11] = 0x0F;
+        lfn[13] = lfn_checksum(&short_name);
+        let units: Vec<u16> = "Long File.txt".encode_utf16().collect();
+        let offsets = [1usize, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
+        for (unit, offset) in units.iter().zip(offsets.iter()) {
+            lfn[*offset..*offset + 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        let first_cluster = 12 * SECTOR_SIZE;
+        disk.bytes[first_cluster..first_cluster + SECTOR_SIZE].fill(0xE5);
+        disk.bytes[first_cluster + 15 * 32..first_cluster + 16 * 32].copy_from_slice(&lfn);
+        let second_cluster = 13 * SECTOR_SIZE;
+        disk.bytes[second_cluster..second_cluster + 11].copy_from_slice(&short_name);
+        disk.bytes[second_cluster + 11] = 0x20;
+        let mut volume = Fat32Volume::mount(&mut disk, 0).unwrap();
+        let entries = volume.read_dir(2).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "Long File.txt");
+        assert_eq!(disk.writes, 0);
+    }
+
+    #[test]
     fn ignores_an_lfn_whose_checksum_does_not_match_the_short_entry() {
         let mut disk = fixture();
         disk.bytes[8 * SECTOR_SIZE + 8..8 * SECTOR_SIZE + 12]
