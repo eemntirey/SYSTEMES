@@ -747,6 +747,27 @@ mod tests {
     }
 
     #[test]
+    fn exposes_clean_shutdown_and_hard_error_bits_with_fat32_polarity() {
+        let mut disk = fixture();
+        let fat1 = 8 * SECTOR_SIZE + 4;
+        let status = 0x0FFF_FFFFu32 & !FAT32_CLEAN_SHUTDOWN & !FAT32_HARD_ERROR;
+        disk.bytes[fat1..fat1 + 4].copy_from_slice(&status.to_le_bytes());
+        let volume = Fat32Volume::mount(&mut disk, 0).unwrap();
+        assert!(!volume.clean_shutdown);
+        assert!(volume.hard_error);
+        assert_eq!(disk.writes, 0);
+    }
+
+    #[test]
+    fn rejects_corrupt_reserved_fat_entries_at_mount() {
+        let mut disk = fixture();
+        let fat = 8 * SECTOR_SIZE;
+        disk.bytes[fat..fat + 4].copy_from_slice(&0x0FFF_FFF7u32.to_le_bytes());
+        assert!(matches!(Fat32Volume::mount(&mut disk, 0), Err(Fat32Error::CorruptFat)));
+        assert_eq!(disk.writes, 0);
+    }
+
+    #[test]
     fn rejects_a_volume_extending_beyond_device_capacity() {
         let mut disk = fixture();
         disk.bytes[32..36].copy_from_slice(&201u32.to_le_bytes());
