@@ -109,9 +109,9 @@ Formules (avec arithmétique vérifiée) :
 | 0 | 11 | nom 8.3 (base 8, extension 3), complété par `0x20` |
 | 11 | 1 | attribut (bit 0 lecture seule, bit 1 caché, bit 2 système, bit 3 volume, bit 4 répertoire, bit 5 archive) |
 | 12 | 1 | casse 8.3 : bit 3 (0x08) base en minuscules, bit 4 (0x10) extension en minuscules |
-| 13..20 | 7 | dates/heures de création et dernier accès |
+| 13..19 | 7 | sous-secondes de création, heure/date de création et date de dernier accès |
 | 20 | 2 | `FstClusHI` |
-| 22..26 | 4 | heure/date de modification |
+| 22..25 | 4 | heure/date de modification |
 | 26 | 2 | `FstClusLO` |
 | 28 | 4 | `FileSize` (octets) |
 
@@ -119,8 +119,8 @@ Formules (avec arithmétique vérifiée) :
 - `0xE5` : entrée supprimée, slot réutilisable.
 - `0x05` en premier octet vaut un octet réel `0xE5` pour le nom 8.3.
 - Entrée de volume (`attr & 0x08`, hors LFN) : ignorée à la lecture et jamais réutilisée.
-- **`ATTR_READ_ONLY` (bit 0, attribut lecture seule, correction Révision 4)** : un fichier ou un répertoire portant cet attribut est **refusé pour toute écriture, extension ou troncature** (`AccessDenied` → `EACCES`, voir §7.3). L'entrée reste lisible et supprimable (la suppression n'est pas une écriture sur l'entrée cible). Le pilote n'efface jamais l'attribut.
-- Un répertoire commence par `.` et `..` ; pour `..`, `FstClus == 0` signifie racine. Le pilote les écrit à la création d'un répertoire et les filtre de `read_dir`.
+- **`ATTR_READ_ONLY` (bit 0, attribut lecture seule, correction Révision 4)** : sur un fichier ordinaire, lecture autorisée mais écriture, extension, troncature et suppression refusées (`AccessDenied` → `EACCES`, voir §7.3). Sur un répertoire, cet attribut ne bloque pas la création ni la suppression de ses enfants ; il interdit la suppression du répertoire lui-même. Le pilote n'efface jamais l'attribut. Cette distinction évite d'appliquer à tort la sémantique d'un fichier ordinaire au conteneur répertoire.
+- Un **sous-répertoire non racine** commence par `.` et `..` ; le répertoire racine FAT32 ne contient pas ces deux entrées. Pour `..`, `FstClus == 0` signifie que le parent est la racine. Le pilote écrit `.` et `..` à la création d'un sous-répertoire et les filtre de `read_dir`.
 
 ### 4.2 Entrées LFN
 
@@ -485,7 +485,7 @@ Chaque constat de la contre-revue (verdict WP2.2-A « changes requested », puis
 | 8 | Suppression de répertoire — libération de toute la chaîne (P2, §4.4/§5.3) | Répertoire étendu sur plusieurs clusters : après suppression, **tous** les clusters de sa chaîne sont libres dans FAT#1 et FAT#0, pas seulement le premier |
 | 9 | Croissance de répertoire — limite 65 536 entrées (P2, §4.4) | Remplir un répertoire jusqu'à 65 536 entrées : la création d'une entrée supplémentaire échoue avec `NoSpace`/`ENOSPC` sans allocation de cluster |
 | 10 | Limite supérieure des clusters — borne `last_cluster <= 0x0FFFFFEF` (P2, §2.1/§3, corrigée Révision 5) | `last_cluster == 0x0FFFFFEF` : volume monté et lu OK (volume maximal valide) ; `last_cluster == 0x0FFFFFF0` (et toute valeur `> 0x0FFFFFEF`) : volume rejeté au montage (`InvalidBootSector`), y compris le débordement de `cluster_count.checked_add(1)` ; volume avec `cluster_count + 1` dans `0x0FFFFFF0..0x0FFFFFF6` : bloqué au montage et non pas seulement au parcours ; chaîne contenant `0x0FFFFFF0..0x0FFFFFF6` : `CorruptChain` |
-| 11 | `ATTR_READ_ONLY` — refus d'écriture/troncature (P2, §4.1/§5.3/§7.3) | Écriture ou troncature sur entrée `ATTR_READ_ONLY` : échec `AccessDenied`/`EACCES`, aucune écriture disque ; lecture et suppression restent autorisées |
+| 11 | `ATTR_READ_ONLY` — sémantique fichier/répertoire (P2, §4.1/§5.3/§7.3) | Fichier ordinaire `ATTR_READ_ONLY` : lecture autorisée, écriture/troncature/suppression refusées avec `AccessDenied`/`EACCES`, aucune écriture disque. Répertoire `ATTR_READ_ONLY` : création/suppression d'enfants autorisée, suppression du répertoire lui-même refusée ; aucune mutation ne doit effacer l'attribut |
 | 12 | Échec du flush final — résultat indéterminé (P2, §5.2/§5.7) | Simuler l'échec du `flush()` post-commit : l'opération retourne une erreur et jamais un succès. **Si** la *power-fail atomicity* du backend et du support est documentée et établie indépendamment, et si le marqueur de commit est publié en dernier après flush des prérequis, vérifier l'ancien ou le nouvel état valide. **Sinon**, ne pas exiger l'ancien ou le nouvel état ni l'absence de secteur déchiré ; vérifier uniquement la remontée de l'erreur et l'absence de fausse confirmation de succès. Les tests `MemoryDisk`/virtio-blk simulés ne constituent pas une preuve d'atomicité physique |
 | 13 | FSInfo — écritures conditionnées à la validation (P2, §5.6) | FSInfo aux deux emplacements (primaire `FSInfo`, copie `BkBootSec + FSInfo`) avec signatures valides : écritures `Free_Count`/`Nxt_Free = 0xFFFFFFFF` après allocation/libération ; FSInfo avec signature invalide : aucune écriture dans **ni** le primaire **ni** la copie |
 | 14 | Volumes sans FSInfo/secteur de secours (P2, §2.1) | BPB avec `FSInfo == 0` ou `BkBootSec == 0` : montage rejeté `UnsupportedGeometry` |
