@@ -478,52 +478,61 @@ impl<'a, D: SectorDevice> Fat32Volume<'a, D> {
             return Err(Fat32Error::CorruptChain);
         }
 
-        let mut chain = Vec::with_capacity(
-            usize::try_from(expected_clusters).map_err(|_| Fat32Error::CorruptChain)?,
-        );
-        let mut seen = BTreeSet::new();
+        let readable = (u64::from(file_size) - offset)
+            .min(u64::try_from(output.len()).map_err(|_| Fat32Error::InvalidCluster)?);
+        let read_end = offset
+            .checked_add(readable)
+            .ok_or(Fat32Error::InvalidCluster)?;
+        let mut copied = 0usize;
         let mut current = first_cluster;
+
+        // The chain is walked in full and must terminate exactly after the
+        // number of clusters implied by FileSize. A cycle cannot reach EOC.
         for index in 0..expected_clusters {
-            if current < 2 || current > self.layout.last_cluster || !seen.insert(current) {
+            if current < 2 || current > self.layout.last_cluster {
                 return Err(Fat32Error::CorruptChain);
             }
-            chain.push(current);
+            let cluster_start = index
+                .checked_mul(cluster_bytes)
+                .ok_or(Fat32Error::InvalidCluster)?;
+            let cluster_end = cluster_start
+                .checked_add(cluster_bytes)
+                .ok_or(Fat32Error::InvalidCluster)?;
+            let copy_start = offset.max(cluster_start);
+            let copy_end = read_end.min(cluster_end);
+
+            if copy_start < copy_end {
+                let cluster_lba = self.layout.cluster_lba(current)?;
+                let mut file_pos = copy_start;
+                while file_pos < copy_end {
+                    let within_cluster = file_pos - cluster_start;
+                    let sector_index = within_cluster / SECTOR_SIZE as u64;
+                    let within_sector = (within_cluster % SECTOR_SIZE as u64) as usize;
+                    let lba = cluster_lba
+                        .checked_add(sector_index)
+                        .ok_or(Fat32Error::InvalidCluster)?;
+                    let mut sector = [0u8; SECTOR_SIZE];
+                    self.device.read_sector(lba, &mut sector)?;
+                    let count = usize::try_from(
+                        (copy_end - file_pos).min((SECTOR_SIZE - within_sector) as u64),
+                    )
+                    .map_err(|_| Fat32Error::InvalidCluster)?;
+                    output[copied..copied + count]
+                        .copy_from_slice(&sector[within_sector..within_sector + count]);
+                    copied += count;
+                    file_pos = file_pos
+                        .checked_add(count as u64)
+                        .ok_or(Fat32Error::InvalidCluster)?;
+                }
+            }
+
             match self.next_cluster(current)? {
                 Some(next) if index + 1 < expected_clusters => current = next,
                 None if index + 1 == expected_clusters => {}
                 _ => return Err(Fat32Error::CorruptChain),
             }
         }
-
-        let readable = (u64::from(file_size) - offset)
-            .min(u64::try_from(output.len()).map_err(|_| Fat32Error::InvalidCluster)?);
-        let mut remaining = usize::try_from(readable).map_err(|_| Fat32Error::InvalidCluster)?;
-        let mut destination_offset = 0usize;
-        let mut file_offset = offset;
-
-        while remaining > 0 {
-            let cluster_index = usize::try_from(file_offset / cluster_bytes)
-                .map_err(|_| Fat32Error::InvalidCluster)?;
-            let within_cluster = file_offset % cluster_bytes;
-            let sector_index = within_cluster / SECTOR_SIZE as u64;
-            let within_sector = (within_cluster % SECTOR_SIZE as u64) as usize;
-            let cluster = *chain.get(cluster_index).ok_or(Fat32Error::CorruptChain)?;
-            let cluster_lba = self.layout.cluster_lba(cluster)?;
-            let lba = cluster_lba
-                .checked_add(sector_index)
-                .ok_or(Fat32Error::InvalidCluster)?;
-            let mut sector = [0u8; SECTOR_SIZE];
-            self.device.read_sector(lba, &mut sector)?;
-            let count = remaining.min(SECTOR_SIZE - within_sector);
-            output[destination_offset..destination_offset + count]
-                .copy_from_slice(&sector[within_sector..within_sector + count]);
-            destination_offset += count;
-            remaining -= count;
-            file_offset = file_offset
-                .checked_add(count as u64)
-                .ok_or(Fat32Error::InvalidCluster)?;
-        }
-        Ok(destination_offset)
+        Ok(copied)
     }
 
     pub fn read_cluster(
