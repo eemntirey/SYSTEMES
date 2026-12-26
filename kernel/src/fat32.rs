@@ -322,14 +322,14 @@ impl<'a, D: SectorDevice> Fat32Volume<'a, D> {
         let mut visited = BTreeSet::new();
         let mut slots_scanned = 0usize;
         let mut current = first_cluster;
+        let mut pending_lfn: Option<PendingLfn> = None;
+        let mut invalid_lfn = false;
         loop {
             if !visited.insert(current) || visited.len() > self.layout.cluster_count as usize {
                 return Err(Fat32Error::CorruptChain);
             }
             let mut sectors = vec![[0u8; SECTOR_SIZE]; usize::from(self.layout.sectors_per_cluster)];
             self.read_cluster(current, &mut sectors)?;
-            let mut pending_lfn: Option<PendingLfn> = None;
-            let mut invalid_lfn = false;
             let mut end_of_directory = false;
 
             'cluster: for sector in &sectors {
