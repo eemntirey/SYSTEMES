@@ -461,8 +461,9 @@ impl<'a, D: SectorDevice> Fat32Volume<'a, D> {
 
     /// Read a byte range from a regular file without modifying the device.
     ///
-    /// The complete FAT chain is checked against the directory size before
-    /// bytes are copied, so short, overlong, reserved and cyclic chains fail.
+    /// The complete FAT chain is walked to the length implied by FileSize.
+    /// On any error the caller must discard the output buffer, which may have
+    /// received a prefix before a later chain or device error is discovered.
     pub fn read_file(
         &mut self,
         first_cluster: u32,
