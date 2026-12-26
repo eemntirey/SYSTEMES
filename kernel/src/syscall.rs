@@ -557,13 +557,27 @@ pub(crate) extern "C" fn systemes_syscall_dispatch(frame: *mut SyscallFrame) -> 
             }
             ticks
         }
-        SYS_OPEN => open_user_file(frame.rdi, frame.rsi),
+        SYS_OPEN => {
+            #[cfg(not(test))]
+            unsafe { debug_write(b"SYSTEMES_TRACE: SYS_OPEN enter\r\n"); }
+            let result = open_user_file(frame.rdi, frame.rsi);
+            #[cfg(not(test))]
+            unsafe { debug_write(b"SYSTEMES_TRACE: SYS_OPEN return\r\n"); }
+            result
+        },
         SYS_CREATE => create_user_file(frame.rdi, frame.rsi),
         SYS_MKDIR => create_user_dir(frame.rdi, frame.rsi),
         SYS_UNLINK => unlink_user_file(frame.rdi, frame.rsi),
         SYS_RMDIR => remove_user_directory(frame.rdi, frame.rsi),
         SYS_TRUNCATE => truncate_user_file(frame.rdi, frame.rsi, frame.rdx),
-        SYS_CLOSE => close_user_file(frame.rdi),
+        SYS_CLOSE => {
+            #[cfg(not(test))]
+            unsafe { debug_write(b"SYSTEMES_TRACE: SYS_CLOSE enter\r\n"); }
+            let result = close_user_file(frame.rdi);
+            #[cfg(not(test))]
+            unsafe { debug_write(b"SYSTEMES_TRACE: SYS_CLOSE return\r\n"); }
+            result
+        },
         SYS_READDIR => {
             let result = read_user_directory(frame.rdi, frame.rsi, frame.rdx);
             #[cfg(not(test))]
@@ -574,6 +588,8 @@ pub(crate) extern "C" fn systemes_syscall_dispatch(frame: *mut SyscallFrame) -> 
             result
         },
         SYS_EXIT => {
+            #[cfg(not(test))]
+            unsafe { debug_write(b"SYSTEMES_TRACE: SYS_EXIT enter\r\n"); }
             // The final-thread deferred reaper closes the process-owned table.
             crate::interrupts::set_user_exit_status(frame.rdi);
             SYS_EXIT_DISPATCHED
@@ -612,6 +628,8 @@ pub(crate) extern "C" fn systemes_syscall_dispatch(frame: *mut SyscallFrame) -> 
             }
         }
         SYS_READ => {
+            #[cfg(not(test))]
+            unsafe { debug_write(b"SYSTEMES_TRACE: SYS_READ enter\r\n"); }
             if frame.rdi == 1 {
                 let buf = frame.rsi;
                 let len = frame.rdx;
