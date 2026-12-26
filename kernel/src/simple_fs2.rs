@@ -729,12 +729,38 @@ impl<'a> SimpleFs2Mut<'a> {
         let data_start = self.data_offset(inode.first_block)?;
         let old_size = inode.size as usize;
         let new_size = size as usize;
+        let record = self.inode_record_offset(inode_index)?;
+        if size == 0 {
+            let clear_end = if old_size != 0 {
+                let end = data_start.checked_add(old_size).ok_or(Sysfs2Error::InvalidExtent)?;
+                if self.image.get(data_start..end).is_none() {
+                    return Err(Sysfs2Error::InvalidExtent);
+                }
+                Some(end)
+            } else {
+                None
+            };
+            put_u32(self.image, record + 2, 0)?;
+            put_u32(self.image, record + 6, 0)?;
+            put_u32(self.image, record + 10, 0)?;
+            if inode.block_count != 0 {
+                if let Err(error) = self.free_extent(inode.first_block, inode.block_count) {
+                    put_u32(self.image, record + 2, inode.size)?;
+                    put_u32(self.image, record + 6, inode.first_block)?;
+                    put_u32(self.image, record + 10, inode.block_count)?;
+                    return Err(error);
+                }
+            }
+            if let Some(end) = clear_end {
+                self.image.get_mut(data_start..end).ok_or(Sysfs2Error::InvalidExtent)?.fill(0);
+            }
+            return Ok(());
+        }
         if new_size != old_size {
             let clear_start = data_start.checked_add(core::cmp::min(old_size, new_size)).ok_or(Sysfs2Error::InvalidExtent)?;
             let clear_end = data_start.checked_add(core::cmp::max(old_size, new_size)).ok_or(Sysfs2Error::InvalidExtent)?;
             self.image.get_mut(clear_start..clear_end).ok_or(Sysfs2Error::InvalidExtent)?.fill(0);
         }
-        let record = self.inode_record_offset(inode_index)?;
         put_u32(self.image, record + 2, size)
     }
 
@@ -1093,6 +1119,67 @@ mod tests {
         assert_eq!(fs.create_file(0, "blocked"), Err(Sysfs2Error::NoContiguousExtent));
         assert_eq!(fs.inode(1), Err(Sysfs2Error::NotFound));
         assert_eq!(fs.inode(0).unwrap().size, 0);
+    }
+
+    #[test]
+    fn truncate_to_zero_reclaims_extent_and_handles_repeated_and_empty_files() {
+        // Only 3 data blocks total: 1 for root directory + 2 for file data.
+        // Without extent reclamation, repeated write + truncate(0) cycles on
+        // distinct files exhaust the volume.
+        let mut bytes = image(8, 3);
+        let (first_file, second_file) = {
+            let mut fs = SimpleFs2Mut::parse(&mut bytes).unwrap();
+            let first = fs.create_file(0, "a").unwrap();
+            // Truncating an already-empty file must be a safe no-op.
+            assert_eq!(fs.truncate_file(first, 0), Ok(()));
+            let empty = fs.inode(first).unwrap();
+            assert_eq!((empty.size, empty.first_block, empty.block_count), (0, 0, 0));
+
+            // Write across 2 blocks (fills the entire remaining data region).
+            let payload = [0xAB; 600];
+            assert_eq!(fs.write_file_at_growing(first, 0, &payload), Ok(payload.len()));
+            let full = fs.inode(first).unwrap();
+            assert_eq!(full.size, 600);
+            assert_eq!(full.block_count, 2);
+            let old_first_block = full.first_block;
+
+            // Partial non-zero truncate keeps the extent intact and shrinks size.
+            assert_eq!(fs.truncate_file(first, 10), Ok(()));
+            let partial = fs.inode(first).unwrap();
+            assert_eq!((partial.size, partial.first_block, partial.block_count), (10, old_first_block, 2));
+
+            // Truncating to zero must clear size/first_block/block_count and free bitmap bits.
+            assert_eq!(fs.truncate_file(first, 0), Ok(()));
+            let zeroed = fs.inode(first).unwrap();
+            assert_eq!((zeroed.size, zeroed.first_block, zeroed.block_count), (0, 0, 0));
+            for block in old_first_block..old_first_block + 2 {
+                assert_eq!(fs.bit_is_set(false, block), Ok(false));
+            }
+            // Repeating truncate(0) must be idempotent without double-free errors.
+            assert_eq!(fs.truncate_file(first, 0), Ok(()));
+
+            // Reclaimed blocks must be reusable by another file immediately.
+            let second = fs.create_file(0, "b").unwrap();
+            assert_eq!(fs.write_file_at_growing(second, 0, &payload), Ok(payload.len()));
+            let second_inode = fs.inode(second).unwrap();
+            assert_eq!((second_inode.size, second_inode.first_block, second_inode.block_count), (600, old_first_block, 2));
+
+            // Truncating the already-empty first file again must not disturb the
+            // blocks now owned by the second file.
+            assert_eq!(fs.truncate_file(first, 0), Ok(()));
+            for block in old_first_block..old_first_block + 2 {
+                assert_eq!(fs.bit_is_set(false, block), Ok(true));
+            }
+            assert_eq!(fs.truncate_file(second, 0), Ok(()));
+            (first, second)
+        };
+
+        // Full reparsing must confirm bitmap, inode and directory invariants.
+        let fs = SimpleFs2Mut::parse(&mut bytes).unwrap();
+        let a = fs.inode(first_file).unwrap();
+        let b = fs.inode(second_file).unwrap();
+        assert_eq!((a.size, a.first_block, a.block_count), (0, 0, 0));
+        assert_eq!((b.size, b.first_block, b.block_count), (0, 0, 0));
     }
 
 }
