@@ -783,6 +783,45 @@ mod tests {
     }
 
     #[test]
+    fn decodes_multi_slot_lfn_fragments_in_logical_order() {
+        let mut disk = fixture();
+        disk.bytes[8 * SECTOR_SIZE + 8..8 * SECTOR_SIZE + 12]
+            .copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
+        let directory = 12 * SECTOR_SIZE;
+        let short_name = *b"LONGER~1TXT";
+        let units: Vec<u16> = "Longer filename.txt".encode_utf16().collect();
+        assert_eq!(units.len(), 19);
+        let offsets = [1usize, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
+        for (slot_index, ordinal) in [(0usize, 2u8), (1usize, 1u8)] {
+            let mut lfn = [0u8; 32];
+            lfn[0] = ordinal | if ordinal == 2 { 0x40 } else { 0 };
+            lfn[11] = 0x0F;
+            lfn[13] = lfn_checksum(&short_name);
+            let start = usize::from(2 - ordinal) * 13;
+            for index in 0..13 {
+                let unit = if start + index < units.len() {
+                    units[start + index]
+                } else if start + index == units.len() {
+                    0
+                } else {
+                    0xFFFF
+                };
+                let offset = offsets[index];
+                lfn[offset..offset + 2].copy_from_slice(&unit.to_le_bytes());
+            }
+            let target = directory + slot_index * 32;
+            disk.bytes[target..target + 32].copy_from_slice(&lfn);
+        }
+        disk.bytes[directory + 64..directory + 75].copy_from_slice(&short_name);
+        disk.bytes[directory + 75] = 0x20;
+        let mut volume = Fat32Volume::mount(&mut disk, 0).unwrap();
+        let entries = volume.read_dir(2).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "Longer filename.txt");
+        assert_eq!(disk.writes, 0);
+    }
+
+    #[test]
     fn accepts_an_lfn_sequence_split_across_directory_clusters() {
         let mut disk = fixture();
         let fat = 8 * SECTOR_SIZE;
