@@ -229,6 +229,7 @@ impl Fat32DirEntry {
 
 struct PendingLfn {
     units: Vec<u16>,
+    total_slots: u8,
     expected_order: u8,
     checksum: u8,
 }
@@ -365,9 +366,10 @@ impl<'a, D: SectorDevice> Fat32Volume<'a, D> {
                                 continue;
                             }
                             let mut units = vec![0xFFFF; usize::from(ordinal) * 13];
-                            copy_lfn_units(slot, &mut units, ordinal)?;
+                            copy_lfn_units(slot, &mut units, ordinal, ordinal)?;
                             pending_lfn = Some(PendingLfn {
                                 units,
+                                total_slots: ordinal,
                                 expected_order: ordinal.saturating_sub(1),
                                 checksum: slot[13],
                             });
@@ -384,7 +386,7 @@ impl<'a, D: SectorDevice> Fat32Volume<'a, D> {
                                 continue;
                             }
                             if let Some(pending) = pending_lfn.as_mut() {
-                                copy_lfn_units(slot, &mut pending.units, ordinal)?;
+                                copy_lfn_units(slot, &mut pending.units, ordinal, pending.total_slots)?;
                                 pending.expected_order = pending.expected_order.saturating_sub(1);
                             }
                         }
@@ -578,8 +580,8 @@ fn lfn_slot_valid(slot: &[u8]) -> bool {
         && slot[27] == 0
 }
 
-fn copy_lfn_units(slot: &[u8], output: &mut [u16], ordinal: u8) -> Result<(), Fat32Error> {
-    let start = usize::from(ordinal.saturating_sub(1))
+fn copy_lfn_units(slot: &[u8], output: &mut [u16], ordinal: u8, total_slots: u8) -> Result<(), Fat32Error> {
+    let start = usize::from(total_slots.checked_sub(ordinal).ok_or(Fat32Error::InvalidDirectoryEntry)?)
         .checked_mul(13)
         .ok_or(Fat32Error::InvalidDirectoryEntry)?;
     let end = start.checked_add(13).ok_or(Fat32Error::InvalidDirectoryEntry)?;
