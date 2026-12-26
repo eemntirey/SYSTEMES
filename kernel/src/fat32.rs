@@ -509,6 +509,30 @@ mod tests {
     }
 
     #[test]
+    fn reads_file_bytes_from_a_valid_single_cluster_chain() {
+        let mut disk = fixture();
+        let fat = 8 * SECTOR_SIZE;
+        disk.bytes[fat + 8..fat + 12].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
+        disk.bytes[12 * SECTOR_SIZE..12 * SECTOR_SIZE + 5].copy_from_slice(b"FAT32");
+        let mut output = [0u8; 8];
+        let mut volume = Fat32Volume::mount(&mut disk, 0).unwrap();
+        assert_eq!(volume.read_file(2, 5, 0, &mut output), Ok(5));
+        assert_eq!(&output[..5], b"FAT32");
+        assert_eq!(disk.writes, 0);
+    }
+
+    #[test]
+    fn rejects_a_file_chain_shorter_than_its_declared_size() {
+        let mut disk = fixture();
+        disk.bytes[8 * SECTOR_SIZE + 8..8 * SECTOR_SIZE + 12]
+            .copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
+        let mut output = [0u8; 600];
+        let mut volume = Fat32Volume::mount(&mut disk, 0).unwrap();
+        assert_eq!(volume.read_file(2, 600, 0, &mut output), Err(Fat32Error::CorruptChain));
+        assert_eq!(disk.writes, 0);
+    }
+
+    #[test]
     fn rejects_reserved_or_bad_cluster_values() {
         let mut disk = fixture();
         let volume = Fat32Volume::mount(&mut disk, 0).unwrap();
