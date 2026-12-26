@@ -4,6 +4,7 @@
 //! backends and continue to use their existing code paths.
 
 use alloc::collections::BTreeSet;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -209,6 +210,27 @@ impl Fat32Layout {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Fat32DirEntry {
+    pub name: String,
+    pub short_name: [u8; 11],
+    pub attributes: u8,
+    pub first_cluster: u32,
+    pub size: u32,
+}
+
+impl Fat32DirEntry {
+    pub fn is_directory(&self) -> bool {
+        self.attributes & 0x10 != 0
+    }
+}
+
+struct PendingLfn {
+    units: Vec<u16>,
+    expected_order: u8,
+    checksum: u8,
+}
+
 pub struct Fat32Volume<'a, D: SectorDevice> {
     device: &'a mut D,
     pub layout: Fat32Layout,
@@ -286,6 +308,137 @@ impl<'a, D: SectorDevice> Fat32Volume<'a, D> {
             return Err(Fat32Error::CorruptChain);
         }
         Ok(Some(next))
+    }
+
+    /// List a directory by its first cluster. Deleted entries and volume
+    /// labels are skipped; malformed LFN sequences never produce partial names.
+    pub fn read_dir(&mut self, first_cluster: u32) -> Result<Vec<Fat32DirEntry>, Fat32Error> {
+        if first_cluster < 2 || first_cluster > self.layout.last_cluster {
+            return Err(Fat32Error::InvalidCluster);
+        }
+        let mut entries = Vec::new();
+        let mut visited = BTreeSet::new();
+        let mut current = first_cluster;
+        loop {
+            if !visited.insert(current) || visited.len() > self.layout.cluster_count as usize {
+                return Err(Fat32Error::CorruptChain);
+            }
+            let mut sectors = vec![[0u8; SECTOR_SIZE]; usize::from(self.layout.sectors_per_cluster)];
+            self.read_cluster(current, &mut sectors)?;
+            let mut pending_lfn: Option<PendingLfn> = None;
+            let mut invalid_lfn = false;
+            let mut end_of_directory = false;
+
+            'cluster: for sector in &sectors {
+                for slot in sector.chunks_exact(32) {
+                    let first = slot[0];
+                    if first == 0x00 {
+                        end_of_directory = true;
+                        break 'cluster;
+                    }
+                    if first == 0xE5 {
+                        pending_lfn = None;
+                        invalid_lfn = false;
+                        continue;
+                    }
+                    let attributes = slot[11];
+                    if attributes == 0x0F {
+                        if !lfn_slot_valid(slot) {
+                            pending_lfn = None;
+                            invalid_lfn = true;
+                            continue;
+                        }
+                        let order = slot[0];
+                        let ordinal = order & 0x1F;
+                        if order & 0x40 != 0 {
+                            if ordinal == 0 || ordinal > 20 || order & 0xA0 != 0 {
+                                pending_lfn = None;
+                                invalid_lfn = true;
+                                continue;
+                            }
+                            let mut units = vec![0xFFFF; usize::from(ordinal) * 13];
+                            copy_lfn_units(slot, &mut units, ordinal)?;
+                            pending_lfn = Some(PendingLfn {
+                                units,
+                                expected_order: ordinal.saturating_sub(1),
+                                checksum: slot[13],
+                            });
+                            invalid_lfn = false;
+                        } else if let Some(pending) = pending_lfn.as_mut() {
+                            if ordinal == 0
+                                || ordinal != pending.expected_order
+                                || slot[13] != pending.checksum
+                            {
+                                pending_lfn = None;
+                                invalid_lfn = true;
+                                continue;
+                            }
+                            copy_lfn_units(slot, &mut pending.units, ordinal)?;
+                            pending.expected_order = pending.expected_order.saturating_sub(1);
+                        } else {
+                            invalid_lfn = true;
+                        }
+                        continue;
+                    }
+
+                    if attributes & 0x08 != 0 {
+                        pending_lfn = None;
+                        invalid_lfn = false;
+                        continue;
+                    }
+                    let short_name: [u8; 11] = slot[..11]
+                        .try_into()
+                        .map_err(|_| Fat32Error::InvalidDirectoryEntry)?;
+                    let short_display = decode_short_name(&short_name, slot[12])?;
+                    let long_display = if let Some(pending) = pending_lfn.take() {
+                        if pending.expected_order != 0
+                            || lfn_checksum(&short_name) != pending.checksum
+                        {
+                            continue;
+                        }
+                        match decode_lfn(&pending.units) {
+                            Some(name) => Some(name),
+                            None => continue,
+                        }
+                    } else if invalid_lfn {
+                        invalid_lfn = false;
+                        continue;
+                    } else {
+                        None
+                    };
+                    let name = long_display.unwrap_or(short_display);
+                    if name == "." || name == ".." {
+                        continue;
+                    }
+                    let high = u32::from(u16::from_le_bytes([slot[20], slot[21]]));
+                    let low = u32::from(u16::from_le_bytes([slot[26], slot[27]]));
+                    let first_cluster = ((high << 16) | low) & FAT32_VALUE_MASK;
+                    let size = u32::from_le_bytes([slot[28], slot[29], slot[30], slot[31]]);
+                    let is_directory = attributes & 0x10 != 0;
+                    if (is_directory && (first_cluster < 2 || first_cluster > self.layout.last_cluster))
+                        || (!is_directory && size > 0 && (first_cluster < 2 || first_cluster > self.layout.last_cluster))
+                        || (!is_directory && size == 0 && first_cluster != 0)
+                    {
+                        continue;
+                    }
+                    entries.push(Fat32DirEntry {
+                        name,
+                        short_name,
+                        attributes,
+                        first_cluster,
+                        size,
+                    });
+                }
+            }
+            if end_of_directory {
+                break;
+            }
+            match self.next_cluster(current)? {
+                Some(next) => current = next,
+                None => break,
+            }
+        }
+        Ok(entries)
     }
 
     /// Read a byte range from a regular file without modifying the device.
@@ -387,6 +540,97 @@ impl<'a, D: SectorDevice> Fat32Volume<'a, D> {
             self.device.read_sector(lba, sector)?;
         }
         Ok(())
+    }
+}
+
+fn lfn_slot_valid(slot: &[u8]) -> bool {
+    slot.len() == 32
+        && slot[11] == 0x0F
+        && slot[12] == 0
+        && slot[26] == 0
+        && slot[27] == 0
+}
+
+fn copy_lfn_units(slot: &[u8], output: &mut [u16], ordinal: u8) -> Result<(), Fat32Error> {
+    let start = usize::from(ordinal.saturating_sub(1))
+        .checked_mul(13)
+        .ok_or(Fat32Error::InvalidDirectoryEntry)?;
+    let end = start.checked_add(13).ok_or(Fat32Error::InvalidDirectoryEntry)?;
+    let target = output.get_mut(start..end).ok_or(Fat32Error::InvalidDirectoryEntry)?;
+    let offsets = [1usize, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
+    for (index, offset) in offsets.iter().enumerate() {
+        target[index] = u16::from_le_bytes([slot[*offset], slot[*offset + 1]]);
+    }
+    Ok(())
+}
+
+fn lfn_checksum(short_name: &[u8; 11]) -> u8 {
+    short_name.iter().fold(0u8, |sum, byte| {
+        sum.rotate_right(1).wrapping_add(*byte)
+    })
+}
+
+fn decode_lfn(units: &[u16]) -> Option<String> {
+    let length = if let Some(end) = units.iter().position(|unit| *unit == 0) {
+        if end == 0 || units[end + 1..].iter().any(|unit| *unit != 0xFFFF) {
+            return None;
+        }
+        end
+    } else {
+        if units.iter().any(|unit| *unit == 0xFFFF) {
+            return None;
+        }
+        units.len()
+    };
+    if length == 0 || length > 255 {
+        return None;
+    }
+    let name_units = &units[..length];
+    if name_units.iter().any(|unit| {
+        (0x0001..=0x001F).contains(unit)
+            || (0xD800..=0xDFFF).contains(unit)
+            || matches!(*unit, 0x0022 | 0x002A | 0x002F | 0x003A | 0x003C | 0x003E | 0x003F | 0x005C | 0x007C)
+    }) {
+        return None;
+    }
+    let name = String::from_utf16(name_units).ok()?;
+    if name == "." || name == ".." || name.ends_with('.') {
+        return None;
+    }
+    Some(name)
+}
+
+fn decode_short_name(raw: &[u8; 11], case_flags: u8) -> Result<String, Fat32Error> {
+    let mut base = raw[..8].to_vec();
+    let mut extension = raw[8..].to_vec();
+    while base.last() == Some(&b' ') {
+        base.pop();
+    }
+    while extension.last() == Some(&b' ') {
+        extension.pop();
+    }
+    if base.is_empty() {
+        return Err(Fat32Error::InvalidDirectoryEntry);
+    }
+    if base[0] == 0x05 {
+        base[0] = 0xE5;
+    }
+    let mut base_text = core::str::from_utf8(&base)
+        .map_err(|_| Fat32Error::InvalidDirectoryEntry)?
+        .to_string();
+    let mut extension_text = core::str::from_utf8(&extension)
+        .map_err(|_| Fat32Error::InvalidDirectoryEntry)?
+        .to_string();
+    if case_flags & 0x08 != 0 {
+        base_text.make_ascii_lowercase();
+    }
+    if case_flags & 0x10 != 0 {
+        extension_text.make_ascii_lowercase();
+    }
+    if extension_text.is_empty() {
+        Ok(base_text)
+    } else {
+        Ok(alloc::format!("{}.{}", base_text, extension_text))
     }
 }
 
