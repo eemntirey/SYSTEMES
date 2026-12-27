@@ -632,6 +632,28 @@ fn decode_lfn(units: &[u16]) -> Option<String> {
     Some(name)
 }
 
+// FAT short names use the OEM code page (CP437 for this reader's
+// documented baseline), not UTF-8. Keep all 128 high-byte mappings so a
+// valid short-only directory entry is never silently hidden.
+const CP437_HIGH: &str =
+    "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■ ";
+
+fn decode_oem_component(bytes: &[u8]) -> Result<String, Fat32Error> {
+    let mut output = String::new();
+    for byte in bytes {
+        let character = if *byte < 0x80 {
+            char::from(*byte)
+        } else {
+            CP437_HIGH
+                .chars()
+                .nth(usize::from(*byte - 0x80))
+                .ok_or(Fat32Error::InvalidDirectoryEntry)?
+        };
+        output.push(character);
+    }
+    Ok(output)
+}
+
 fn decode_short_name(raw: &[u8; 11], case_flags: u8) -> Result<String, Fat32Error> {
     let mut base = raw[..8].to_vec();
     let mut extension = raw[8..].to_vec();
@@ -647,17 +669,13 @@ fn decode_short_name(raw: &[u8; 11], case_flags: u8) -> Result<String, Fat32Erro
     if base[0] == 0x05 {
         base[0] = 0xE5;
     }
-    let mut base_text = core::str::from_utf8(&base)
-        .map_err(|_| Fat32Error::InvalidDirectoryEntry)?
-        .to_string();
-    let mut extension_text = core::str::from_utf8(&extension)
-        .map_err(|_| Fat32Error::InvalidDirectoryEntry)?
-        .to_string();
+    let mut base_text = decode_oem_component(&base)?;
+    let mut extension_text = decode_oem_component(&extension)?;
     if case_flags & 0x08 != 0 {
-        base_text.make_ascii_lowercase();
+        base_text = base_text.to_lowercase();
     }
     if case_flags & 0x10 != 0 {
-        extension_text.make_ascii_lowercase();
+        extension_text = extension_text.to_lowercase();
     }
     if extension_text.is_empty() {
         Ok(base_text)
@@ -745,6 +763,14 @@ mod tests {
         disk.bytes[fat0..fat0 + 4].copy_from_slice(&0x0FFF_FFF8u32.to_le_bytes());
         disk.bytes[fat0 + 4..fat0 + 8].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
         disk
+    }
+
+    #[test]
+    fn decodes_oem_cp437_short_names_instead_of_dropping_them() {
+        let mut raw = *b"READ    TXT";
+        raw[4] = 0x90; // CP437 É
+        assert_eq!(decode_short_name(&raw, 0).unwrap(), "READÉ.TXT");
+        assert_eq!(decode_short_name(&raw, 0x08).unwrap(), "readé.TXT");
     }
 
     #[test]
