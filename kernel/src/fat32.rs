@@ -818,7 +818,7 @@ mod tests {
     #[test]
     fn rejects_mismatched_backup_boot_sector() {
         let mut disk = fixture();
-        disk.bytes[4 * SECTOR_SIZE + 11] = 0;
+        disk.bytes[4 * SECTOR_SIZE + 12] = 0;
         assert!(matches!(Fat32Volume::mount(&mut disk, 0), Err(Fat32Error::SignatureMismatch)));
     }
 
