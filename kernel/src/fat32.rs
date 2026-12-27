@@ -28,6 +28,7 @@ pub enum Fat32Error {
     CorruptChain,
     InvalidCluster,
     DirectoryTooLarge,
+    InvalidDirectoryEntry,
     DirectoryEndMarkerMissing,
 }
 
