@@ -25,6 +25,24 @@ Ordre de travail :
 
 SMP complet reste différé jusqu'à validation des étapes A à F. Pour chaque PR : vérifier le HEAD exact, tous les check-runs et la CI complète.
 
+## Prochaine priorité immédiate — WP 2.2 FAT32 lecture/écriture
+
+La consolidation du socle noyau (WP1.5b SYSFS2) est close sur `main` à `c0399263`. Le VFS inscriptible, le journal redo, la persistance deux boots et le backend virtio-blk sont livrés. Le prochain Work Package fonctionnel est :
+
+### WP 2.2 — FAT32 lecture/écriture
+
+**Dépend de :** WP1.5b (VFS inscriptible livré). Aucune nouvelle dépendance.
+
+**Résultat vérifiable attendu :**
+- Pilote FAT32 : lecture de secteur, interprétation BS/FAT/répertoire, écriture de fichier et création de répertoire.
+- Montage FAT32 via le VFS ; `SYS_OPEN`/`SYS_WRITE`/`SYS_READ`/`SYS_CLOSE` sur un fichier FAT32.
+- Test QEMU : écrire un fichier sur disque virtio-blk formaté FAT32, arrêter QEMU, redémarrer, relire le fichier et vérifier son contenu (persistance après reboot).
+- CI entière verte sur le SHA exact du PR ; pas de régression sur les 16 jobs obligatoires du workflow `kernel.yml`.
+
+**Hors périmètre de ce WP (traités séparément) :** `exec` / chargement ELF depuis VFS (P06), clavier PS/2 (D05), tmpfs/devfs (2.4), et le chantier d'hygiène `.gitattributes`.
+
+---
+
 ## Prochaines capacités à livrer
 
 ### P1 — mémoire et exécution isolée
