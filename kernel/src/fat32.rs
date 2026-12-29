@@ -252,7 +252,7 @@ impl<'a, D: SectorDevice> Fat32Volume<'a, D> {
         device.read_sector(layout.backup_boot_lba, &mut backup)?;
         if backup[510] != 0x55
             || backup[511] != 0xAA
-            || backup[11..49] != boot[11..49]
+            || backup[11..50] != boot[11..50]
         {
             return Err(Fat32Error::SignatureMismatch);
         }
@@ -846,6 +846,14 @@ mod tests {
         let mut disk = fixture();
         disk.bytes[4 * SECTOR_SIZE + 12] = 0;
         assert!(matches!(Fat32Volume::mount(&mut disk, 0), Err(Fat32Error::SignatureMismatch)));
+    }
+
+    #[test]
+    fn rejects_backup_fsinfo_high_byte_mismatch() {
+        let mut disk = fixture();
+        disk.bytes[4 * SECTOR_SIZE + 49] ^= 1;
+        assert!(matches!(Fat32Volume::mount(&mut disk, 0), Err(Fat32Error::SignatureMismatch)));
+        assert_eq!(disk.writes, 0);
     }
 
     #[test]
