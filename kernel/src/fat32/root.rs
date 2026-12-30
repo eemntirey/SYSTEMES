@@ -361,9 +361,10 @@ impl Fat32Root {
         }
         for index in 0..self.sec_per_clus {
             let offset = index as usize * SECTOR_SIZE;
-            let sector: &mut [u8; SECTOR_SIZE] =
-                buf[offset..offset + SECTOR_SIZE].try_into().map_err(|_| VfsError::IoError)?;
-            reader(lba + index as u64, sector).map_err(|_| VfsError::IoError)?;
+            let mut sector = [0u8; SECTOR_SIZE];
+            sector.copy_from_slice(&buf[offset..offset + SECTOR_SIZE]);
+            reader(lba + index as u64, &mut sector).map_err(|_| VfsError::IoError)?;
+            buf[offset..offset + SECTOR_SIZE].copy_from_slice(&sector);
         }
         Ok(())
     }
@@ -419,6 +420,7 @@ fn decode_name(short_raw: &[u8; DirEntry::SIZE], lfn: &[[u8; DirEntry::SIZE]]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::ToString;
     use crate::sync::SpinLock;
     use crate::sysfs2_disk::BlockDeviceError;
     use crate::vfs::Vfs;
@@ -491,10 +493,15 @@ mod tests {
         sectors[64] = 0x80;
         sectors[66] = 0x29;
         sectors[67..71].copy_from_slice(&0x5958_2331u32.to_le_bytes());
-        sectors[71..82].copy_from_slice(b"TESTVOL   ");
+        sectors[71..82].copy_from_slice(b"TESTVOL    ");
         sectors[82..90].copy_from_slice(b"FAT32   ");
         sectors[510] = 0x55;
         sectors[511] = 0xAA;
+        // Backup boot sector at BK_BOOT must mirror the critical BPB fields.
+        let backup = 6 * BS;
+        let mut boot_copy = [0u8; BS];
+        boot_copy.copy_from_slice(&sectors[0..BS]);
+        sectors[backup..backup + BS].copy_from_slice(&boot_copy);
 
         // FAT#0 and FAT#1: reserved entries 0/1; HELLO.ELF spans clusters 3->4.
         let fat0 = RESERVED as usize;
@@ -514,7 +521,7 @@ mod tests {
         write_dir_entry(&mut sectors, root, &dot_entry(2));
         write_dir_entry(&mut sectors, root + 32, &dotdot_entry(0));
         write_dir_entry(&mut sectors, root + 64, &file_entry(b"HELLO   ELF", 3, HELLO_SIZE));
-        write_dir_entry(&mut sectors, root + 96, &dir_entry(b"TESTDIR ", 5));
+        write_dir_entry(&mut sectors, root + 96, &dir_entry(b"TESTDIR    ", 5));
         // Subdirectory content (cluster 5, sector data_start + 3): "." , "..", INNER.TXT.
         let sub = (data_start + 3) * BS;
         write_dir_entry(&mut sectors, sub, &dot_entry(5));
@@ -646,9 +653,9 @@ mod tests {
             assert_eq!(*byte, pattern_byte(index));
         }
 
-        // A read spanning the cluster 3 -> cluster 4 boundary.
-        assert_eq!(root.read_file_at(&hello, 500, &mut buf).unwrap(), 32);
-        for (index, byte) in buf[..32].iter().enumerate() {
+        // A read spanning the cluster 3 -> cluster 4 boundary (500..564).
+        assert_eq!(root.read_file_at(&hello, 500, &mut buf).unwrap(), 64);
+        for (index, byte) in buf.iter().enumerate() {
             assert_eq!(*byte, pattern_byte(500 + index));
         }
 

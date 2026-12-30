@@ -472,10 +472,10 @@ mod tests {
     
     #[test]
     fn test_lfn_checksum() {
-        let name = *b"HELLO    TXT";
+        let name = *b"HELLO   TXT";
         let checksum = lfn_checksum(&name);
-        // Known checksum for "HELLO    TXT" = 0xD7
-        assert_eq!(checksum, 0xD7);
+        // Known checksum for the 8.3 form "HELLO   TXT" = 0xF1
+        assert_eq!(checksum, 0xF1);
     }
     
     #[test]

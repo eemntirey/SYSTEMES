@@ -311,6 +311,7 @@ pub fn validate_media_match<D: SectorDevice>(
 mod tests {
     use super::*;
     use alloc::vec;
+    use alloc::vec::Vec;
     
     struct MemoryDisk {
         bytes: Vec<u8>,
@@ -370,7 +371,8 @@ mod tests {
         sector[26..28].copy_from_slice(&64u16.to_le_bytes());
         sector[28..32].copy_from_slice(&0u32.to_le_bytes());
         sector[32..36].copy_from_slice(&1024u32.to_le_bytes());
-        sector[36..40].copy_from_slice(&4u32.to_le_bytes());
+        // FAT capacity must cover every cluster: 8 sectors * 128 entries >= 976 + 2.
+        sector[36..40].copy_from_slice(&8u32.to_le_bytes());
         sector[40..42].copy_from_slice(&0u16.to_le_bytes());
         sector[42..44].copy_from_slice(&0u16.to_le_bytes());
         sector[44..48].copy_from_slice(&2u32.to_le_bytes());
@@ -415,7 +417,7 @@ mod tests {
         let mut disk = create_valid_disk();
         let bpb = read_and_validate_bpb(&mut disk, 0).unwrap();
         assert_eq!(bpb.sec_per_clus, 1);
-        assert_eq!(bpb.cluster_count(), (1024 - 32 - 2 * 4) / 1);
+        assert_eq!(bpb.cluster_count(), (1024 - 32 - 2 * 8) / 1);
         assert_eq!(bpb.root_clus, 2);
     }
     
@@ -427,7 +429,9 @@ mod tests {
         sector[3..11].copy_from_slice(b"SYSTEMES");
         sector[11..13].copy_from_slice(&512u16.to_le_bytes());
         sector[13] = 1;
-        sector[14..16].copy_from_slice(&1u16.to_le_bytes());
+        // Keep the reserved-sector count valid so validation reaches the
+        // FAT32-structure checks that reject FAT12 fields.
+        sector[14..16].copy_from_slice(&32u16.to_le_bytes());
         sector[16] = 2;
         sector[17..19].copy_from_slice(&224u16.to_le_bytes()); // RootEntCnt != 0
         sector[21] = 0xF8;
@@ -437,7 +441,7 @@ mod tests {
         disk.write_sector(0, &sector).unwrap();
         
         let result = read_and_validate_bpb(&mut disk, 0);
-        assert_eq!(result, Err(Fat32Error::UnsupportedGeometry));
+        assert!(matches!(result, Err(Fat32Error::UnsupportedGeometry)));
     }
     
     #[test]
@@ -458,7 +462,7 @@ mod tests {
         disk.write_sector(0, &sector).unwrap();
         
         let result = read_and_validate_bpb(&mut disk, 0);
-        assert_eq!(result, Err(Fat32Error::UnsupportedGeometry));
+        assert!(matches!(result, Err(Fat32Error::UnsupportedGeometry)));
     }
     
     #[test]
@@ -471,7 +475,7 @@ mod tests {
         disk.write_sector(0, &sector).unwrap();
         
         let result = read_and_validate_bpb(&mut disk, 0);
-        assert_eq!(result, Err(Fat32Error::UnsupportedGeometry));
+        assert!(matches!(result, Err(Fat32Error::UnsupportedGeometry)));
     }
     
     #[test]
@@ -483,7 +487,7 @@ mod tests {
         disk.write_sector(0, &sector).unwrap();
         
         let result = read_and_validate_bpb(&mut disk, 0);
-        assert_eq!(result, Err(Fat32Error::UnsupportedGeometry));
+        assert!(matches!(result, Err(Fat32Error::UnsupportedGeometry)));
     }
     
     #[test]
@@ -495,7 +499,7 @@ mod tests {
         disk.write_sector(0, &sector).unwrap();
         
         let result = read_and_validate_bpb(&mut disk, 0);
-        assert_eq!(result, Err(Fat32Error::UnsupportedGeometry));
+        assert!(matches!(result, Err(Fat32Error::UnsupportedGeometry)));
     }
     
     #[test]

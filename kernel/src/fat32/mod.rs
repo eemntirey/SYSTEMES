@@ -95,7 +95,7 @@ impl<D: SectorDevice> Fat32Fs<D> {
         let bk_boot_sec_lba = start_lba + bpb.bk_boot_sec as u64;
         
         // Read ClnShutBit and HrdErrBit from FAT[0] entry 1
-        let (cln_shut_bit, hrd_err_bit) = fat::read_volume_flags(&mut device, fat_lba)?;
+        let (cln_shut_bit, hrd_err_bit) = fat::read_volume_flags(&mut device, fat_lba, bpb.fat_sz32)?;
         
         let unclean = !cln_shut_bit;
         let hard_error = !hrd_err_bit;
@@ -215,7 +215,7 @@ impl<D: SectorDevice> Fat32Fs<D> {
     pub fn mark_clean(&mut self) -> Result<(), Fat32Error> {
         if self.dirty && self.state.writable {
             // Write ClnShutBit = 1: FAT#1 first, then FAT#0 (dedicated order for entry 1)
-            fat::write_volume_flags(&mut self.device, self.fat_lba, true, self.bpb.media)?;
+            fat::write_volume_flags(&mut self.device, self.fat_lba, self.bpb.fat_sz32, true, self.bpb.media)?;
             self.dirty = false;
         }
         Ok(())
@@ -322,51 +322,10 @@ pub fn cluster_to_lba(fs: &Fat32Fs<impl SectorDevice>, cluster: u32) -> Result<u
     Ok(fs.data_start_lba + offset)
 }
 
-/// Read a full cluster into a buffer
-pub fn read_cluster<D: SectorDevice>(
-    device: &mut D,
-    fs: &Fat32Fs<D>,
-    cluster: u32,
-    buf: &mut [u8],
-) -> Result<(), Fat32Error> {
-    let lba = cluster_to_lba(fs, cluster)?;
-    let sectors = fs.bpb.sec_per_clus as usize;
-    for i in 0..sectors {
-        let sector_lba = lba + i as u64;
-        let sector_offset = i * SECTOR_SIZE;
-        let end_offset = sector_offset + SECTOR_SIZE;
-        device.read_sector(sector_lba, &mut buf[sector_offset..end_offset].try_into().map_err(|_| Fat32Error::Io)?)?;
-    }
-    Ok(())
-}
-
-/// Write a full cluster from a buffer
-pub fn write_cluster<D: SectorDevice>(
-    device: &mut D,
-    fs: &Fat32Fs<D>,
-    cluster: u32,
-    buf: &[u8],
-) -> Result<(), Fat32Error> {
-    let lba = cluster_to_lba(fs, cluster)?;
-    let sectors = fs.bpb.sec_per_clus as usize;
-    for i in 0..sectors {
-        let sector_lba = lba + i as u64;
-        let sector_offset = i * SECTOR_SIZE;
-        let end_offset = sector_offset + SECTOR_SIZE;
-        device.write_sector(sector_lba, &buf[sector_offset..end_offset].try_into().map_err(|_| Fat32Error::Io)?)?;
-    }
-    Ok(())
-}
-
-/// Zero-fill a cluster
-pub fn zero_cluster<D: SectorDevice>(
-    device: &mut D,
-    fs: &Fat32Fs<D>,
-    cluster: u32,
-) -> Result<(), Fat32Error> {
-    let mut buf = vec![0u8; fs.cluster_size_bytes() as usize];
-    write_cluster(device, fs, cluster, &buf)
-}
+// Cluster read/write helpers live in `crate::fat32::cluster`; the duplicates
+// previously kept here carried a `&mut buf[a..b].try_into()` precedence bug
+// (it parses as `&mut(buf[a..b].try_into())`, handing the device a temporary
+// copy instead of the caller's buffer) and are intentionally removed.
 
 /// Flush the device
 pub fn flush_device<D: SectorDevice>(device: &mut D) -> Result<(), Fat32Error> {
@@ -478,10 +437,11 @@ mod tests {
         // HiddSec = 0
         sector[28..32].copy_from_slice(&0u32.to_le_bytes());
         
-        // TotSec32 = 1024
-        sector[32..36].copy_from_slice(&1024u32.to_le_bytes());
+        // TotSec32 = 550: with RsvdSecCnt=32 and two 4-sector FATs the volume
+        // holds 510 clusters, inside the 4 * 128 = 512 FAT entry capacity.
+        sector[32..36].copy_from_slice(&550u32.to_le_bytes());
         
-        // FATSz32 = 4 (1 sector = 128 entries = 4 clusters max + 2)
+        // FATSz32 = 4 (1 sector = 128 entries)
         sector[36..40].copy_from_slice(&4u32.to_le_bytes());
         
         // ExtFlags = 0 (mirror enabled)

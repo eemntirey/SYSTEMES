@@ -160,7 +160,7 @@ impl<'a> Vfs<'a> {
         #[cfg(not(feature = "fat32"))]
         let resolved = None;
         let (inode_index, fat32) = match resolved {
-            Some(resolved) => resolved,
+            Some((idx, state)) => (idx, Some(state)),
             None => self.resolve_open_legacy(path)?,
         };
         let slot = self

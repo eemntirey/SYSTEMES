@@ -120,6 +120,7 @@ pub fn fsinfo_allocation_hint<D: SectorDevice>(
 mod tests {
     use super::*;
     use alloc::vec;
+    use alloc::vec::Vec;
     
     struct MemoryDisk {
         bytes: Vec<u8>,
@@ -167,9 +168,13 @@ mod tests {
         
         let fsinfo = read_fsinfo(&mut disk, 1).unwrap();
         assert!(is_fsinfo_valid(&fsinfo));
-        assert_eq!(fsinfo.lead_sig, FsInfo::LEAD_SIG);
-        assert_eq!(fsinfo.struc_sig, FsInfo::STRUC_SIG);
-        assert_eq!(fsinfo.trail_sig, FsInfo::TRAIL_SIG);
+        // Packed struct fields cannot be referenced directly; compare copies.
+        let lead = fsinfo.lead_sig;
+        let struc = fsinfo.struc_sig;
+        let trail = fsinfo.trail_sig;
+        assert_eq!(lead, FsInfo::LEAD_SIG);
+        assert_eq!(struc, FsInfo::STRUC_SIG);
+        assert_eq!(trail, FsInfo::TRAIL_SIG);
     }
     
     #[test]

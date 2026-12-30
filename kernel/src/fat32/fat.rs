@@ -106,8 +106,9 @@ pub fn write_fat_entry_both<D: SectorDevice>(
 pub fn read_volume_flags<D: SectorDevice>(
     device: &mut D,
     fat_lba: u64,
+    fat_sz32: u32,
 ) -> Result<(bool, bool), Fat32Error> {
-    let entry = read_fat_entry(device, fat_lba, 0, 1, 0)?;
+    let entry = read_fat_entry(device, fat_lba, fat_sz32, 1, 0)?;
     let cln_shut = (entry & CLN_SHUT_BIT) != 0;
     let hrd_err = (entry & HRD_ERR_BIT) != 0;
     Ok((cln_shut, hrd_err))
@@ -122,11 +123,12 @@ pub fn read_volume_flags<D: SectorDevice>(
 pub fn write_volume_flags<D: SectorDevice>(
     device: &mut D,
     fat_lba: u64,
+    fat_sz32: u32,
     clean: bool, // true = ClnShutBit = 1 (clean), false = ClnShutBit = 0 (dirty)
     media: u8,
 ) -> Result<(), Fat32Error> {
     // Read current entry 1 from FAT#0 to preserve HrdErrBit and reserved bits
-    let current = read_fat_entry(device, fat_lba, 0, 1, 0)?;
+    let current = read_fat_entry(device, fat_lba, fat_sz32, 1, 0)?;
     let reserved = current & 0xF0000000; // Bits 31-28 (reserved)
     let hrd_err = current & HRD_ERR_BIT; // Preserve HrdErrBit
     
@@ -135,15 +137,15 @@ pub fn write_volume_flags<D: SectorDevice>(
     
     if clean {
         // Rétablissement propre: FAT#1 first, then FAT#0
-        write_fat_entry(device, fat_lba, 0, 1, new_value, 1)?;
+        write_fat_entry(device, fat_lba, fat_sz32, 1, new_value, 1)?;
         device.flush().map_err(Fat32Error::Block)?;
-        write_fat_entry(device, fat_lba, 0, 1, new_value, 0)?;
+        write_fat_entry(device, fat_lba, fat_sz32, 1, new_value, 0)?;
         device.flush().map_err(Fat32Error::Block)?;
     } else {
         // Marquage sale: FAT#0 first, then FAT#1
-        write_fat_entry(device, fat_lba, 0, 1, new_value, 0)?;
+        write_fat_entry(device, fat_lba, fat_sz32, 1, new_value, 0)?;
         device.flush().map_err(Fat32Error::Block)?;
-        write_fat_entry(device, fat_lba, 0, 1, new_value, 1)?;
+        write_fat_entry(device, fat_lba, fat_sz32, 1, new_value, 1)?;
         device.flush().map_err(Fat32Error::Block)?;
     }
     
@@ -451,6 +453,7 @@ pub fn verify_chain_readable<D: SectorDevice>(
 mod tests {
     use super::*;
     use alloc::vec;
+    use alloc::vec::Vec;
     
     struct MemoryDisk {
         bytes: Vec<u8>,
@@ -489,13 +492,13 @@ mod tests {
     fn create_test_fat() -> MemoryDisk {
         let mut disk = MemoryDisk { bytes: vec![0u8; 1024 * SECTOR_SIZE] };
         
-        // Write FAT sectors (simplified)
+        // Write FAT sectors (simplified): chain 2 -> 3 -> 4 (EOC).
         let mut fat_sector = [0u8; SECTOR_SIZE];
-        fat_sector[0..4].copy_from_slice(&0x0FFFF8F0u32.to_le_bytes()); // FAT[0]
-        fat_sector[4..8].copy_from_slice(&0x0FFFFFFFu32.to_le_bytes()); // FAT[1] - clean, no error, EOC
-        fat_sector[8..12].copy_from_slice(&0x0FFFFFFFu32.to_le_bytes()); // FAT[2] - EOC
-        fat_sector[12..16].copy_from_slice(&0x00000003u32.to_le_bytes()); // FAT[3] -> 4
-        fat_sector[16..20].copy_from_slice(&0x0FFFFFFFu32.to_le_bytes()); // FAT[4] - EOC
+        fat_sector[0..4].copy_from_slice(&0x0FFFF8F0u32.to_le_bytes()); // FAT[0] - media
+        fat_sector[4..8].copy_from_slice(&0x0FFFFFFFu32.to_le_bytes()); // FAT[1] - clean, no error
+        fat_sector[8..12].copy_from_slice(&0x00000003u32.to_le_bytes()); // FAT[2] -> 3
+        fat_sector[12..16].copy_from_slice(&0x00000004u32.to_le_bytes()); // FAT[3] -> 4
+        fat_sector[16..20].copy_from_slice(&0x0FFFFFF8u32.to_le_bytes()); // FAT[4] - EOC
         fat_sector[20..24].copy_from_slice(&0x00000000u32.to_le_bytes()); // FAT[5] - free
         
         // Write to both FAT copies at sectors 32 and 36
@@ -509,32 +512,32 @@ mod tests {
     fn test_read_write_fat_entry() {
         let mut disk = create_test_fat();
         
-        // Read FAT[0] entry 2
+        // Chain 2 -> 3 -> 4 (EOC).
         let entry = read_fat_entry(&mut disk, 32, 4, 2, 0).unwrap();
-        assert_eq!(entry, 0x0FFFFFFF); // EOC
-        
-        // Read FAT[0] entry 3
+        assert_eq!(entry, 3);
         let entry = read_fat_entry(&mut disk, 32, 4, 3, 0).unwrap();
-        assert_eq!(entry, 4); // Points to cluster 4
+        assert_eq!(entry, 4);
+        let entry = read_fat_entry(&mut disk, 32, 4, 4, 0).unwrap();
+        assert_eq!(entry, 0x0FFFFFF8); // EOC
     }
     
     #[test]
     fn test_volume_flags() {
         let mut disk = create_test_fat();
         
-        let (cln_shut, hrd_err) = read_volume_flags(&mut disk, 32).unwrap();
+        let (cln_shut, hrd_err) = read_volume_flags(&mut disk, 32, 4).unwrap();
         assert!(cln_shut); // Clean
         assert!(hrd_err);  // No hardware error
         
         // Mark dirty
-        write_volume_flags(&mut disk, 32, false, 0xF8).unwrap();
-        let (cln_shut, hrd_err) = read_volume_flags(&mut disk, 32).unwrap();
+        write_volume_flags(&mut disk, 32, 4, false, 0xF8).unwrap();
+        let (cln_shut, hrd_err) = read_volume_flags(&mut disk, 32, 4).unwrap();
         assert!(!cln_shut);
         assert!(hrd_err); // Preserved
         
         // Mark clean
-        write_volume_flags(&mut disk, 32, true, 0xF8).unwrap();
-        let (cln_shut, hrd_err) = read_volume_flags(&mut disk, 32).unwrap();
+        write_volume_flags(&mut disk, 32, 4, true, 0xF8).unwrap();
+        let (cln_shut, hrd_err) = read_volume_flags(&mut disk, 32, 4).unwrap();
         assert!(cln_shut);
         assert!(hrd_err);
     }

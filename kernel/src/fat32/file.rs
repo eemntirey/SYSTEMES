@@ -103,7 +103,7 @@ pub fn write_file<D: SectorDevice>(
     
     // Mark volume dirty if not already
     if !fs.is_dirty() {
-        crate::fat32::fat::write_volume_flags(&mut fs.device, fs.fat_lba, false, fs.bpb.media)?;
+        crate::fat32::fat::write_volume_flags(&mut fs.device, fs.fat_lba, fs.bpb.fat_sz32, false, fs.bpb.media)?;
         fs.mark_dirty();
     }
     
@@ -218,7 +218,7 @@ pub fn truncate_file<D: SectorDevice>(
     
     // Mark volume dirty
     if !fs.is_dirty() {
-        crate::fat32::fat::write_volume_flags(&mut fs.device, fs.fat_lba, false, fs.bpb.media)?;
+        crate::fat32::fat::write_volume_flags(&mut fs.device, fs.fat_lba, fs.bpb.fat_sz32, false, fs.bpb.media)?;
         fs.mark_dirty();
     }
     
@@ -356,7 +356,7 @@ pub fn create_file<D: SectorDevice>(
     
     // Mark volume dirty
     if !fs.is_dirty() {
-        crate::fat32::fat::write_volume_flags(&mut fs.device, fs.fat_lba, false, fs.bpb.media)?;
+        crate::fat32::fat::write_volume_flags(&mut fs.device, fs.fat_lba, fs.bpb.fat_sz32, false, fs.bpb.media)?;
         fs.mark_dirty();
     }
     
@@ -420,7 +420,7 @@ pub fn create_directory<D: SectorDevice>(
     
     // Mark volume dirty
     if !fs.is_dirty() {
-        crate::fat32::fat::write_volume_flags(&mut fs.device, fs.fat_lba, false, fs.bpb.media)?;
+        crate::fat32::fat::write_volume_flags(&mut fs.device, fs.fat_lba, fs.bpb.fat_sz32, false, fs.bpb.media)?;
         fs.mark_dirty();
     }
     
@@ -532,7 +532,7 @@ pub fn remove_file<D: SectorDevice>(
     
     // Mark volume dirty
     if !fs.is_dirty() {
-        crate::fat32::fat::write_volume_flags(&mut fs.device, fs.fat_lba, false, fs.bpb.media)?;
+        crate::fat32::fat::write_volume_flags(&mut fs.device, fs.fat_lba, fs.bpb.fat_sz32, false, fs.bpb.media)?;
         fs.mark_dirty();
     }
     
@@ -608,7 +608,7 @@ pub fn remove_directory<D: SectorDevice>(
     
     // Mark volume dirty
     if !fs.is_dirty() {
-        crate::fat32::fat::write_volume_flags(&mut fs.device, fs.fat_lba, false, fs.bpb.media)?;
+        crate::fat32::fat::write_volume_flags(&mut fs.device, fs.fat_lba, fs.bpb.fat_sz32, false, fs.bpb.media)?;
         fs.mark_dirty();
     }
     

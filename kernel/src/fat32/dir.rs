@@ -434,10 +434,10 @@ pub fn generate_short_name(name: &str, existing: &[(String, DirEntry)]) -> Resul
     
     // Check if this short name (case-insensitive) conflicts with existing
     // If so, we need to generate a ~N alias
-    let base_str = core::str::from_utf8(&short_name[0..8]).unwrap_or("").trim_end();
-    let ext_str = core::str::from_utf8(&short_name[8..11]).unwrap_or("").trim_end();
+    let base_str = core::str::from_utf8(&short_name[0..8]).unwrap_or("").trim_end().to_string();
+    let ext_str = core::str::from_utf8(&short_name[8..11]).unwrap_or("").trim_end().to_string();
     let candidate = if ext_str.is_empty() {
-        base_str.to_string()
+        base_str.clone()
     } else {
         format!("{}.{}", base_str, ext_str)
     };
@@ -471,10 +471,12 @@ pub fn generate_short_name(name: &str, existing: &[(String, DirEntry)]) -> Resul
         
         short_name[0..8].copy_from_slice(&new_base);
         
-        let candidate = core::str::from_utf8(&short_name[0..8]).unwrap_or("").trim_end().to_string();
-        if !ext_str.is_empty() {
-            let candidate = format!("{}.{}", candidate, ext_str);
-        }
+        let candidate_base = core::str::from_utf8(&short_name[0..8]).unwrap_or("").trim_end().to_string();
+        let candidate = if ext_str.is_empty() {
+            candidate_base.clone()
+        } else {
+            format!("{}.{}", candidate_base, ext_str)
+        };
         
         conflict = false;
         for (existing_name, _) in existing {
@@ -600,8 +602,13 @@ mod tests {
         
         assert_eq!(read_entry.name, entry.name);
         assert_eq!(read_entry.attr, entry.attr);
-        assert_eq!(read_entry.fst_clus_lo, entry.fst_clus_lo);
-        assert_eq!(read_entry.file_size, entry.file_size);
+        // Packed struct fields cannot be referenced directly; compare copies.
+        let read_lo = read_entry.fst_clus_lo;
+        let want_lo = entry.fst_clus_lo;
+        assert_eq!(read_lo, want_lo);
+        let read_size = read_entry.file_size;
+        let want_size = entry.file_size;
+        assert_eq!(read_size, want_size);
     }
     
     #[test]

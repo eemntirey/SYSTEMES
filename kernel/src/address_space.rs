@@ -2249,6 +2249,7 @@ pub unsafe fn run_qemu_ring3_task_exit_test(
         .enumerate()
     {
         let (pid, handle) = crate::process::create_process_with_task(
+            0,
             space,
             RING3_TASK_CODE_ADDRESSES[index],
             RING3_TASK_STACK_ADDRESSES[index] + PAGE_SIZE - 16,
@@ -2584,6 +2585,7 @@ unsafe fn run_qemu_same_process_threads_test(
 
     let first_stack_top = FIRST_STACK + PAGE_SIZE - 16;
     let (pid, first_handle) = process::create_process_with_task(
+        0,
         space,
         FIRST_CODE,
         first_stack_top,
@@ -2758,6 +2760,7 @@ unsafe fn run_qemu_same_process_threads_preemption_test(
 
     let first_stack_top = FIRST_STACK + PAGE_SIZE - 16;
     let (pid, first_handle) = process::create_process_with_task(
+        0,
         space,
         FIRST_CODE,
         first_stack_top,

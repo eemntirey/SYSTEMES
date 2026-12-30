@@ -129,6 +129,7 @@ pub fn run(
     // Transfer ownership of the address space and its mapped frames to a
     // scheduler-owned Process so file syscalls resolve the real Ring 3 identity.
     let (pid, handle) = systemes_kernel::process::create_process_with_task(
+        0,
         space,
         CODE_ADDRESS,
         user_rsp,

@@ -31,7 +31,12 @@ pub fn read_cluster<D: SectorDevice>(
         let sector_lba = lba + i as u64;
         let sector_offset = i * SECTOR_SIZE;
         let end_offset = sector_offset + SECTOR_SIZE;
-        device.read_sector(sector_lba, &mut buf[sector_offset..end_offset].try_into().map_err(|_| Fat32Error::Io)?)?;
+        // NOTE: copy through an explicit sector buffer. A bare
+        // `&mut buf[a..b].try_into()` would parse as `&mut(buf[a..b].try_into())`
+        // and hand the device a temporary copy instead of the caller's buffer.
+        let mut sector = [0u8; SECTOR_SIZE];
+        device.read_sector(sector_lba, &mut sector)?;
+        buf[sector_offset..end_offset].copy_from_slice(&sector);
     }
     Ok(())
 }
@@ -52,7 +57,10 @@ pub fn write_cluster<D: SectorDevice>(
         let sector_lba = lba + i as u64;
         let sector_offset = i * SECTOR_SIZE;
         let end_offset = sector_offset + SECTOR_SIZE;
-        device.write_sector(sector_lba, &buf[sector_offset..end_offset].try_into().map_err(|_| Fat32Error::Io)?)?;
+        // NOTE: see read_cluster — never pass `&mut buf[a..b].try_into()`.
+        let mut sector = [0u8; SECTOR_SIZE];
+        sector.copy_from_slice(&buf[sector_offset..end_offset]);
+        device.write_sector(sector_lba, &sector)?;
     }
     Ok(())
 }
@@ -121,7 +129,7 @@ mod tests {
         }
     }
     
-    fn create_test_fs() -> (MemoryDisk, Fat32Fs<MemoryDisk>) {
+    fn create_test_fs() -> Fat32Fs<MemoryDisk> {
         let mut disk = MemoryDisk { bytes: vec![0u8; 1024 * SECTOR_SIZE] };
         
         let mut sector = [0u8; SECTOR_SIZE];
@@ -138,7 +146,8 @@ mod tests {
         sector[24..26].copy_from_slice(&32u16.to_le_bytes());
         sector[26..28].copy_from_slice(&64u16.to_le_bytes());
         sector[28..32].copy_from_slice(&0u32.to_le_bytes());
-        sector[32..36].copy_from_slice(&1024u32.to_le_bytes());
+        // 550 sectors keep the FAT capacity (4 * 128 entries) above the cluster count.
+        sector[32..36].copy_from_slice(&550u32.to_le_bytes());
         sector[36..40].copy_from_slice(&4u32.to_le_bytes());
         sector[40..42].copy_from_slice(&0u16.to_le_bytes());
         sector[42..44].copy_from_slice(&0u16.to_le_bytes());
@@ -177,12 +186,12 @@ mod tests {
         let options = crate::fat32::Fat32MountOptions::default();
         let (fs, _) = Fat32Fs::mount(disk, 0, options).unwrap();
         
-        (disk, fs)
+        fs
     }
     
     #[test]
     fn test_cluster_to_lba() {
-        let (mut disk, fs) = create_test_fs();
+        let fs = create_test_fs();
         
         // Cluster 2 should be at data_start (LBA 40)
         assert_eq!(cluster_to_lba(&fs, 2).unwrap(), 40);
@@ -197,31 +206,31 @@ mod tests {
     
     #[test]
     fn test_read_write_cluster() {
-        let (mut disk, fs) = create_test_fs();
+        let mut fs = create_test_fs();
         
         let mut write_buf = vec![0xA5u8; fs.cluster_size_bytes() as usize];
-        write_cluster(&mut disk, &fs, 2, &write_buf).unwrap();
+        write_cluster(&mut fs, 2, &write_buf).unwrap();
         
         let mut read_buf = vec![0u8; fs.cluster_size_bytes() as usize];
-        read_cluster(&mut disk, &fs, 2, &mut read_buf).unwrap();
+        read_cluster(&mut fs, 2, &mut read_buf).unwrap();
         
         assert_eq!(read_buf, write_buf);
     }
     
     #[test]
     fn test_zero_cluster() {
-        let (mut disk, fs) = create_test_fs();
+        let mut fs = create_test_fs();
         
         // Write some data first
         let mut write_buf = vec![0xFFu8; fs.cluster_size_bytes() as usize];
-        write_cluster(&mut disk, &fs, 2, &write_buf).unwrap();
+        write_cluster(&mut fs, 2, &write_buf).unwrap();
         
         // Zero it
-        zero_cluster(&mut disk, &fs, 2).unwrap();
+        zero_cluster(&mut fs, 2).unwrap();
         
         // Verify zeroed
         let mut read_buf = vec![0u8; fs.cluster_size_bytes() as usize];
-        read_cluster(&mut disk, &fs, 2, &mut read_buf).unwrap();
+        read_cluster(&mut fs, 2, &mut read_buf).unwrap();
         
         assert!(read_buf.iter().all(|&b| b == 0));
     }
