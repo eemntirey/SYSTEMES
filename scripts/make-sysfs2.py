@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Create a deterministic, empty-but-valid SYSFS2 disk image for QEMU tests."""
+"""Create a deterministic SYSFS2 disk image, optionally populated with files.
+
+Usage:
+  python scripts/make-sysfs2.py --output build/uefi/sysfs2.img
+  python scripts/make-sysfs2.py --inodes 32 --data-blocks 96 \
+      --add bin/hello.elf=build/userland/hello.elf ...
+"""
 
 from __future__ import annotations
 
@@ -36,11 +42,51 @@ def bitmap_sector(valid_bits: int, allocated: set[int]) -> bytes:
     return bytes(bitmap)
 
 
-def make_image(inode_count: int, data_blocks: int) -> bytes:
+def build_nodes(additions: list[tuple[str, Path]]) -> "dict[str, dict]":
+    """Build a directory tree. Each node keeps its children in insertion order."""
+    nodes: dict[str, dict] = {
+        "/": {"name": "root", "is_dir": True, "children": [], "data": b""}
+    }
+    for destination, source in additions:
+        dest = "/" + destination.strip("/")
+        parts = [part for part in dest.split("/") if part]
+        if not parts:
+            raise ValueError("cannot add a file at the root path")
+        parent = "/"
+        for part in parts[:-1]:
+            current = parent.rstrip("/") + "/" + part
+            if current not in nodes:
+                nodes[current] = {
+                    "name": part, "is_dir": True, "children": [], "data": b""
+                }
+                nodes[parent]["children"].append(current)
+            parent = current
+        file_path = parent.rstrip("/") + "/" + parts[-1]
+        if file_path in nodes:
+            raise ValueError(f"duplicate path in image: {file_path}")
+        nodes[file_path] = {
+            "name": parts[-1],
+            "is_dir": False,
+            "children": [],
+            "data": source.read_bytes(),
+        }
+        nodes[parent]["children"].append(file_path)
+    return nodes
+
+
+def make_image(
+    inode_count: int,
+    data_blocks: int,
+    additions: list[tuple[str, Path]] | None = None,
+) -> bytes:
     if inode_count < 1 or inode_count > SECTOR_SIZE * 8:
         raise ValueError("inode count must fit in one bitmap sector")
     if data_blocks < 1 or data_blocks > SECTOR_SIZE * 8:
         raise ValueError("data block count must fit in one bitmap sector")
+
+    nodes = build_nodes(additions or [])
+    if len(nodes) > inode_count:
+        raise ValueError(f"{len(nodes)} nodes do not fit in {inode_count} inodes")
 
     inode_bitmap_start = 1
     inode_bitmap_blocks = 1
@@ -71,16 +117,69 @@ def make_image(inode_count: int, data_blocks: int) -> bytes:
         crc32(bytes(superblock), (SUPERBLOCK_CRC_OFFSET, SUPERBLOCK_CRC_OFFSET + 4)),
     )
 
+    # Assign inode indices in insertion order (parents before children).
+    order = list(nodes.keys())
+    for index, path in enumerate(order):
+        nodes[path]["inode"] = index
+
+    # Allocate contiguous data extents.
+    allocated_blocks: set[int] = set()
+    next_block = 0
+    for path in order:
+        node = nodes[path]
+        if node["is_dir"]:
+            node["first_block"] = next_block
+            node["block_count"] = 1
+            allocated_blocks.add(next_block)
+            next_block += 1
+        else:
+            data = node["data"]
+            blocks = (len(data) + SECTOR_SIZE - 1) // SECTOR_SIZE
+            node["first_block"] = next_block
+            node["block_count"] = blocks
+            allocated_blocks.update(range(next_block, next_block + blocks))
+            next_block += blocks
+    if next_block > data_blocks:
+        raise ValueError(
+            f"files need {next_block} data blocks, image has {data_blocks}"
+        )
+
+    # Write directory entries and file contents.
+    for path in order:
+        node = nodes[path]
+        if node["is_dir"]:
+            start = (data_start + node["first_block"]) * SECTOR_SIZE
+            for slot, child_path in enumerate(node["children"]):
+                child_inode = nodes[child_path]["inode"]
+                struct.pack_into("<I", image, start + slot * 4, child_inode)
+        else:
+            node["size"] = len(node["data"])
+            if node["data"]:
+                start = (data_start + node["first_block"]) * SECTOR_SIZE
+                image[start:start + len(node["data"])] = node["data"]
+
+    # Write inodes.
+    inode_table_offset = inode_table_start * SECTOR_SIZE
+    for path in order:
+        node = nodes[path]
+        mode = 1 if node["is_dir"] else 0
+        size = len(node["children"]) * 4 if node["is_dir"] else node["size"]
+        name_bytes = node["name"].encode("ascii")
+        if len(name_bytes) > 46:
+            raise ValueError(f"name too long: {node['name']}")
+        offset = inode_table_offset + node["inode"] * INODE_SIZE
+        struct.pack_into(
+            "<HIII", image, offset,
+            mode, size, node["first_block"], node["block_count"],
+        )
+        image[offset + 14:offset + 14 + len(name_bytes)] = name_bytes
+
     image[inode_bitmap_start * SECTOR_SIZE:(inode_bitmap_start + 1) * SECTOR_SIZE] = (
-        bitmap_sector(inode_count, {0})
+        bitmap_sector(inode_count, set(range(len(order))))
     )
     image[data_bitmap_start * SECTOR_SIZE:(data_bitmap_start + 1) * SECTOR_SIZE] = (
-        bitmap_sector(data_blocks, {0})
+        bitmap_sector(data_blocks, allocated_blocks)
     )
-
-    root_offset = inode_table_start * SECTOR_SIZE
-    struct.pack_into("<HIII", image, root_offset, 1, 0, 0, 1)
-    image[root_offset + 14:root_offset + 18] = b"root"
 
     # One sector is kept outside the filesystem as a guard for raw-I/O tests.
     return bytes(image) + bytes(SECTOR_SIZE)
@@ -91,16 +190,31 @@ def main() -> None:
     parser.add_argument("--output", type=Path, default=Path("build/uefi/sysfs2.img"))
     parser.add_argument("--inodes", type=int, default=DEFAULT_INODES)
     parser.add_argument("--data-blocks", type=int, default=DEFAULT_DATA_BLOCKS)
+    parser.add_argument(
+        "--add", action="append", default=[], metavar="DEST=HOST",
+        help="add a file at DEST inside the image from the HOST file",
+    )
     args = parser.parse_args()
 
-    disk = make_image(args.inodes, args.data_blocks)
+    additions: list[tuple[str, Path]] = []
+    for item in args.add:
+        destination, separator, host_path = item.partition("=")
+        if not separator or not destination or not host_path:
+            parser.error(f"invalid --add value (expected DEST=HOST): {item}")
+        additions.append((destination, Path(host_path)))
+
+    disk = make_image(args.inodes, args.data_blocks, additions)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_bytes(disk)
     filesystem_bytes = len(disk) - SECTOR_SIZE
+    if filesystem_bytes > 64 * 1024:
+        raise SystemExit(
+            f"SYSFS2 image is too large ({filesystem_bytes} bytes > 65536 bytes)"
+        )
     print(
         f"SYSFS2 disk created: {args.output} "
         f"({len(disk)} bytes; filesystem={filesystem_bytes} bytes; "
-        f"guard={SECTOR_SIZE} bytes)"
+        f"guard={SECTOR_SIZE} bytes; files={len(additions)})"
     )
 
 
