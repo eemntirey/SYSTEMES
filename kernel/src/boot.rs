@@ -440,6 +440,45 @@ fn init_serial() {
     unsafe { debug_write(b"SYSTEMES: serial UART initialized\r\n") };
 }
 
+/// Verify required system directories exist on the root filesystem.
+fn verify_system_directories() -> Result<(), &'static str> {
+    if !rootfs::is_mounted() {
+        return Ok(()); // No filesystem, nothing to verify
+    }
+
+    let required_dirs = [
+        "/bin",
+        "/system",
+        "/system/config",
+        "/system/logs",
+        "/tmp",
+        "/home",
+        "/dev",
+    ];
+
+    for dir in required_dirs {
+        match rootfs::with_root(|vfs| vfs.open(dir)) {
+            Some(Ok(handle)) => {
+                let _ = rootfs::with_root(|vfs| vfs.close(handle));
+            }
+            Some(Err(crate::vfs::VfsError::NotFound)) => {
+                unsafe { debug_write(b"SYSTEMES: directory missing: ") };
+                unsafe { debug_write(dir.as_bytes()) };
+                unsafe { debug_write(b"\r\n") };
+            }
+            Some(Err(_)) => {
+                unsafe { debug_write(b"SYSTEMES: error checking directory: ") };
+                unsafe { debug_write(dir.as_bytes()) };
+                unsafe { debug_write(b"\r\n") };
+            }
+            None => {
+                // No filesystem mounted
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Create and launch the initial userspace shell.
 fn launch_initial_userspace(
     _ctx: &mut BootContext,
@@ -447,19 +486,49 @@ fn launch_initial_userspace(
     kernel_root: u64,
     _page_table_root: u64,
 ) -> Result<(), &'static str> {
-    // Read shell from VFS if available, otherwise use embedded
-    let (shell_data, loaded_from_vfs) = match rootfs::read_file("/shell") {
-        Some(data) => (data, true),
-        None => (SHELL_ELF.to_vec(), false),
-    };
-
-    if loaded_from_vfs {
-        unsafe { debug_write(b"SYSTEMES: shell loaded from VFS (/shell)\r\n") };
-    } else if rootfs::is_mounted() {
-        unsafe { debug_write(b"SYSTEMES: /shell not found on VFS; embedded shell\r\n") };
-    } else {
-        unsafe { debug_write(b"SYSTEMES: no virtio-blk disk; embedded shell\r\n") };
+    // Verify root filesystem is mounted
+    if !rootfs::is_mounted() {
+        unsafe { debug_write(b"SYSTEMES: WARNING: no root filesystem mounted; using embedded shell\r\n") };
     }
+
+    // Try to discover system directories
+    let _ = verify_system_directories();
+
+    // Try multiple shell paths in order of preference
+    let shell_paths = [
+        "/bin/shell",
+        "/system/shell",
+        "/shell",
+    ];
+    let mut shell_data = None;
+    let mut _loaded_from_vfs = false;
+    let mut loaded_path = "";
+
+    for path in shell_paths {
+        if let Some(data) = rootfs::read_file(path) {
+            shell_data = Some(data);
+            _loaded_from_vfs = true;
+            loaded_path = path;
+            break;
+        }
+    }
+
+    let shell_data = match shell_data {
+        Some(data) => {
+            unsafe { debug_write(b"SYSTEMES: shell loaded from VFS (") };
+            unsafe { debug_write(loaded_path.as_bytes()) };
+            unsafe { debug_write(b")\r\n") };
+            data
+        }
+        None => {
+            if rootfs::is_mounted() {
+                unsafe { debug_write(b"SYSTEMES: shell not found on VFS; embedded shell\r\n") };
+            } else {
+                unsafe { debug_write(b"SYSTEMES: no virtio-blk disk; embedded shell\r\n") };
+            }
+            SHELL_ELF.to_vec()
+        }
+    };
 
     // Create address space for shell
     let mut shell_space = unsafe { AddressSpace::create(allocator, kernel_root) }
