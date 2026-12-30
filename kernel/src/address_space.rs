@@ -486,7 +486,7 @@ impl AddressSpace {
                 };
                 let pte = unsafe { pt.add(pt_index) };
                 unsafe { pte.write(0) };
-                Self::invlpg(vaddr);
+                unsafe { Self::invlpg(vaddr); }
                 let _ = allocator.free_frame(frame);
                 vaddr = vaddr
                     .checked_add(PAGE_SIZE)
@@ -592,7 +592,7 @@ impl AddressSpace {
             // SAFETY: `pt` is the leaf table for `vaddr` and the PTE is present.
             let pte = unsafe { pt.add(pt_index) as *mut u64 };
             unsafe { pte.write(0) };
-            Self::invlpg(vaddr);
+            unsafe { Self::invlpg(vaddr); }
             let _ = allocator.free_frame(frame);
         }
         self.mappings = kept;

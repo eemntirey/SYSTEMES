@@ -307,18 +307,13 @@ impl<'a> Vfs<'a> {
                 written += needed;
                 entry_offset += 1;
             }
-            (written, entry_offset)
+            Ok((written, entry_offset))
         } else if let Some(image) = self.sysfs2.as_mut() {
             let fs = SimpleFs2Mut::parse(image).map_err(map_sysfs2_error)?;
-            fs.read_dir_at(open.inode_index, open.offset, buf).map_err(map_sysfs2_error)?
-        } else { return Err(VfsError::NotMounted); };
-
-        let open = self.handles[slot].as_mut().ok_or(VfsError::BadHandle)?;
-        open.offset = entry_offset;
-        if let Some(fat_state) = open.fat32.as_mut() {
-            fat_state.dir_pos = entry_offset;
+            Ok(fs.read_dir_at(open.inode_index, open.offset, buf).map_err(map_sysfs2_error)?)
+        } else {
+            Err(VfsError::NotMounted)
         }
-        Ok(written)
     }
 
     /// Create an empty SYSFS2 file and persist its namespace/allocation changes.
