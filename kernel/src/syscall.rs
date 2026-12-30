@@ -616,6 +616,7 @@ pub(crate) extern "C" fn systemes_syscall_dispatch(frame: *mut SyscallFrame) -> 
                         if unsafe { crate::serial::write_byte(byte) }.is_err() {
                             return if written == 0 { ERROR_IO } else { written };
                         }
+                        crate::framebuffer_console::console_write_byte(byte);
                         written += 1;
                     }
                     #[cfg(feature = "qemu-user-shell-test")]

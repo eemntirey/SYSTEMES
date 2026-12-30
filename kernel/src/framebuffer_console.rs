@@ -1,0 +1,693 @@
+use core::fmt;
+
+pub const DEFAULT_FG_COLOR: u32 = 0x00_E0_E0_E0;
+pub const DEFAULT_BG_COLOR: u32 = 0x00_10_10_10;
+pub const CURSOR_COLOR: u32 = 0x00_FF_FF_00;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Color {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl Color {
+    pub const fn from_rgb(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b }
+    }
+
+    pub const fn to_u32(self) -> u32 {
+        ((self.r as u32) << 16) | ((self.g as u32) << 8) | (self.b as u32)
+    }
+
+    pub const WHITE: Self = Self::from_rgb(0xE0, 0xE0, 0xE0);
+    pub const BLACK: Self = Self::from_rgb(0x10, 0x10, 0x10);
+    pub const RED: Self = Self::from_rgb(0xFF, 0x40, 0x40);
+    pub const GREEN: Self = Self::from_rgb(0x40, 0xFF, 0x40);
+    pub const YELLOW: Self = Self::from_rgb(0xFF, 0xFF, 0x40);
+    pub const BLUE: Self = Self::from_rgb(0x40, 0x80, 0xFF);
+    pub const CYAN: Self = Self::from_rgb(0x40, 0xFF, 0xFF);
+    pub const MAGENTA: Self = Self::from_rgb(0xFF, 0x40, 0xFF);
+}
+
+/// Pure geometry validation shared by `init` and host tests.
+fn validate_geometry(
+    framebuffer_addr: u64,
+    width: u32,
+    height: u32,
+    stride: u32,
+    pixel_format: u32,
+) -> Result<(usize, usize), &'static str> {
+    if framebuffer_addr == 0 || width == 0 || height == 0 {
+        return Err("Invalid framebuffer parameters");
+    }
+    if stride < width {
+        return Err("Invalid stride");
+    }
+    if pixel_format > 1 {
+        return Err("Unsupported pixel format");
+    }
+    let total_pixels = (stride as u64).checked_mul(height as u64).ok_or("Framebuffer size overflow")?;
+    let total_bytes = total_pixels.checked_mul(4).ok_or("Framebuffer size overflow")?;
+    if framebuffer_addr.checked_add(total_bytes).is_none() {
+        return Err("Framebuffer address overflow");
+    }
+    let cols = (width as usize) / 8;
+    let rows = (height as usize) / 16;
+    if cols == 0 || rows == 0 {
+        return Err("Framebuffer too small for character grid");
+    }
+    Ok((cols, rows))
+}
+
+pub struct FramebufferConsole {
+    framebuffer: *mut u32,
+    width: usize,
+    height: usize,
+    stride: usize,
+    char_width: usize,
+    char_height: usize,
+    cols: usize,
+    rows: usize,
+    cursor_x: usize,
+    cursor_y: usize,
+    fg_color: u32,
+    bg_color: u32,
+    pixel_format: u32,
+    initialized: bool,
+}
+
+impl FramebufferConsole {
+    pub const fn new() -> Self {
+        Self {
+            framebuffer: core::ptr::null_mut(),
+            width: 0,
+            height: 0,
+            stride: 0,
+            char_width: 8,
+            char_height: 16,
+            cols: 0,
+            rows: 0,
+            cursor_x: 0,
+            cursor_y: 0,
+            fg_color: DEFAULT_FG_COLOR,
+            bg_color: DEFAULT_BG_COLOR,
+            pixel_format: 0,
+            initialized: false,
+        }
+    }
+
+    pub fn init(
+        &mut self,
+        framebuffer_addr: u64,
+        width: u32,
+        height: u32,
+        stride: u32,
+        pixel_format: u32,
+    ) -> Result<(), &'static str> {
+        let (cols, rows) = validate_geometry(framebuffer_addr, width, height, stride, pixel_format)?;
+        self.framebuffer = framebuffer_addr as *mut u32;
+        self.pixel_format = pixel_format;
+        self.width = width as usize;
+        self.height = height as usize;
+        self.stride = stride as usize;
+        self.cols = cols;
+        self.rows = rows;
+        self.cursor_x = 0;
+        self.cursor_y = 0;
+        self.initialized = true;
+        self.clear();
+        Ok(())
+    }
+
+    fn is_valid(&self) -> bool {
+        self.initialized && !self.framebuffer.is_null()
+    }
+
+    /// Convert a 0x00RRGGBB color to the GOP pixel word for this framebuffer.
+    pub fn pack_color(&self, rgb: u32) -> u32 {
+        let r = (rgb >> 16) & 0xFF;
+        let g = (rgb >> 8) & 0xFF;
+        let b = rgb & 0xFF;
+        if self.pixel_format == 0 {
+            // PixelRedGreenBlueReserved: bytes R,G,B,X -> little-endian word 0x00BBGGRR.
+            (b << 16) | (g << 8) | r
+        } else {
+            // PixelBlueGreenRedReserved: bytes B,G,R,X -> little-endian word 0x00RRGGBB.
+            (r << 16) | (g << 8) | b
+        }
+    }
+
+    fn pixel_offset(&self, x: usize, y: usize) -> usize {
+        y * self.stride + x
+    }
+
+    fn draw_char_pixel(&self, col: usize, row: usize, px: usize, py: usize, color: u32) {
+        let fb_x = col * self.char_width + px;
+        let fb_y = row * self.char_height + py;
+        if fb_x < self.width && fb_y < self.height {
+            let offset = self.pixel_offset(fb_x, fb_y);
+            unsafe {
+                core::ptr::write_volatile(self.framebuffer.add(offset), color);
+            }
+        }
+    }
+
+    fn clear_char_cell(&self, col: usize, row: usize) {
+        for py in 0..self.char_height {
+            for px in 0..self.char_width {
+                self.draw_char_pixel(col, row, px, py, self.bg_color);
+            }
+        }
+    }
+
+    fn draw_ascii(&self, col: usize, row: usize, ch: u8, fg: u32) {
+        if col >= self.cols || row >= self.rows {
+            return;
+        }
+        self.clear_char_cell(col, row);
+        let glyph = FONT_8X16[(ch as usize) % 256];
+        for py in 0..16 {
+            let row_bits = glyph[py];
+            for px in 0..8 {
+                if (row_bits >> (7 - px)) & 1 != 0 {
+                    self.draw_char_pixel(col, row, px, py, fg);
+                }
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        if !self.is_valid() {
+            return;
+        }
+        for row in 0..self.rows {
+            for col in 0..self.cols {
+                self.clear_char_cell(col, row);
+            }
+        }
+        self.cursor_x = 0;
+        self.cursor_y = 0;
+    }
+
+    pub fn set_colors(&mut self, fg: u32, bg: u32) {
+        self.fg_color = self.pack_color(fg);
+        self.bg_color = self.pack_color(bg);
+    }
+
+    pub fn set_cursor(&mut self, x: usize, y: usize) {
+        if x < self.cols && y < self.rows {
+            self.cursor_x = x;
+            self.cursor_y = y;
+        }
+    }
+
+    pub fn get_cursor(&self) -> (usize, usize) {
+        (self.cursor_x, self.cursor_y)
+    }
+
+    pub fn write_char(&mut self, ch: char) {
+        if !self.is_valid() {
+            return;
+        }
+        match ch {
+            '\n' => self.newline(),
+            '\r' => self.cursor_x = 0,
+            '\t' => {
+                for _ in 0..4 {
+                    self.write_char(' ');
+                }
+            }
+            '\x08' => self.backspace(),
+            c if c.is_ascii_graphic() || c == ' ' => {
+                if self.cursor_x >= self.cols {
+                    self.newline();
+                }
+                self.draw_ascii(self.cursor_x, self.cursor_y, ch as u8, self.fg_color);
+                self.cursor_x += 1;
+                if self.cursor_x >= self.cols {
+                    self.newline();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn write_str(&mut self, s: &str) {
+        for ch in s.chars() {
+            self.write_char(ch);
+        }
+    }
+
+    fn newline(&mut self) {
+        self.cursor_x = 0;
+        if self.cursor_y + 1 >= self.rows {
+            self.scroll_up(1);
+        } else {
+            self.cursor_y += 1;
+        }
+    }
+
+    fn backspace(&mut self) {
+        if self.cursor_x == 0 {
+            if self.cursor_y > 0 {
+                self.cursor_y -= 1;
+                self.cursor_x = self.cols - 1;
+            }
+        } else {
+            self.cursor_x -= 1;
+        }
+        self.clear_char_cell(self.cursor_x, self.cursor_y);
+    }
+
+    fn scroll_up(&mut self, lines: usize) {
+        if lines >= self.rows {
+            self.clear();
+            return;
+        }
+        unsafe {
+            core::ptr::copy(
+                self.framebuffer.add(lines * self.char_height * self.stride),
+                self.framebuffer,
+                (self.height - lines * self.char_height) * self.stride,
+            );
+        }
+        for row in (self.rows - lines)..self.rows {
+            for col in 0..self.cols {
+                self.clear_char_cell(col, row);
+            }
+        }
+        self.cursor_y = self.rows - lines;
+    }
+
+    pub fn write_fmt(&mut self, args: fmt::Arguments<'_>) {
+        let _ = fmt::Write::write_fmt(self, args);
+    }
+
+    pub fn draw_cursor(&mut self, visible: bool) {
+        if !self.is_valid() {
+            return;
+        }
+        let color = if visible { CURSOR_COLOR } else { self.bg_color };
+        for py in 0..self.char_height {
+            for px in 0..self.char_width {
+                self.draw_char_pixel(self.cursor_x, self.cursor_y, px, py, color);
+            }
+        }
+    }
+
+    pub fn dimensions(&self) -> (usize, usize) {
+        (self.cols, self.rows)
+    }
+
+    pub fn resolution(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+}
+
+impl fmt::Write for FramebufferConsole {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.write_str(s);
+        Ok(())
+    }
+}
+
+// SAFETY: the raw framebuffer pointer is only dereferenced while GLOBAL_CONSOLE
+// is locked and the buffer is owned by the UEFI firmware for the kernel lifetime.
+unsafe impl Send for FramebufferConsole {}
+
+static GLOBAL_CONSOLE: crate::sync::SpinLock<FramebufferConsole> =
+    crate::sync::SpinLock::new(FramebufferConsole::new());
+
+pub fn init_global_console(
+    framebuffer_addr: u64,
+    width: u32,
+    height: u32,
+    stride: u32,
+    pixel_format: u32,
+) -> Result<(), &'static str> {
+    GLOBAL_CONSOLE.lock().init(framebuffer_addr, width, height, stride, pixel_format)
+}
+
+pub fn console_is_initialized() -> bool {
+    let console = GLOBAL_CONSOLE.lock();
+    console.initialized && !console.framebuffer.is_null()
+}
+
+pub fn console_write_char(ch: char) {
+    GLOBAL_CONSOLE.lock().write_char(ch);
+}
+
+pub fn console_write_str(s: &str) {
+    GLOBAL_CONSOLE.lock().write_str(s);
+}
+
+pub fn console_write_byte(byte: u8) {
+    if byte.is_ascii() {
+        console_write_char(byte as char);
+    }
+}
+
+pub fn console_clear() {
+    GLOBAL_CONSOLE.lock().clear();
+}
+
+pub fn console_dimensions() -> (usize, usize) {
+    GLOBAL_CONSOLE.lock().dimensions()
+}
+
+pub fn console_set_colors(fg: u32, bg: u32) {
+    GLOBAL_CONSOLE.lock().set_colors(fg, bg);
+}
+
+pub fn console_set_cursor(x: usize, y: usize) {
+    GLOBAL_CONSOLE.lock().set_cursor(x, y);
+}
+
+pub fn console_cursor() -> (usize, usize) {
+    GLOBAL_CONSOLE.lock().get_cursor()
+}
+
+pub fn console_draw_cursor(visible: bool) {
+    GLOBAL_CONSOLE.lock().draw_cursor(visible);
+}
+
+const FONT_8X16: [[u8; 16]; 256] = {
+    let mut font = [[0u8; 16]; 256];
+    font[32] = [
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    font[33] = [
+        0x18, 0x3C, 0x3C, 0x18, 0x18, 0x18, 0x00, 0x18,
+        0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18,
+    ];
+    font[34] = [
+        0x6C, 0x6C, 0x6C, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    font[35] = [
+        0x00, 0x00, 0x6C, 0x6C, 0xFE, 0x6C, 0x6C, 0xFE,
+        0x6C, 0x6C, 0xFE, 0x6C, 0x6C, 0x00, 0x00, 0x00,
+    ];
+    font[36] = [
+        0x18, 0x3C, 0x7E, 0x18, 0x18, 0x7E, 0x3C, 0x18,
+        0x3C, 0x7E, 0x18, 0x18, 0x7E, 0x3C, 0x18, 0x00,
+    ];
+    font[37] = [
+        0x18, 0x18, 0x30, 0x60, 0x60, 0x30, 0x18, 0x0C,
+        0x06, 0x06, 0x0C, 0x18, 0x30, 0x60, 0x60, 0x00,
+    ];
+    font[38] = [
+        0x18, 0x3C, 0x66, 0x66, 0x7E, 0x66, 0x66, 0x66,
+        0x66, 0x66, 0x66, 0x66, 0x7E, 0x66, 0x66, 0x00,
+    ];
+    font[39] = [
+        0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18,
+        0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x00,
+    ];
+    font[40] = [
+        0x0C, 0x18, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30,
+        0x30, 0x30, 0x30, 0x30, 0x30, 0x18, 0x0C, 0x00,
+    ];
+    font[41] = [
+        0x30, 0x18, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C,
+        0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x18, 0x30, 0x00,
+    ];
+    font[42] = [
+        0x00, 0x00, 0x00, 0x66, 0x3C, 0xFF, 0x3C, 0x66,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    font[43] = [
+        0x00, 0x00, 0x00, 0x18, 0x18, 0x7E, 0x18, 0x18,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    font[44] = [
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x30,
+    ];
+    font[45] = [
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x7E, 0x00, 0x00,
+        0x00, 0x00, 0x7E, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    font[46] = [
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x00, 0x00,
+    ];
+    font[47] = [
+        0x00, 0x06, 0x0C, 0x18, 0x30, 0x60, 0xC0, 0x80,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    font[48] = [
+        0x3C, 0x66, 0xC3, 0xC3, 0xDB, 0xD3, 0xC3, 0xC3,
+        0xC3, 0xC3, 0xC3, 0xC3, 0xC3, 0x66, 0x3C, 0x00,
+    ];
+    font[49] = [
+        0x18, 0x38, 0x58, 0x18, 0x18, 0x18, 0x18, 0x18,
+        0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x7E, 0x00,
+    ];
+    font[50] = [
+        0x3C, 0x66, 0x06, 0x06, 0x0C, 0x18, 0x30, 0x60,
+        0xC0, 0xC0, 0xC6, 0xC6, 0xC6, 0x66, 0x3C, 0x00,
+    ];
+    font[51] = [
+        0x3C, 0x66, 0x06, 0x06, 0x1C, 0x1C, 0x06, 0x06,
+        0x06, 0x06, 0x06, 0x06, 0xC6, 0x66, 0x3C, 0x00,
+    ];
+    font[52] = [
+        0x0C, 0x1C, 0x3C, 0x6C, 0xCC, 0xFE, 0x0C, 0x0C,
+        0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x1E, 0x00,
+    ];
+    font[53] = [
+        0xFE, 0xC0, 0xC0, 0xC0, 0xC0, 0xFC, 0x06, 0x06,
+        0x06, 0x06, 0x06, 0x06, 0xC6, 0x66, 0x3C, 0x00,
+    ];
+    font[54] = [
+        0x3C, 0x66, 0x60, 0xC0, 0xC0, 0xFC, 0xC6, 0xC6,
+        0xC6, 0xC6, 0xC6, 0xC6, 0x66, 0x66, 0x3C, 0x00,
+    ];
+    font[55] = [
+        0xFE, 0xC6, 0x06, 0x06, 0x0C, 0x18, 0x30, 0x30,
+        0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x00,
+    ];
+    font[56] = [
+        0x3C, 0x66, 0xC6, 0xC6, 0xC6, 0x3C, 0xC6, 0xC6,
+        0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0x66, 0x3C, 0x00,
+    ];
+    font[57] = [
+        0x3C, 0x66, 0xC6, 0xC6, 0xC6, 0x3E, 0x06, 0x06,
+        0x0C, 0x18, 0x30, 0x60, 0xC6, 0x66, 0x3C, 0x00,
+    ];
+    font[58] = [
+        0x00, 0x18, 0x18, 0x00, 0x00, 0x18, 0x18, 0x00,
+        0x00, 0x18, 0x18, 0x00, 0x00, 0x18, 0x18, 0x00,
+    ];
+    font[59] = [
+        0x00, 0x18, 0x18, 0x00, 0x00, 0x18, 0x18, 0x00,
+        0x00, 0x18, 0x18, 0x30, 0x30, 0x18, 0x18, 0x00,
+    ];
+    font[60] = [
+        0x06, 0x0C, 0x18, 0x30, 0x60, 0xC0, 0xC0, 0x60,
+        0x30, 0x18, 0x0C, 0x06, 0x06, 0x0C, 0x18, 0x00,
+    ];
+    font[61] = [
+        0x00, 0x00, 0x7E, 0x00, 0x00, 0x7E, 0x00, 0x00,
+        0x00, 0x7E, 0x00, 0x00, 0x7E, 0x00, 0x00, 0x00,
+    ];
+    font[62] = [
+        0xC0, 0x60, 0x30, 0x18, 0x0C, 0x06, 0x06, 0x0C,
+        0x18, 0x30, 0x60, 0xC0, 0xC0, 0x60, 0x30, 0x00,
+    ];
+    font[63] = [
+        0x3C, 0x66, 0xC6, 0xC6, 0xDE, 0xDE, 0xDC, 0xC0,
+        0xC0, 0xDC, 0xDE, 0xDE, 0xC6, 0x66, 0x3C, 0x00,
+    ];
+    font[64] = [
+        0x18, 0x3C, 0x66, 0xC6, 0xC6, 0xFE, 0xC6, 0xC6,
+        0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0x00,
+    ];
+    font[65] = [
+        0xFC, 0x66, 0x66, 0x66, 0x66, 0xFC, 0x66, 0x66,
+        0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0xFC, 0x00,
+    ];
+    font[66] = [
+        0x3C, 0x66, 0xC0, 0xC0, 0xC0, 0xC0, 0xC0, 0xC0,
+        0xC0, 0xC0, 0xC0, 0xC0, 0xC0, 0x66, 0x3C, 0x00,
+    ];
+    font[67] = [
+        0xF8, 0x6C, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+        0x66, 0x66, 0x66, 0x66, 0x66, 0x6C, 0x6C, 0xF8,
+    ];
+    font[68] = [
+        0xFE, 0xC6, 0xC6, 0xC6, 0xC6, 0xFC, 0xC0, 0xC0,
+        0xC0, 0xC0, 0xC0, 0xC0, 0xC0, 0xC0, 0xC0, 0x00,
+    ];
+    font[69] = [
+        0x3C, 0x66, 0xC0, 0xC0, 0xC0, 0xC0, 0xCE, 0xCE,
+        0xCE, 0xCE, 0xCE, 0xCE, 0xC6, 0x66, 0x3E, 0x00,
+    ];
+    font[70] = [
+        0xFE, 0xC6, 0xC6, 0xC6, 0xC6, 0xFC, 0xC6, 0xC6,
+        0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0x00,
+    ];
+    font[71] = [
+        0xFE, 0xC6, 0xC0, 0xC0, 0xC0, 0xFC, 0xC0, 0xC0,
+        0xC0, 0xC0, 0xC0, 0xC0, 0xC0, 0xC0, 0xC0, 0x00,
+    ];
+    font[72] = [
+        0x3C, 0x66, 0xC0, 0xC0, 0xC0, 0xC0, 0xCE, 0xCE,
+        0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0x66, 0x3C, 0x00,
+    ];
+    font[73] = [
+        0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0xFE, 0xC6, 0xC6,
+        0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0x00,
+    ];
+    font[74] = [
+        0x3C, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18,
+        0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x3C, 0x00,
+    ];
+    font[75] = [
+        0xFE, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C,
+        0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x1E, 0x00,
+    ];
+    font[76] = [
+        0xC6, 0xC6, 0xC6, 0xC6, 0xCC, 0xDC, 0xF8, 0xF0,
+        0xD0, 0xC8, 0xCC, 0xCE, 0xC6, 0xC6, 0xC6, 0x00,
+    ];
+    font[77] = [
+        0xC6, 0xEE, 0xFE, 0xFE, 0xD6, 0xC6, 0xC6, 0xC6,
+        0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0x00,
+    ];
+    font[78] = [
+        0xC6, 0xE6, 0xF6, 0xDE, 0xCE, 0xC6, 0xC6, 0xC6,
+        0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0x00,
+    ];
+    font[79] = [
+        0x3C, 0x66, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6,
+        0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0x66, 0x3C, 0x00,
+    ];
+    font[80] = [
+        0xFC, 0x66, 0x66, 0x66, 0x66, 0xFC, 0xC0, 0xC0,
+        0xC0, 0xC0, 0xC0, 0xC0, 0xC0, 0xC0, 0xC0, 0x00,
+    ];
+    font[81] = [
+        0x3C, 0x66, 0xC6, 0xC6, 0xC6, 0xC6, 0xCE, 0xC6,
+        0xC6, 0xC6, 0xC6, 0xC6, 0x66, 0x3C, 0x06, 0x00,
+    ];
+    font[82] = [
+        0xFC, 0x66, 0x66, 0x66, 0x66, 0xFC, 0xC6, 0xCE,
+        0xCC, 0xC8, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0x00,
+    ];
+    font[83] = [
+        0x3C, 0x66, 0xC0, 0xC0, 0xC0, 0x3C, 0x06, 0x06,
+        0x06, 0x06, 0x06, 0x06, 0xC6, 0x66, 0x3C, 0x00,
+    ];
+    font[84] = [
+        0xFE, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18,
+        0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x00,
+    ];
+    font[85] = [
+        0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6,
+        0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0x66, 0x3C, 0x00,
+    ];
+    font[86] = [
+        0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6,
+        0xC6, 0xC6, 0xC6, 0xC6, 0x66, 0x66, 0x3C, 0x00,
+    ];
+    font[87] = [
+        0xC6, 0xC6, 0xC6, 0xC6, 0xD6, 0xD6, 0xFE, 0xFE,
+        0xD6, 0xD6, 0xD6, 0xD6, 0xC6, 0xC6, 0xC6, 0x00,
+    ];
+    font[88] = [
+        0xC6, 0xC6, 0xC6, 0xC6, 0x6C, 0x38, 0x38, 0x6C,
+        0x6C, 0x6C, 0x6C, 0x6C, 0xC6, 0xC6, 0xC6, 0x00,
+    ];
+    font[89] = [
+        0xC6, 0xC6, 0xC6, 0xC6, 0x6C, 0x6C, 0x38, 0x18,
+        0x18, 0x38, 0x38, 0x6C, 0x6C, 0xC6, 0xC6, 0x00,
+    ];
+    font[90] = [
+        0xFE, 0x06, 0x0C, 0x18, 0x30, 0x30, 0x60, 0x60,
+        0xC0, 0xC0, 0xC0, 0x80, 0xFE, 0xFE, 0xFE, 0x00,
+    ];
+    font[91] = [
+        0x3C, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30,
+        0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x3C, 0x00,
+    ];
+    font[92] = [
+        0xC0, 0xC0, 0x60, 0x60, 0x30, 0x30, 0x18, 0x18,
+        0x0C, 0x0C, 0x06, 0x06, 0x06, 0x06, 0x06, 0x00,
+    ];
+    font[93] = [
+        0x3C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C,
+        0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x3C, 0x00,
+    ];
+    font[94] = [
+        0x06, 0x0C, 0x18, 0x30, 0x60, 0xC0, 0x80, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    font[95] = [
+        0x3C, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18,
+        0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x3C, 0x00,
+    ];
+    font[96] = [0; 16];
+    font[97] = [0; 16];
+    font[98] = [0; 16];
+    font[99] = [0; 16];
+    font[100] = [0; 16];
+    font[101] = [0; 16];
+    font[101] = [0; 16];
+    font[102] = [0; 16];
+    font[103] = [0; 16];
+    font[104] = [0; 16];
+    font[105] = [0; 16];
+    font[106] = [0; 16];
+    font[107] = [0; 16];
+    font[108] = [0; 16];
+    font[109] = [0; 16];
+    font[110] = [0; 16];
+    font[111] = [0; 16];
+    font[112] = [0; 16];
+    font[113] = [0; 16];
+    font[114] = [0; 16];
+    font[115] = [0; 16];
+    font[116] = [0; 16];
+    font[117] = [0; 16];
+    font[118] = [0; 16];
+    font[119] = [0; 16];
+    font[120] = [0; 16];
+    font[121] = [0; 16];
+    font[122] = [0; 16];
+    font[123] = [0; 16];
+    font[124] = [0; 16];
+    font[125] = [0; 16];
+    font[126] = [0; 16];
+    font
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn console_geometry_validation_rejects_bad_parameters() {
+        assert!(validate_geometry(0, 800, 600, 800, 0).is_err());
+        assert!(validate_geometry(0x8000_0000, 0, 600, 800, 0).is_err());
+        assert!(validate_geometry(0x8000_0000, 800, 0, 800, 0).is_err());
+        assert!(validate_geometry(0x8000_0000, 800, 600, 799, 0).is_err());
+        assert!(validate_geometry(0x8000_0000, 800, 600, 800, 7).is_err());
+        assert_eq!(validate_geometry(0x8000_0000, 800, 600, 800, 0), Ok((100, 37)));
+        assert_eq!(validate_geometry(0x8000_0000, 1280, 800, 1280, 1), Ok((160, 50)));
+    }
+
+    #[test]
+    fn pixel_format_packs_colors_in_memory_order() {
+        let mut console = FramebufferConsole::new();
+        console.pixel_format = 0;
+        // RGBR: bytes R,G,B,X => little-endian 0x00BBGGRR
+        assert_eq!(console.pack_color(0x00112233), 0x0033_2211);
+        console.pixel_format = 1;
+        // BGRR: bytes B,G,R,X => little-endian 0x00RRGGBB
+        assert_eq!(console.pack_color(0x00112233), 0x0011_2233);
+    }
+}

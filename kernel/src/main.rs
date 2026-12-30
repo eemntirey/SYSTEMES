@@ -5,7 +5,7 @@ extern crate alloc;
 
 use core::arch::asm;
 use core::panic::PanicInfo;
-use systemes_kernel::{address_space::{AddressSpace, UserPagePermissions, USER_BASE}, console::{debug_write, encode_decimal}, elf_loader::load_elf, memory::PhysicalFrameAllocator, paging::{MemoryRegion, PagePermissions, IDENTITY_MAP_BYTES}, rootfs::{self, RootFsError}, serial, shell_elf::SHELL_ELF, BootInfo, BOOT_INFO_MAGIC, BOOT_INFO_VERSION};
+use systemes_kernel::{address_space::{AddressSpace, UserPagePermissions, USER_BASE}, console::{debug_write, encode_decimal}, elf_loader::load_elf, framebuffer_console, memory::PhysicalFrameAllocator, paging::{MemoryRegion, PagePermissions, IDENTITY_MAP_BYTES}, ps2_keyboard, rootfs::{self, RootFsError}, serial, shell_elf::SHELL_ELF, BootInfo, BOOT_INFO_MAGIC, BOOT_INFO_VERSION};
 
 /// The normal boot (no qemu-* feature) and the dedicated user-shell test both
 /// hand control to the userland shell. Kernel-only test configurations stay in
@@ -732,25 +732,28 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
     }
     unsafe { debug_write(b"SYSTEMES: kernel-owned 4-level identity paging active\r\n") };
     if boot.framebuffer_address != 0 && boot.framebuffer_width > 0 && boot.framebuffer_height > 0 {
-        let pixel = match boot.framebuffer_pixel_format {
-            0 => 0x00_20_C0_70u32, // GOP PixelRedGreenBlueReserved8BitPerColor
-            1 => 0x00_70_C0_20u32, // GOP PixelBlueGreenRedReserved8BitPerColor
-            _ => 0,
-        };
-        if pixel != 0 {
-            let stride = boot.framebuffer_stride as usize;
-            let width = boot.framebuffer_width as usize;
-            let height = boot.framebuffer_height as usize;
-            let framebuffer = boot.framebuffer_address as *mut u32;
-            let bar_height = core::cmp::min(height, 12);
-            for y in 0..bar_height {
-                for x in 0..width {
-                    // SAFETY: The GOP framebuffer dimensions and base are supplied by UEFI.
-                    unsafe { core::ptr::write_volatile(framebuffer.add(y * stride + x), pixel) };
-                }
+        match systemes_kernel::framebuffer_console::init_global_console(
+            boot.framebuffer_address,
+            boot.framebuffer_width,
+            boot.framebuffer_height,
+            boot.framebuffer_stride,
+            boot.framebuffer_pixel_format,
+        ) {
+            Ok(()) => {
+                unsafe { debug_write(b"SYSTEMES: GOP framebuffer console initialized\r\n") };
             }
-            unsafe { debug_write(b"SYSTEMES: GOP framebuffer initialized\r\n") };
+            Err(e) => {
+                unsafe { debug_write(b"SYSTEMES: GOP framebuffer console init failed: ") };
+                unsafe { debug_write(e.as_bytes()) };
+                unsafe { debug_write(b"\r\n") };
+            }
         }
+    }
+
+    if let Err(e) = systemes_kernel::ps2_keyboard::init_keyboard() {
+        unsafe { debug_write(b"SYSTEMES: PS/2 keyboard init failed: ") };
+        unsafe { debug_write(e.as_bytes()) };
+        unsafe { debug_write(b"\r\n") };
     }
 
     let mut discovered_madt: Option<systemes_kernel::acpi::MadtInfo> = None;
@@ -1183,7 +1186,7 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
     if apic_timer_ready {
         if systemes_kernel::scheduler::initialize_cpu(bsp_cpu_index, &[]).is_ok() {
             systemes_kernel::scheduler::enable_preemption();
-            unsafe { debug_write(b"SYSTEMES: BSP scheduler initialized\r\n"); }
+            unsafe { debug_write(b"SYSTEMES: BSP scheduler initialized with shell task\r\n"); }
         } else {
             unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: BSP scheduler initialization failed\r\n"); }
             halt();
@@ -1482,6 +1485,25 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
         halt();
     }
 
+    #[cfg(not(feature = "qemu-user-shell-test"))]
+    {
+        unsafe { debug_write(b"SYSTEMES: starting interactive shell\r\n"); }
+        let mut shell_ctx = systemes_kernel::userland::shell::ShellContext {
+            allocator: &mut frame_allocator,
+            kernel_root: page_table_root,
+            boot_free_pages: initial_free_pages,
+        };
+        unsafe { asm!("sti", options(nomem, nostack)); }
+        systemes_kernel::userland::shell::run_shell(&mut shell_ctx);
+        unsafe { debug_write(b"SYSTEMES: interactive shell exited\r\n"); }
+        loop {
+            // SAFETY: The interactive shell returned; idle with interrupts enabled.
+            unsafe { asm!("sti; hlt", options(nomem, nostack)); }
+        }
+    }
+
+    #[cfg(feature = "qemu-user-shell-test")]
+    {
     // T11/T12: load and launch the userland shell (ELF64), which uses
     // SYS_WRITE (prompt/echo) and SYS_READ (console input) via the serial UART.
     // The ELF is loaded from the VFS (`/shell`) when a virtio-blk disk is
@@ -1647,6 +1669,7 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
     loop {
         // SAFETY: The user process has exited and the kernel can idle with interrupts enabled.
         unsafe { asm!("sti; hlt", options(nomem, nostack)); }
+    }
     }
 }
 

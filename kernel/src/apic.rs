@@ -461,6 +461,21 @@ pub extern "C" fn systemes_apic_timer_dispatch(vector: u64, saved_rsp: usize) ->
             }
             saved_rsp
         }
+            _ => saved_rsp,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn systemes_keyboard_irq_dispatch(vector: u64, saved_rsp: usize) -> usize {
+    match vector {
+        0x21 => {
+            crate::ps2_keyboard::handle_keyboard_irq();
+            let base = LOCAL_APIC_BASE.load(Ordering::Acquire) as *mut u8;
+            if !base.is_null() {
+                unsafe { lapic_write(base, LAPIC_EOI, 0); }
+            }
+            saved_rsp
+        }
         _ => saved_rsp,
     }
 }

@@ -334,6 +334,7 @@ unsafe extern "C" {
     fn systemes_isr31();
     fn systemes_lapic_timer();
     fn systemes_scheduler_yield();
+    fn systemes_keyboard_irq();
     fn systemes_apic_spurious();
     fn systemes_user_exit();
     fn systemes_syscall_entry();
@@ -684,6 +685,12 @@ systemes_lapic_timer:
 systemes_scheduler_yield:
     push 0
     push 65
+    jmp systemes_irq_common
+
+.global systemes_keyboard_irq
+systemes_keyboard_irq:
+    push 0
+    push 33
     jmp systemes_irq_common
 
 .global systemes_tlb_shootdown
@@ -1486,6 +1493,7 @@ pub unsafe fn initialize_cpu(cpu_index: usize) {
 
     // Local APIC timer and spurious vectors are installed above the exception range.
     unsafe {
+        idt.add(0x21).write(IdtEntry::interrupt_gate(systemes_keyboard_irq as *const () as usize as u64, 0));
         idt.add(0x40).write(IdtEntry::interrupt_gate(systemes_lapic_timer as *const () as usize as u64, 0));
         idt.add(0x41).write(IdtEntry::interrupt_gate(systemes_scheduler_yield as *const () as usize as u64, 0));
         idt.add(crate::apic::TLB_SHOOTDOWN_VECTOR as usize)
