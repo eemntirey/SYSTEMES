@@ -479,6 +479,57 @@ fn verify_system_directories() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Create required system directories on the root filesystem if they don't exist.
+fn ensure_system_directories() -> Result<(), &'static str> {
+    if !rootfs::is_mounted() {
+        return Ok(()); // No filesystem, nothing to create
+    }
+
+    let required_dirs = [
+        "/bin",
+        "/system",
+        "/system/config",
+        "/system/logs",
+        "/tmp",
+        "/home",
+        "/dev",
+    ];
+
+    for dir in required_dirs {
+        match rootfs::with_root(|vfs| vfs.open(dir)) {
+            Some(Ok(handle)) => {
+                let _ = rootfs::with_root(|vfs| vfs.close(handle));
+            }
+            Some(Err(crate::vfs::VfsError::NotFound)) => {
+                // Directory doesn't exist, create it
+                match rootfs::create_sysfs2_dir(dir) {
+                    Ok(()) => {
+                        unsafe { debug_write(b"SYSTEMES: created directory: ") };
+                        unsafe { debug_write(dir.as_bytes()) };
+                        unsafe { debug_write(b"\r\n") };
+                    }
+                    Err(_e) => {
+                        unsafe { debug_write(b"SYSTEMES: failed to create directory: ") };
+                        unsafe { debug_write(dir.as_bytes()) };
+                        unsafe { debug_write(b" error: ") };
+                        // VfsError doesn't have message(), use debug representation
+                        unsafe { debug_write(b"VfsError\r\n") };
+                    }
+                }
+            }
+            Some(Err(_)) => {
+                unsafe { debug_write(b"SYSTEMES: error checking directory: ") };
+                unsafe { debug_write(dir.as_bytes()) };
+                unsafe { debug_write(b"\r\n") };
+            }
+            None => {
+                // No filesystem mounted
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Create and launch the initial userspace shell.
 fn launch_initial_userspace(
     _ctx: &mut BootContext,
@@ -493,6 +544,9 @@ fn launch_initial_userspace(
 
     // Try to discover system directories
     let _ = verify_system_directories();
+
+    // Ensure required system directories exist
+    let _ = ensure_system_directories();
 
     // Try multiple shell paths in order of preference
     let shell_paths = [
