@@ -302,13 +302,10 @@ pub fn run(
     }
 
     let free_pages_before = allocator.free_pages();
-    unsafe { debug_write(b"SYSTEMES_TEST: SYSFS2 diagnostic allocate code frame begin\r\n"); }
     let code_frame = allocator.allocate_frame()
         .ok_or(b"SYSTEMES_KERNEL_FAIL: SYSFS2 Ring 3 code frame unavailable\r\n" as &'static [u8])?;
-    unsafe { debug_write(b"SYSTEMES_TEST: SYSFS2 diagnostic allocate code frame done\r\n"); }
     let stack_frame = allocator.allocate_frame()
         .ok_or(b"SYSTEMES_KERNEL_FAIL: SYSFS2 Ring 3 stack frame unavailable\r\n" as &'static [u8])?;
-    unsafe { debug_write(b"SYSTEMES_TEST: SYSFS2 diagnostic allocate stack frame done\r\n"); }
     let page_size = systemes_kernel::memory::PAGE_SIZE;
     if code_frame % page_size != 0 || stack_frame % page_size != 0
         || code_frame >= IDENTITY_MAP_BYTES || stack_frame >= IDENTITY_MAP_BYTES
@@ -330,38 +327,26 @@ pub fn run(
         core::ptr::copy_nonoverlapping(code.as_ptr(), code_frame as *mut u8, code_len);
     }
 
-    unsafe { debug_write(b"SYSTEMES_TEST: SYSFS2 diagnostic address space create begin\r\n"); }
     let mut space = unsafe { AddressSpace::create(allocator, kernel_root) }
         .map_err(|_| b"SYSTEMES_KERNEL_FAIL: SYSFS2 Ring 3 address space creation failed\r\n" as &'static [u8])?;
-    unsafe { debug_write(b"SYSTEMES_TEST: SYSFS2 diagnostic address space create done\r\n"); }
     unsafe {
-        debug_write(b"SYSTEMES_TEST: SYSFS2 diagnostic code map begin\r\n");
         space.map_user_page(allocator, CODE_ADDRESS, code_frame, UserPagePermissions::ReadOnlyExecute)
             .map_err(|_| b"SYSTEMES_KERNEL_FAIL: SYSFS2 Ring 3 code mapping failed\r\n" as &'static [u8])?;
-        debug_write(b"SYSTEMES_TEST: SYSFS2 diagnostic code map done\r\n");
-        debug_write(b"SYSTEMES_TEST: SYSFS2 diagnostic stack map begin\r\n");
         space.map_user_page(allocator, STACK_ADDRESS, stack_frame, UserPagePermissions::ReadWriteNoExecute)
             .map_err(|_| b"SYSTEMES_KERNEL_FAIL: SYSFS2 Ring 3 stack mapping failed\r\n" as &'static [u8])?;
-        debug_write(b"SYSTEMES_TEST: SYSFS2 diagnostic stack map done\r\n");
     }
 
     let user_rsp = STACK_ADDRESS + page_size - 16;
-    unsafe { debug_write(b"SYSTEMES_TEST: SYSFS2 diagnostic process create/reserve begin\r\n"); }
     let (pid, handle) = systemes_kernel::process::create_process_with_task(
         space,
         CODE_ADDRESS,
         user_rsp,
         systemes_kernel::file_descriptors::ProcessFileTable::new(),
     ).map_err(|_| b"SYSTEMES_KERNEL_FAIL: SYSFS2 Ring 3 process creation failed\r\n" as &'static [u8])?;
-    unsafe { debug_write(b"SYSTEMES_TEST: SYSFS2 diagnostic process create/reserve done\r\n"); }
-    unsafe { debug_write(b"SYSTEMES_TEST: SYSFS2 diagnostic task prepare begin\r\n"); }
     let saved_rsp = systemes_kernel::process::prepare_process_thread(pid, handle)
         .map_err(|_| b"SYSTEMES_KERNEL_FAIL: SYSFS2 Ring 3 task preparation failed\r\n" as &'static [u8])?;
-    unsafe { debug_write(b"SYSTEMES_TEST: SYSFS2 diagnostic task prepare done\r\n"); }
-    unsafe { debug_write(b"SYSTEMES_TEST: SYSFS2 diagnostic task publish begin\r\n"); }
     systemes_kernel::process::publish_process_task(pid, saved_rsp)
         .map_err(|_| b"SYSTEMES_KERNEL_FAIL: SYSFS2 Ring 3 task publication failed\r\n" as &'static [u8])?;
-    unsafe { debug_write(b"SYSTEMES_TEST: SYSFS2 diagnostic task publish done\r\n"); }
 
     unsafe { debug_write(b"SYSTEMES_TEST: entering SYSFS2 Ring 3 syscall process\r\n"); }
     unsafe { asm!("sti", options(nomem, nostack)); }
