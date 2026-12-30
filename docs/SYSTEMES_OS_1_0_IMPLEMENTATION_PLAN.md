@@ -1,7 +1,7 @@
 # SYSTEMES OS 1.0 — Plan d'implémentation
 
 Date : 2026-12-30
-Branche de travail : `feat/wp2-2-fat32` (HEAD = `e653d474`)
+Branche de travail : `feat/phase-f-mem-proc` (HEAD = `4d806639` — Phase G complete)
 Base : `main` à `c0399263`
 
 ---
@@ -428,32 +428,32 @@ Fichier : `docs/AUTONOMOUS_CAMPAIGN_STATUS.md` (mis à jour à chaque étape)
 
 ## Travaux terminés:
 - [x] Phase A: Audit complet + plan d'implémentation
-- [ ] Phase B1: Framebuffer console
-- [ ] Phase B2: PS/2 keyboard driver
-- [ ] Phase B3: Terminal line editor
-- [ ] Phase C: Shell utilisateur Rust
-- [ ] Phase D: FAT32 (WP2.2-B/C/D)
-- [x] Phase E: ELF loader + exec + programmes userspace (implémenté : `load_elf_from_path`, syscall `SYS_EXEC=14` replace-in-place préservant le PID, shell `exec`, trois ELF64 userspace)
-- [ ] Phase F: mmap/fork/wait + processus robustes
-- [ ] Phase G: Séquence démarrage cohérente
+- [x] Phase B1: Framebuffer console
+- [x] Phase B2: PS/2 keyboard driver
+- [x] Phase B3: Terminal line editor
+- [x] Phase C: Shell utilisateur Rust
+- [x] Phase D: FAT32 (WP2.2-B/C/D) — read-only, feature-gated
+- [x] Phase E: ELF loader + exec + programmes userspace (implémenté : `load_elf_from_path`, syscall `SYS_EXEC=14` replace-in-place préservant le PID, shell `exec`, cinq ELF64 userspace: hello, sysinfo, fs_test, proc_test, fork_test)
+- [x] Phase F: mmap/fork/wait + processus robustes (AddressSpace, Process, fork/waitpid, proc_test, fork_test)
+- [x] Phase G: Séquence démarrage cohérente (boot.rs pipeline, SubsystemCriticality, userspace bootstrap, error handling)
 - [ ] Phase H: Tests automatisés + CI matrix
 - [ ] Phase I: Performance/stabilité
 - [ ] Phase J: Livraison artefacts
 
 ## Travaux en cours:
-- Framebuffer console (kernel/src/framebuffer_console.rs)
+- (aucun — Phase G terminée)
 
 ## Tests exécutés:
-- (aucun pour Phase B)
+- `cargo test --manifest-path kernel/Cargo.toml --lib` : 237 passed
+- `cargo build --target x86_64-unknown-none` : succès
+- Build UEFI ESP (40 MB) + ISO (63 MB) + SYSFS2 disk (58 KB) : succès
+- 5 userland ELF64 Ring 3 programs built
 
 ## Blocages:
-- Aucun blocage externe identifié
+- QEMU/OVMF non disponible sur cet hôte Windows pour exécution end-to-end. Artefacts prêts.
 
 ## Prochaine action automatique:
-1. Implémenter framebuffer_console.rs
-2. Intégrer dans main.rs (remplacer barre démarrage)
-3. Tests QEMU affichage
-4. PS/2 keyboard driver
+1. Phase H : Tests de régression end-to-end automatisés + CI pipeline
 ```
 
 ---
