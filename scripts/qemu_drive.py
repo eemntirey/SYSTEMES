@@ -32,7 +32,8 @@ def find_firmware() -> tuple[Path, Path]:
 
 def run_qemu(esp: Path, disk: Path | None, commands: list[bytes], boot_delay: float,
              timeout: float, debug_log: Path, firmware: tuple[Path, Path],
-             port: int = 4555) -> tuple[int, bytes]:
+             port: int = 4555, iso: Path | None = None,
+             wait_prompt: bool = False) -> tuple[int, bytes]:
     code, vars_src = firmware
     out_dir = debug_log.parent
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -52,8 +53,9 @@ def run_qemu(esp: Path, disk: Path | None, commands: list[bytes], boot_delay: fl
         "qemu-system-x86_64", "-cpu", "max", "-machine", "q35", "-m", "512M",
         "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={rel(code_local)}",
         "-drive", f"if=pflash,format=raw,unit=1,file={rel(vars_copy)}",
-        "-drive", f"file={rel(esp)},format=raw,if=ide",
-        "-boot", "order=c",
+        *(("-drive", f"file={rel(iso)},media=cdrom,if=ide,readonly=on", "-boot", "order=d")
+          if iso is not None else
+          ("-drive", f"file={rel(esp)},format=raw,if=ide", "-boot", "order=c")),
         "-serial", f"tcp:127.0.0.1:{port},server,nowait", "-monitor", "none",
         "-debugcon", f"file:{rel(debug_log)}", "-global", "isa-debugcon.iobase=0xe9",
         "-display", "none", "-no-reboot", "-no-shutdown",
@@ -95,13 +97,32 @@ def run_qemu(esp: Path, disk: Path | None, commands: list[bytes], boot_delay: fl
 
     thread = threading.Thread(target=reader, daemon=True)
     thread.start()
-    time.sleep(boot_delay)
+    if wait_prompt:
+        deadline = time.time() + 25
+        while time.time() < deadline and proc.poll() is None:
+            if b"systemes>" in b"".join(chunks):
+                break
+            time.sleep(0.1)
+        time.sleep(0.3)
+    else:
+        time.sleep(boot_delay)
     for raw in commands:
         if raw.startswith(b"SLEEP "):
             time.sleep(float(raw.split()[1]))
             continue
+        seen = b"".join(chunks).count(b"systemes>")
         connection.sendall(raw)
-        time.sleep(0.4)
+        if wait_prompt:
+            # Wait for the next shell prompt so serial input is never sent
+            # while a command or a Ring 3 program still owns the console.
+            deadline = time.time() + 10
+            while time.time() < deadline and proc.poll() is None:
+                if b"".join(chunks).count(b"systemes>") > seen:
+                    break
+                time.sleep(0.05)
+            time.sleep(0.1)
+        else:
+            time.sleep(0.4)
     deadline = time.time() + timeout
     while time.time() < deadline and proc.poll() is None:
         time.sleep(0.1)
