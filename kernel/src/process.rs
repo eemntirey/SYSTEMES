@@ -251,6 +251,35 @@ pub fn create_process_with_task(
     }
 }
 
+/// Replace the running image of an existing process with a freshly loaded ELF
+/// address space, preserving the PID and the owning scheduler task.
+///
+/// The caller must switch CR3 to `new_space.root()` *before* calling, so the
+/// old space is no longer active when it is returned for destruction. The
+/// process's entry point, user stack and initial thread metadata are updated to
+/// match the new image.
+pub fn exec_replace_process(
+    pid: u32,
+    new_space: AddressSpace,
+    entry: u64,
+    user_stack: u64,
+) -> Result<AddressSpace, ProcessError> {
+    let mut table = PROCESS_TABLE.lock();
+    let process = table.get_mut(pid).ok_or(ProcessError::NotFound)?;
+    let old_space = core::mem::replace(
+        &mut process.address_space,
+        Some(new_space),
+    )
+    .ok_or(ProcessError::InvalidState)?;
+    process.entry = entry;
+    process.user_stack = user_stack;
+    if let Some(thread) = process.threads.iter_mut().flatten().next() {
+        thread.user_entry = entry;
+        thread.user_stack = user_stack;
+    }
+    Ok(old_space)
+}
+
 /// Associate a new, non-recycled scheduler reservation with an existing process.
 /// The process-table lock is released before the scheduler lock is taken.
 pub fn reserve_process_task(pid: u32) -> Result<Ring3TaskHandle, ProcessError> {

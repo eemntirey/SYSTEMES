@@ -273,6 +273,30 @@ pub fn is_mounted() -> bool {
     with_root(|_| ()).is_some()
 }
 
+/// Test-only helper: install a read-only SYSFS image as the root filesystem so
+/// host unit tests can exercise `rootfs::read_file` and the ELF loader's VFS
+/// path. The image must outlive the test (leaked static).
+#[cfg(test)]
+pub(crate) fn install_test_root(image: &'static [u8]) -> Result<(), RootFsError> {
+    let filesystem = SimpleFs::parse(image).map_err(|_| RootFsError::InvalidImage)?;
+    let mut vfs = Vfs::new();
+    vfs.mount(filesystem).map_err(|_| RootFsError::Mount)?;
+    let mut root = ROOT.lock();
+    if root.is_some() {
+        return Err(RootFsError::Mount);
+    }
+    *root = Some(vfs);
+    Ok(())
+}
+
+/// Test-only helper: remove the test root filesystem so other tests observe an
+/// unmounted state.
+#[cfg(test)]
+pub(crate) fn remove_test_root() {
+    let mut root = ROOT.lock();
+    *root = None;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -3,10 +3,18 @@
 use core::arch::asm;
 
 use crate::{
-    address_space::{is_user_address, user_range_is_mapped},
+    address_space::{
+        AddressSpace, is_user_address, read_cr3, user_range_is_mapped, write_cr3,
+        UserPagePermissions, USER_BASE,
+    },
     console::debug_write,
-    uaccess::is_user_range,
+    elf_loader::ElfImage,
     file_descriptors::{FileTableError, ProcessFileTable},
+    memory::{PAGE_SIZE, with_frame_allocator},
+    paging::IDENTITY_MAP_BYTES,
+    process::{exec_replace_process, pin_current_ring3_process},
+    rootfs,
+    uaccess::is_user_range,
     vfs::VfsError,
 };
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -25,6 +33,7 @@ pub const SYS_MKDIR: u64 = 10;
 pub const SYS_UNLINK: u64 = 11;
 pub const SYS_RMDIR: u64 = 12;
 pub const SYS_TRUNCATE: u64 = 13;
+pub const SYS_EXEC: u64 = 14;
 pub const API_VERSION: u64 = 1;
 pub const ERROR_NO_SYS: u64 = (-38i64) as u64;
 pub const ERROR_BAD_FD: u64 = (-9i64) as u64;
@@ -41,6 +50,7 @@ pub const ERROR_BUFFER_TOO_SMALL: u64 = (-75i64) as u64;
 pub const ERROR_ALREADY_EXISTS: u64 = (-17i64) as u64;
 pub const ERROR_DIRECTORY_NOT_EMPTY: u64 = (-39i64) as u64;
 pub const ERROR_BUSY: u64 = (-16i64) as u64;
+pub const ERROR_NO_MEMORY: u64 = (-12i64) as u64;
 const MAX_OPEN_PATH: usize = 255;
 const FILE_READ_CHUNK: usize = 512;
 pub(crate) const SYS_EXIT_DISPATCHED: u64 = u64::MAX;
@@ -266,6 +276,64 @@ fn truncate_user_file(user_path: u64, path_len: u64, size: u64) -> u64 {
     with_user_mutation_path(user_path, path_len, |path| {
         crate::rootfs::truncate_sysfs2_file(path, size)
     })
+}
+
+/// Replace the current process image with an ELF64 executable loaded from the
+/// VFS. The PID and scheduler task are preserved; only the address space,
+/// entry point and user stack change. On success control never returns to the
+/// caller's old image: the syscall return path resumes at the ELF entry.
+fn exec_user_program(frame: &mut SyscallFrame, user_path: u64, _path_len: u64) -> u64 {
+    let result = with_frame_allocator(|alloc| -> Result<u64, u64> {
+        let (pid, _pin) = pin_current_ring3_process().ok_or(ERROR_BAD_FD)?;
+        let (path_bytes, path_len) = copy_user_c_path(user_path)?;
+        let path = validate_open_path(&path_bytes[..path_len])?;
+        let data = rootfs::read_file(path).ok_or(ERROR_NO_ENTRY)?;
+        let image = ElfImage::parse(&data).map_err(|_| ERROR_INVALID_ARGUMENT)?;
+        let kernel_root = unsafe { read_cr3() };
+        let mut new_space = unsafe { AddressSpace::create(alloc, kernel_root) }
+            .map_err(|_| ERROR_NO_MEMORY)?;
+        let entry = unsafe { image.load_into(&data, alloc, &mut new_space) }
+            .map_err(|_| ERROR_NO_MEMORY)?;
+        let stack_page = USER_BASE + 0x1_0000;
+        let stack_frame = alloc.allocate_frame().ok_or(ERROR_NO_MEMORY)?;
+        if stack_frame % PAGE_SIZE != 0
+            || stack_frame
+                .checked_add(PAGE_SIZE)
+                .is_none_or(|end| end > IDENTITY_MAP_BYTES)
+        {
+            return Err(ERROR_NO_MEMORY);
+        }
+        unsafe { core::ptr::write_bytes(stack_frame as *mut u8, 0, PAGE_SIZE as usize) };
+        unsafe {
+            new_space
+                .map_user_page(
+                    alloc,
+                    stack_page,
+                    stack_frame,
+                    UserPagePermissions::ReadWriteNoExecute,
+                )
+                .map_err(|_| ERROR_NO_MEMORY)?;
+        };
+        let stack_top = stack_page + PAGE_SIZE as u64 - 16;
+        let new_root = new_space.root();
+        // SAFETY: PML4 slot 0 is shared with the kernel identity map, so the
+        // kernel and this CPU's GS syscall context remain reachable after the
+        // CR3 switch. The old process space is no longer active.
+        unsafe { write_cr3(new_root) };
+        let old_space =
+            exec_replace_process(pid, new_space, entry, stack_top).map_err(|_| ERROR_INVALID_ARGUMENT)?;
+        // SAFETY: CR3 no longer references the old space, so its frames may be
+        // reclaimed. The current CPU is no longer using it.
+        unsafe { old_space.destroy(alloc).map_err(|_| ERROR_IO)? };
+        // Resume user mode at the new entry point on the new user stack.
+        frame.rcx = entry;
+        crate::interrupts::set_user_rsp(stack_top);
+        Ok(0)
+    });
+    match result {
+        Ok(value) => value,
+        Err(error) => error,
+    }
 }
 
 /// Copy user bytes in bounded chunks and commit each chunk before reporting it written.
@@ -570,6 +638,7 @@ pub(crate) extern "C" fn systemes_syscall_dispatch(frame: *mut SyscallFrame) -> 
         SYS_UNLINK => unlink_user_file(frame.rdi, frame.rsi),
         SYS_RMDIR => remove_user_directory(frame.rdi, frame.rsi),
         SYS_TRUNCATE => truncate_user_file(frame.rdi, frame.rsi, frame.rdx),
+        SYS_EXEC => exec_user_program(frame, frame.rdi, frame.rsi),
         SYS_CLOSE => {
             #[cfg(not(test))]
             unsafe { debug_write(b"SYSTEMES_TRACE: SYS_CLOSE enter\r\n"); }

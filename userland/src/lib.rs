@@ -17,6 +17,7 @@ pub const SYS_MKDIR: u64 = 10;
 pub const SYS_UNLINK: u64 = 11;
 pub const SYS_RMDIR: u64 = 12;
 pub const SYS_TRUNCATE: u64 = 13;
+pub const SYS_EXEC: u64 = 14;
 
 #[inline(always)]
 pub unsafe fn syscall3(number: u64, a1: u64, a2: u64, a3: u64) -> i64 {
@@ -83,6 +84,13 @@ pub fn rmdir(path: &[u8]) -> i64 {
 
 pub fn truncate(path: &[u8], size: u32) -> i64 {
     unsafe { syscall3(SYS_TRUNCATE, path.as_ptr() as u64, path.len() as u64, size as u64) }
+}
+
+/// Replace the current process image with the ELF at `path`. On success this
+/// never returns: the new program starts at its ELF entry point. On failure a
+/// negative errno is returned in `RAX`.
+pub fn exec(path: &[u8]) -> i64 {
+    unsafe { syscall3(SYS_EXEC, path.as_ptr() as u64, path.len() as u64, 0) }
 }
 
 pub fn close(fd: i64) -> i64 {

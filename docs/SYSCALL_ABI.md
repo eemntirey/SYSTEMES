@@ -21,6 +21,7 @@ return. Pointer arguments must refer to mapped user memory.
 | 11 | `SYS_UNLINK` | `RDI`: user pointer to absolute UTF-8 path; `RSI`: path byte length (1–255) | `0` on durable regular-file removal, or negative errno |
 | 12 | `SYS_RMDIR` | `RDI`: user pointer to absolute UTF-8 path; `RSI`: path byte length (1–255) | `0` on durable empty-directory removal, or negative errno |
 | 13 | `SYS_TRUNCATE` | `RDI`: user pointer to absolute UTF-8 path; `RSI`: path byte length (1–255); `RDX`: new size in bytes (`u32`) | `0` on durable size change, or negative errno |
+| 14 | `SYS_EXEC` | `RDI`: user pointer to absolute UTF-8 path; `RSI`: path byte length (1–255) | `0` on success (control does not return to the caller's image); negative errno on failure |
 
 `SYS_UPTIME` reads the same monotonic Local APIC timer counter used by the scheduler; it does not read wall-clock time or dereference user memory. Convert to whole seconds with floor division (`ticks / 100`). The unsigned counter wraps modulo `2^64` after `u64::MAX`; callers comparing samples across wrap-around must use wrapping arithmetic.
 
@@ -59,15 +60,18 @@ kernel tasks. `SYS_UPTIME` is monotonic modulo its unsigned 64-bit wrap-around. 
 
 ## Périmètre non implémenté — ABI v1
 
-L'ABI v1 actuellement implémentée couvre les numéros **0 à 13** du tableau ci-dessus. Les appels suivants ne sont pas implémentés et aucun numéro ne leur est attribué par ce document :
+L'ABI v1 actuellement implémentée couvre les numéros **0 à 14** du tableau ci-dessus. Les appels suivants ne sont pas implémentés et aucun numéro ne leur est attribué par ce document :
 
-- Processus : `fork`, `exec`, `waitpid`.
+- Processus : `fork`, `waitpid`.
 - Mémoire : `mmap`, `munmap`, `brk`.
 - IPC/descripteurs : `pipe`, `dup`, `dup2`, `ioctl`.
 - Temps : `clock_gettime`, `nanosleep` en ABI utilisateur.
 - Répertoires : `chdir`, `getcwd`.
 
-Ne pas utiliser ces noms comme preuve d'un dispatch noyau existant. Toute extension doit fixer les numéros, les registres, les structures, les erreurs et la version de compatibilité avant d'être exposée aux programmes utilisateur.
+### `SYS_EXEC` (numéro 14)
+
+`SYS_EXEC` remplace l'image du processus courant par un ELF64 chargé depuis le VFS. Le PID, la table de descripteurs, la réservation scheduler et l'adresse-space du noyau sont préservés ; seule l'adresse-space utilisateur, le point d'entrée et la pile utilisateur changent. En cas de succès le contrôle ne revient pas à l'image appelante : le chemin de retour `SYSCALL`/`SYSRET` reprend au point d'entrée de l'ELF sur sa nouvelle pile. En cas d'échec (fichier introuvable, ELF mal formé, manque de mémoire, ...), le processus courant continue et un `errno` négatif est retourné dans `RAX`. L'ELF chargé ne doit jamais combiner les permissions d'écriture et d'exécution sur une même page (W^X).
+
 
 ### Descripteurs et isolation par processus
 

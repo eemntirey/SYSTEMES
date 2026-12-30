@@ -1494,9 +1494,11 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
 
     #[cfg(not(feature = "qemu-user-shell-test"))]
     {
+        // Publish the frame allocator so the shell's program-loading path
+        // (SYS_EXEC / `run`) can allocate user frames without a threaded handle.
+        systemes_kernel::memory::install_frame_allocator(frame_allocator);
         unsafe { debug_write(b"SYSTEMES: starting interactive shell\r\n"); }
         let mut shell_ctx = systemes_kernel::userland::shell::ShellContext {
-            allocator: &mut frame_allocator,
             kernel_root: page_table_root,
             boot_free_pages: initial_free_pages,
         };

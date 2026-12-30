@@ -5,10 +5,9 @@
 //! command returns simulated data.
 
 use crate::address_space::{AddressSpace, UserPagePermissions, USER_BASE};
-use crate::elf_loader::load_elf;
+use crate::elf_loader::load_elf_from_path;
 use crate::file_descriptors::ProcessFileTable;
 use crate::framebuffer_console;
-use crate::memory::PhysicalFrameAllocator;
 use crate::process::{self, ProcessState};
 use crate::rootfs;
 use crate::scheduler;
@@ -23,8 +22,7 @@ const PATH_MAX: usize = 256;
 const MAX_ARGS: usize = 16;
 const USER_STACK_OFFSET: u64 = 0x10_0000;
 
-pub struct ShellContext<'a> {
-    pub allocator: &'a mut PhysicalFrameAllocator,
+pub struct ShellContext {
     pub kernel_root: u64,
     pub boot_free_pages: u64,
 }
@@ -257,13 +255,13 @@ fn cmd_uptime(_args: &[&str]) -> Result<(), ShellError> {
     Ok(())
 }
 
-fn cmd_meminfo(args: &[&str], ctx: &ShellContext<'_>) -> Result<(), ShellError> {
+fn cmd_meminfo(args: &[&str], ctx: &ShellContext) -> Result<(), ShellError> {
     if !args.is_empty() {
         return Err(ShellError::InvalidArgument);
     }
     let page = crate::memory::PAGE_SIZE;
     let total = ctx.boot_free_pages;
-    let free = ctx.allocator.free_pages();
+    let free = crate::memory::with_frame_allocator(|alloc| alloc.free_pages());
     let used = total.saturating_sub(free);
     terminal::write_line("Memory (4 KiB frames, usable RAM reported by UEFI):");
     terminal::write_line(&format!("  total: {} frames ({} MiB)", total, total * page / (1024 * 1024)));
@@ -529,10 +527,12 @@ fn cmd_echo(args: &[&str]) -> Result<(), ShellError> {
     Ok(())
 }
 
-fn drain_process_resources(ctx: &mut ShellContext<'_>) -> Result<(), ShellError> {
+fn drain_process_resources(_ctx: &mut ShellContext) -> Result<(), ShellError> {
     let mut reaped = 0usize;
     for _ in 0..64 {
-        match process::drain_reaper(scheduler::current_cpu_index(), &mut *ctx.allocator) {
+        match crate::memory::with_frame_allocator(|alloc| {
+            process::drain_reaper(scheduler::current_cpu_index(), alloc)
+        }) {
             Ok(count) => reaped += count,
             Err(_) => return Err(ShellError::IoError),
         }
@@ -547,7 +547,13 @@ fn drain_process_resources(ctx: &mut ShellContext<'_>) -> Result<(), ShellError>
     Ok(())
 }
 
-fn cmd_run(args: &[&str], ctx: &mut ShellContext<'_>) -> Result<(), ShellError> {
+fn cmd_run(args: &[&str], ctx: &mut ShellContext) -> Result<(), ShellError> {
+    launch_user_program(args, ctx, "[run]")
+}
+
+/// Launch a program from the VFS, wait for it to terminate, then return to the
+/// shell. Used by both the `run` and `exec` shell commands.
+fn launch_user_program(args: &[&str], ctx: &mut ShellContext, tag: &str) -> Result<(), ShellError> {
     if args.len() != 1 {
         return Err(ShellError::InvalidArgument);
     }
@@ -555,59 +561,65 @@ fn cmd_run(args: &[&str], ctx: &mut ShellContext<'_>) -> Result<(), ShellError> 
     if scheduler::current_task_id().is_none() {
         return Err(ShellError::LoadFailed);
     }
-    let data = match rootfs::read_file(&path) {
-        Some(data) => data,
-        None => return Err(ShellError::NotFound),
-    };
-    if data.len() < 64 || data.len() > 1024 * 1024 {
-        return Err(ShellError::LoadFailed);
-    }
     // SAFETY: The kernel root page table is identity-mapped and owned by boot.
-    let mut space = unsafe { AddressSpace::create(&mut *ctx.allocator, ctx.kernel_root) }
-        .map_err(|_| ShellError::OutOfResources)?;
+    let mut space = crate::memory::with_frame_allocator(|alloc| {
+        unsafe { AddressSpace::create(alloc, ctx.kernel_root) }
+    })
+    .map_err(|_| ShellError::OutOfResources)?;
     // SAFETY: The ELF parser validates headers, segment bounds, alignment and W^X.
-    let entry = match unsafe { load_elf(&data, &mut *ctx.allocator, &mut space) } {
+    // The loader reads the program from the VFS and never trusts on-disk data.
+    let entry = match crate::memory::with_frame_allocator(|alloc| {
+        unsafe { load_elf_from_path(&path, alloc, &mut space) }
+    }) {
         Ok(entry) => entry,
         Err(_) => {
             // SAFETY: The fresh address space owns only the pages mapped so far.
-            unsafe {
-                let _ = space.destroy(&mut *ctx.allocator);
-            }
+            crate::memory::with_frame_allocator(|alloc| {
+                let _ = unsafe { space.destroy(alloc) };
+            });
             return Err(ShellError::LoadFailed);
         }
     };
 
     let stack_page = USER_BASE + USER_STACK_OFFSET;
-    let stack_frame = ctx.allocator.allocate_frame().ok_or(ShellError::OutOfResources)?;
+    let stack_frame = crate::memory::with_frame_allocator(|alloc| {
+        alloc.allocate_frame().ok_or(ShellError::OutOfResources)
+    })?;
     if stack_frame % crate::memory::PAGE_SIZE != 0
         || stack_frame
             .checked_add(crate::memory::PAGE_SIZE)
             .is_none_or(|end| end > crate::paging::IDENTITY_MAP_BYTES)
     {
-        let _ = ctx.allocator.free_frame(stack_frame);
-        unsafe {
-            let _ = space.destroy(&mut *ctx.allocator);
-        }
+        crate::memory::with_frame_allocator(|alloc| {
+            let _ = alloc.free_frame(stack_frame);
+        });
+        crate::memory::with_frame_allocator(|alloc| {
+            let _ = unsafe { space.destroy(alloc) };
+        });
         return Err(ShellError::OutOfResources);
     }
     // SAFETY: The frame was just allocated and is identity-mapped.
     unsafe {
         core::ptr::write_bytes(stack_frame as *mut u8, 0, crate::memory::PAGE_SIZE as usize);
     }
-    if unsafe {
-        space.map_user_page(
-            &mut *ctx.allocator,
-            stack_page,
-            stack_frame,
-            UserPagePermissions::ReadWriteNoExecute,
-        )
-    }
-    .is_err()
+    if crate::memory::with_frame_allocator(|alloc| {
+            unsafe {
+                space.map_user_page(
+                    alloc,
+                    stack_page,
+                    stack_frame,
+                    UserPagePermissions::ReadWriteNoExecute,
+                )
+            }
+        })
+        .is_err()
     {
-        let _ = ctx.allocator.free_frame(stack_frame);
-        unsafe {
-            let _ = space.destroy(&mut *ctx.allocator);
-        }
+        crate::memory::with_frame_allocator(|alloc| {
+            let _ = alloc.free_frame(stack_frame);
+        });
+        crate::memory::with_frame_allocator(|alloc| {
+            let _ = unsafe { space.destroy(alloc) };
+        });
         return Err(ShellError::OutOfResources);
     }
     let stack_top = stack_page + crate::memory::PAGE_SIZE - 16;
@@ -623,11 +635,13 @@ fn cmd_run(args: &[&str], ctx: &mut ShellContext<'_>) -> Result<(), ShellError> 
         let _ = process::cancel_process_task(pid);
         ShellError::OutOfResources
     })?;
+    // Print the start message before the new task can be scheduled so the
+    // Ring 3 output never interleaves with the shell announcement.
+    terminal::write_line(&format!("{} started {} (pid {})", tag, path, pid));
     if process::publish_process_task(pid, saved_rsp).is_err() {
         let _ = process::cancel_process_task(pid);
         return Err(ShellError::OutOfResources);
     }
-    terminal::write_line(&format!("[run] started {} (pid {})", path, pid));
     loop {
         match process::process_state(pid) {
             Some(ProcessState::Exited) | Some(ProcessState::Reaping) => break,
@@ -637,8 +651,14 @@ fn cmd_run(args: &[&str], ctx: &mut ShellContext<'_>) -> Result<(), ShellError> 
     }
     let status = process::process_exit_code(pid).unwrap_or(1);
     drain_process_resources(ctx)?;
-    terminal::write_line(&format!("[run] exited with status {}", status));
+    terminal::write_line(&format!("{} exited with status {}", tag, status));
     Ok(())
+}
+
+/// Shell builtin: load and run an ELF program from the disk, then return to the
+/// shell once it terminates. Usage: `exec /bin/hello.elf`
+fn cmd_exec(args: &[&str], ctx: &mut ShellContext) -> Result<(), ShellError> {
+    launch_user_program(args, ctx, "[exec]")
 }
 
 fn cmd_reboot(_args: &[&str]) -> Result<(), ShellError> {
@@ -706,7 +726,7 @@ fn parse_command(line: &str) -> Result<Vec<String>, ShellError> {
 }
 
 /// Run the interactive shell forever, or return when the user types `exit`.
-pub fn run_shell(ctx: &mut ShellContext<'_>) {
+pub fn run_shell(ctx: &mut ShellContext) {
     terminal::set_prompt("systemes> ", TerminalColor::Green);
     terminal::write_line("SYSTEMES OS 1.0 Shell");
     terminal::write_line("Type 'help' for commands");
@@ -759,6 +779,7 @@ pub fn run_shell(ctx: &mut ShellContext<'_>) {
             "truncate" => cmd_truncate(&rest),
             "echo" => cmd_echo(&rest),
             "run" => cmd_run(&rest, ctx),
+            "exec" => cmd_exec(&rest, ctx),
             "reboot" => cmd_reboot(&rest),
             _ => {
                 terminal::write_line(&format!("Unknown command: {}. Type 'help'.", command));

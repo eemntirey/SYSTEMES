@@ -1130,6 +1130,13 @@ pub(crate) fn set_user_exit_status(status: u64) {
     unsafe { (*current_syscall_local()).exit_status.store(status, Ordering::Release) };
 }
 
+/// Set the user stack pointer that `SYSRET` restores on return to Ring 3.
+/// Used by `SYS_EXEC` to resume the new image on its own user stack.
+pub fn set_user_rsp(rsp: u64) {
+    // SAFETY: The current CPU exclusively owns its local syscall context.
+    unsafe { (*current_syscall_local()).user_rsp.store(rsp, Ordering::Release) };
+}
+
 pub(crate) fn user_exit_status() -> u64 {
     // SAFETY: The current CPU exclusively owns its local syscall context.
     unsafe { (*current_syscall_local()).exit_status.load(Ordering::Acquire) }
