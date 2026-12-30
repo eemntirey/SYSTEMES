@@ -60,6 +60,7 @@ pub const ERROR_DIRECTORY_NOT_EMPTY: u64 = (-39i64) as u64;
 pub const ERROR_BUSY: u64 = (-16i64) as u64;
 pub const ERROR_NO_MEMORY: u64 = (-12i64) as u64;
 pub const ERROR_CHILD: u64 = (-10i64) as u64;
+pub const ERROR_RESOURCE: u64 = (-11i64) as u64;
 const MAX_OPEN_PATH: usize = 255;
 const FILE_READ_CHUNK: usize = 512;
 pub(crate) const SYS_EXIT_DISPATCHED: u64 = u64::MAX;
@@ -605,27 +606,23 @@ fn brk_user(addr: u64) -> u64 {
 /// `SYS_FORK`: create a child process as a deep copy of the caller.
 ///
 /// No arguments. Returns the child's PID to the parent and `0` to the child
-/// (the child's initial user context has `RAX == 0`). Returns a negative errno
-/// on failure; the parent keeps running and no partial child is left behind.
+/// (the child resumes at the instruction after this syscall via a kernel
+/// trampoline with `RAX == 0`). Returns a negative errno on failure; the
+/// parent keeps running and no partial child is left behind.
 fn fork_user(frame: &mut SyscallFrame) -> u64 {
     let result = with_frame_allocator(|alloc| -> Result<u64, u64> {
         let (pid, _pin) = pin_current_ring3_process().ok_or(ERROR_BAD_FD)?;
         let kernel_root = unsafe { read_cr3() };
-        let (child_pid, _child_retval) = match unsafe {
-            fork_current(alloc, kernel_root, pid, frame.rcx, frame.user_rsp)
-        } {
-            Ok(pair) => pair,
-            Err(error) => {
-                return Err(match error {
-                    ProcessError::TableFull
-                    | ProcessError::AddressSpace(
-                        AddressSpaceError::OutOfFrames | AddressSpaceError::OutOfMemory,
-                    ) => ERROR_NO_MEMORY,
-                    _ => ERROR_INVALID_ARGUMENT,
-                })
-            }
-        };
-        Ok(child_pid as u64)
+        match unsafe { fork_current(alloc, kernel_root, pid, frame.rcx, frame.user_rsp) } {
+            Ok(child_pid) => Ok(child_pid as u64),
+            Err(error) => Err(match error {
+                ProcessError::TableFull | ProcessError::PidExhausted => ERROR_RESOURCE,
+                ProcessError::AddressSpace(
+                    AddressSpaceError::OutOfFrames | AddressSpaceError::OutOfMemory,
+                ) => ERROR_NO_MEMORY,
+                _ => ERROR_INVALID_ARGUMENT,
+            }),
+        }
     });
     match result {
         Ok(v) => v,
@@ -633,16 +630,22 @@ fn fork_user(frame: &mut SyscallFrame) -> u64 {
     }
 }
 
-/// `SYS_WAITPID`: wait for child `pid` to terminate and collect its status.
+/// `SYS_WAITPID`: wait for a child to terminate and collect its status.
 ///
-/// Arguments: RDI pid, RSI status pointer (writable mapped u64), RDX options.
-/// Returns the reaped child's PID, writes its exit status to `*status_ptr`,
-/// or a negative errno. Already-terminated children are reported immediately;
-/// running children block only the calling task (never the whole kernel).
-fn waitpid_user(pid: u64, status_ptr: u64, _options: u64) -> u64 {
-    let pid = match u32::try_from(pid) {
-        Ok(pid) if pid != 0 => pid,
-        _ => return ERROR_INVALID_ARGUMENT,
+/// Arguments: RDI pid (`-1` waits for any child of the caller), RSI status
+/// pointer (writable mapped u64), RDX options (ignored). Returns the reaped
+/// child's PID, writes its exit status to `*status_ptr`, or a negative errno.
+/// Already-terminated children are reported immediately from the retained
+/// status table; running children block only the calling task (never the
+/// whole kernel).
+fn waitpid_user(pid_arg: u64, status_ptr: u64, _options: u64) -> u64 {
+    let pid: i64 = if pid_arg == u64::MAX {
+        -1
+    } else {
+        match i64::try_from(pid_arg) {
+            Ok(value) if value > 0 => value,
+            _ => return ERROR_INVALID_ARGUMENT,
+        }
     };
     // The status pointer must be a single writable, mapped u64 in user space.
     if !is_user_range(status_ptr, 8) {

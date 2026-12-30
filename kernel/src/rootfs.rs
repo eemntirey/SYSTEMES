@@ -7,6 +7,8 @@
 use alloc::{boxed::Box, vec::Vec};
 use crate::sysfs2_disk::{BlockDeviceError, SectorDevice, SECTOR_SIZE as SYSFS2_SECTOR_SIZE};
 
+#[cfg(feature = "fat32")]
+use crate::fat32::root::Fat32Root;
 use crate::{
     memory::PhysicalFrameAllocator,
     pci,
@@ -68,6 +70,36 @@ fn map_block_error(error: crate::virtio_blk::VirtioBlkError) -> BlockDeviceError
     }
 }
 
+#[cfg(feature = "fat32")]
+fn header_u32(header: &[u8; SECTOR_BYTES], offset: usize) -> u32 {
+    // SAFETY-free: the offsets are constants well inside the 512-byte sector.
+    u32::from_le_bytes(header[offset..offset + 4].try_into().expect("sector slice"))
+}
+
+/// True when the boot sector describes a FAT32 volume: boot signature, the
+/// "FAT32   " file-system type tag, a non-zero 32-bit FAT size and a valid
+/// root cluster. The full geometry validation happens in `Fat32Root::mount`.
+#[cfg(feature = "fat32")]
+fn is_fat32_header(header: &[u8; SECTOR_BYTES]) -> bool {
+    header[510] == 0x55
+        && header[511] == 0xAA
+        && &header[82..90] == b"FAT32   "
+        && header_u32(header, 36) != 0
+        && header_u32(header, 44) >= 2
+}
+
+/// Sector reader installed into the FAT32 root once ROOT_DISK is published.
+/// It runs under the ROOT lock (VFS operation) and takes ROOT_DISK second,
+/// matching the established ROOT -> ROOT_DISK lock order.
+#[cfg(feature = "fat32")]
+fn fat32_read_sector(lba: u64, sector: &mut [u8; SECTOR_BYTES]) -> Result<(), ()> {
+    let mut disk = ROOT_DISK.lock();
+    let disk = disk.as_mut().ok_or(())?;
+    // SAFETY: dma_frame was reserved at mount and is exclusively owned by RootDisk.
+    unsafe { disk.device.read_sector_with_dma_frame(lba, sector, disk.dma_frame) }
+        .map_err(|_| ())
+}
+
 /// Read, validate and mount the SYSFS image exposed by virtio-blk.
 ///
 /// Returns the number of sectors that were read. On success the mounted VFS is
@@ -123,6 +155,46 @@ pub fn mount(allocator: &mut PhysicalFrameAllocator) -> Result<u64, RootFsError>
         *root = Some(vfs);
         *disk = Some(RootDisk { device: block, dma_frame, start_lba: 0 });
         return Ok(sectors);
+    }
+
+    #[cfg(feature = "fat32")]
+    if is_fat32_header(&header) {
+        unsafe { crate::console::debug_write(b"SYSTEMES_TEST: rootfs FAT32 detected\r\n"); }
+        // Validate geometry and cache the FAT while the block device is still
+        // owned locally; the published reader hook is only invoked after the
+        // volume is mounted.
+        let fat_root = {
+            // SAFETY: `block` and `allocator` are exclusively owned during mount.
+            let mut sector_device = unsafe { VirtioBlkSectorDevice::new(&mut block, allocator) };
+            Fat32Root::mount(&mut sector_device, 0).map_err(|_| RootFsError::InvalidImage)?
+        };
+        let dma_frame = allocator.allocate_frame().ok_or(RootFsError::Allocation)?;
+        if dma_frame % crate::memory::PAGE_SIZE != 0
+            || dma_frame
+                .checked_add(crate::memory::PAGE_SIZE)
+                .is_none_or(|end| end > crate::paging::IDENTITY_MAP_BYTES)
+        {
+            let _ = allocator.free_frame(dma_frame);
+            return Err(RootFsError::Allocation);
+        }
+        let mut fat_root = fat_root;
+        fat_root.attach_reader(fat32_read_sector);
+        let mut vfs = Vfs::new();
+        if vfs.mount_fat32(fat_root).is_err() {
+            let _ = allocator.free_frame(dma_frame);
+            return Err(RootFsError::Mount);
+        }
+        let total_sectors = header_u32(&header, 32) as u64;
+        let mut root = ROOT.lock();
+        let mut disk = ROOT_DISK.lock();
+        if root.is_some() || disk.is_some() {
+            let _ = allocator.free_frame(dma_frame);
+            return Err(RootFsError::Mount);
+        }
+        *root = Some(vfs);
+        *disk = Some(RootDisk { device: block, dma_frame, start_lba: 0 });
+        unsafe { crate::console::debug_write(b"SYSTEMES: FAT32 root mounted from virtio-blk\r\n"); }
+        return Ok(total_sectors);
     }
 
     let image_size =
@@ -318,5 +390,41 @@ mod tests {
         assert!(with_root(|_| ()).is_none());
         assert!(!is_mounted());
         assert!(read_file("/shell").is_none());
+    }
+
+    #[cfg(feature = "fat32")]
+    #[test]
+    fn fat32_header_detection_requires_signature_tag_and_geometry() {
+        let mut header = [0u8; SECTOR_BYTES];
+        // A well-formed FAT32 boot sector marker.
+        header[0] = 0xEB;
+        header[510] = 0x55;
+        header[511] = 0xAA;
+        header[82..90].copy_from_slice(b"FAT32   ");
+        header[36..40].copy_from_slice(&1u32.to_le_bytes()); // FATSz32
+        header[44..48].copy_from_slice(&2u32.to_le_bytes()); // RootClus
+        assert!(is_fat32_header(&header));
+
+        // Missing boot signature.
+        header[511] = 0x00;
+        assert!(!is_fat32_header(&header));
+        header[511] = 0xAA;
+        // Wrong file-system type tag.
+        header[82..90].copy_from_slice(b"FAT16   ");
+        assert!(!is_fat32_header(&header));
+        header[82..90].copy_from_slice(b"FAT32   ");
+        // Zero FAT size.
+        header[36..40].copy_from_slice(&0u32.to_le_bytes());
+        assert!(!is_fat32_header(&header));
+        header[36..40].copy_from_slice(&1u32.to_le_bytes());
+        // Invalid root cluster.
+        header[44..48].copy_from_slice(&1u32.to_le_bytes());
+        assert!(!is_fat32_header(&header));
+        // A SYSFS2 header must not be mistaken for FAT32.
+        let mut sysfs2 = [0u8; SECTOR_BYTES];
+        sysfs2[0..6].copy_from_slice(b"SYSFS2");
+        sysfs2[510] = 0x55;
+        sysfs2[511] = 0xAA;
+        assert!(!is_fat32_header(&sysfs2));
     }
 }

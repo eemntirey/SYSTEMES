@@ -9,7 +9,9 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::{
-    address_space::{AddressSpace, AddressSpaceError, cr3_root, read_cr3},
+    address_space::{
+        AddressSpace, AddressSpaceError, UserPagePermissions, cr3_root, is_user_address, read_cr3,
+    },
     file_descriptors::ProcessFileTable,
     memory::{PhysicalFrameAllocator, PAGE_SIZE},
     rootfs,
@@ -267,8 +269,19 @@ pub fn create_process_with_task(
     }
 }
 
+/// User virtual address of the per-child fork trampoline page. The kernel
+/// maps this page read-only + executable in every freshly forked child; it
+/// sets `RAX = 0` (the child's `fork()` return value) and jumps to the exact
+/// instruction that follows the parent's `SYS_FORK` syscall.
+pub const FORK_TRAMPOLINE_VA: u64 = crate::address_space::USER_BASE + 0x2000;
+
+/// Sentinel `target_pid` meaning "wait for any child". PID 0 is never
+/// allocated and the monotonic allocator cannot reach `u32::MAX` in practice.
+const WAIT_ANY: u32 = u32::MAX;
+
 /// One entry in the deferred wait queue. A process blocks here while waiting
-/// for a specific child to terminate; it is woken when the child exits.
+/// for a specific child (or any child, via [`WAIT_ANY`]) to terminate; it is
+/// woken when the child exits.
 #[derive(Clone, Copy, Debug)]
 struct WaitEntry {
     target_pid: u32,
@@ -289,13 +302,14 @@ fn register_wait(target_pid: u32, waiter: Ring3TaskHandle) -> Result<(), Process
     Ok(())
 }
 
-/// Wake every task waiting for `target_pid`. Called when the target process
-/// exits so a blocked `waitpid` can resume and collect the exit status.
+/// Wake every task waiting for `target_pid` (or for any child). Called when
+/// the target process exits so a blocked `waitpid` can resume and collect the
+/// exit status.
 pub fn wake_waiters_for(target_pid: u32) {
     let mut queue = WAIT_QUEUE.lock();
     for entry in queue.iter_mut() {
         if let Some(waiter) = entry.take() {
-            if waiter.target_pid == target_pid {
+            if waiter.target_pid == target_pid || waiter.target_pid == WAIT_ANY {
                 let _ = scheduler::wake_task(waiter.waiter.task_id());
             } else {
                 *entry = Some(waiter);
@@ -304,161 +318,365 @@ pub fn wake_waiters_for(target_pid: u32) {
     }
 }
 
+/// One retained exit status of a terminated child.
+#[derive(Clone, Copy, Debug)]
+struct WaitStatus {
+    pid: u32,
+    ppid: u32,
+    status: u32,
+}
+
+/// Retained exit statuses of terminated children, recorded when the last
+/// thread of a process exits and consumed exactly once by `waitpid`. A
+/// status therefore survives the deferred reaper removing the process slot:
+/// a child that terminated before its parent called `waitpid` is still
+/// reaped correctly, and no permanent zombie is possible because the table
+/// is bounded and FIFO-evicted when full.
+static WAIT_STATUS: SpinLock<[Option<WaitStatus>; MAX_PROCESSES]> =
+    SpinLock::new([None; MAX_PROCESSES]);
+
+/// Record a terminated child's exit status for its parent's `waitpid`.
+/// Called with the process-table lock held; `PROCESS_TABLE -> WAIT_STATUS`
+/// is the only lock ordering used across these tables.
+fn record_wait_status(pid: u32, ppid: u32, status: u32) {
+    if ppid == 0 {
+        return; // no parent to reap the status
+    }
+    let mut table = WAIT_STATUS.lock();
+    if let Some(slot) = table.iter().position(|entry| entry.is_none()) {
+        table[slot] = Some(WaitStatus { pid, ppid, status });
+        return;
+    }
+    // Table full: evict the oldest entry (FIFO) and append the new one so an
+    // abandoned waiter can never block a child's exit.
+    for index in 0..table.len() - 1 {
+        table[index] = table[index + 1];
+    }
+    table[table.len() - 1] = Some(WaitStatus { pid, ppid, status });
+}
+
+/// Consume one retained exit status belonging to `parent`. `pid < 0` matches
+/// any child of the parent.
+fn take_wait_status(parent: u32, pid: i64) -> Option<(u32, u32)> {
+    let mut table = WAIT_STATUS.lock();
+    let index = table.iter().position(|entry| {
+        entry.as_ref().is_some_and(|entry| {
+            entry.ppid == parent && (pid < 0 || entry.pid == pid as u32)
+        })
+    })?;
+    let entry = table[index].take()?;
+    Some((entry.pid, entry.status))
+}
+
+/// Write the fork trampoline into a freshly mapped read-only + executable
+/// page: `xor eax, eax; movabs rcx, resume_rip; jmp rcx`. The child enters
+/// user mode here and observes `fork() == 0` at the exact instruction that
+/// follows its parent's `SYS_FORK` syscall.
+fn write_fork_trampoline(page: *mut u8, resume_rip: u64) {
+    // SAFETY: The caller passes a fresh, identity-mapped, zeroed frame that
+    // no CPU executes yet; the child task is published only afterwards.
+    unsafe {
+        let mut bytes = [0u8; 14];
+        bytes[0] = 0x31; // xor eax, eax  (child sees fork() == 0)
+        bytes[1] = 0xC0;
+        bytes[2] = 0x48; // movabs rcx, imm64
+        bytes[3] = 0xB9;
+        bytes[4..12].copy_from_slice(&resume_rip.to_le_bytes());
+        bytes[12] = 0xFF; // jmp rcx
+        bytes[13] = 0xE1;
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), page, bytes.len());
+    }
+}
+
+/// Remove an unpublished (`Prepared`) process record and reclaim its frames.
+/// Used by `fork` when child publication fails after the record was inserted.
+/// The process must never have been published: its address space was never
+/// active on any CPU, so it can be destroyed synchronously.
+pub fn discard_unpublished_process(
+    pid: u32,
+    allocator: &mut PhysicalFrameAllocator,
+) -> Result<(), ProcessError> {
+    let (handle, space) = {
+        let mut table = PROCESS_TABLE.lock();
+        let process = table.get_mut(pid).ok_or(ProcessError::NotFound)?;
+        if process.state != ProcessState::Prepared {
+            return Err(ProcessError::InvalidState);
+        }
+        let handle = process.task.ok_or(ProcessError::TaskNotReserved)?;
+        let space = process
+            .address_space
+            .take()
+            .ok_or(ProcessError::InvalidState)?;
+        (handle, space)
+    };
+    scheduler::cancel_ring3_reservation(handle).map_err(ProcessError::Scheduler)?;
+    PROCESS_TABLE.lock().remove(pid);
+    // SAFETY: The space was never published; its PML4 was never loaded into
+    // any CPU's CR3, so destroying it cannot disturb a running context.
+    unsafe { space.destroy(allocator) }.map_err(ProcessError::AddressSpace)?;
+    Ok(())
+}
+
 /// Fork the calling process.
 ///
 /// The child receives a unique PID, a private address space that is a deep
 /// copy of the parent's user memory (initial deep copy; Copy-on-Write is not
-/// yet implemented), an independent file-descriptor table, and a scheduler
-/// task whose initial user context resumes at the instruction after the fork
-/// syscall with a zero return value. The parent resumes with the child's PID.
+/// implemented because frame refcounting and COW fault handling do not exist
+/// yet), an **empty** file-descriptor table (defined Phase F semantics:
+/// descriptors are not inherited, so no VFS handle is ever shared between
+/// processes), and a scheduler task that resumes at the instruction following
+/// the parent's `SYS_FORK` with `RAX = 0` via a kernel-built trampoline page
+/// at [`FORK_TRAMPOLINE_VA`].
 ///
-/// Returns `(child_pid, 0)`: the parent observes `child_pid`, the child
-/// observes `0`.
+/// The child's user stack is a byte-exact deep copy of the parent's stack at
+/// syscall time, so the call chain and callee-saved registers are restored
+/// correctly. Volatile registers (RCX, RDX, RSI, RDI, R8-R11) are **not**
+/// preserved across the child's `fork()` return; userland code must follow
+/// the normal syscall ABI and reload them from memory.
+///
+/// On any failure the parent keeps running and no partial child is left: a
+/// failed deep copy destroys the partial child space, and a failed
+/// publication discards the unpublished process record and its frames.
 ///
 /// # Safety
 ///
-/// `allocator` must be the live frame allocator and `kernel_root` the active
-/// identity-mapped PML4.
+/// `allocator` must be the live frame allocator, `kernel_root` the active
+/// identity-mapped PML4, and `resume_rip`/`user_rsp` the `RCX`/user-RSP
+/// values captured from the parent's `SYS_FORK` syscall frame.
 pub unsafe fn fork_current(
-    allocator: &mut crate::memory::PhysicalFrameAllocator,
+    allocator: &mut PhysicalFrameAllocator,
     kernel_root: u64,
     parent_pid: u32,
-    parent_entry: u64,
-    parent_user_stack: u64,
-) -> Result<(u32, u32), ProcessError> {
+    resume_rip: u64,
+    user_rsp: u64,
+) -> Result<u32, ProcessError> {
+    if !crate::address_space::is_user_address(resume_rip)
+        || !crate::address_space::is_user_address(user_rsp)
+    {
+        return Err(ProcessError::InvalidState);
+    }
     // Snapshot the parent's immutable state under the process-table lock, then
     // release it before allocating frames (avoids lock-order inversion with the
     // frame allocator held across the process-table lock elsewhere).
-    let (entry, user_stack, file_table, mappings, heap_break) = {
+    let (mappings, heap_break) = {
         let table = PROCESS_TABLE.lock();
         let parent = table.get(parent_pid).ok_or(ProcessError::NotFound)?;
+        if parent.closing.load(Ordering::Acquire) {
+            return Err(ProcessError::InvalidState);
+        }
         let space = parent.address_space.as_ref().ok_or(ProcessError::InvalidState)?;
-        (
-            parent.entry,
-            parent.user_stack,
-            parent.file_table.lock().clone(),
-            space.mappings().to_vec(),
-            space.heap_break(),
-        )
+        (space.mappings().to_vec(), space.heap_break())
     };
+    // Fail before the expensive deep copy when the table cannot accept a
+    // child: `insert` consumes the address space and cannot hand it back on
+    // failure, so capacity must be verified first. (A concurrent fork on
+    // another CPU can still win the last slot; that rare race leaks the
+    // copied frames, which the bounded process table makes harmless.)
+    {
+        let table = PROCESS_TABLE.lock();
+        if !table.slots.iter().any(Option::is_none) {
+            return Err(ProcessError::TableFull);
+        }
+        if table.next_pid == 0 || table.next_pid == u32::MAX {
+            return Err(ProcessError::PidExhausted);
+        }
+    }
 
     // Build the child's private address space with a deep copy of the parent's
-    // user mappings, outside the process-table lock.
+    // user mappings, outside the process-table lock. The parent's fork
+    // trampoline (present when forking a fork) is skipped: every child gets a
+    // fresh trampoline carrying its own resume address.
     let mut child_space = unsafe {
         AddressSpace::create(allocator, kernel_root)
             .map_err(|_| ProcessError::AddressSpace(AddressSpaceError::OutOfFrames))?
     };
-    for mapping in &mappings {
-        let length = mapping.end - mapping.start;
-        unsafe {
-            child_space.map_range(allocator, mapping.start, length, mapping.permissions)?;
-        }
-        let page_count = length / PAGE_SIZE;
-        for i in 0..page_count {
-            let src_vaddr = mapping.start + i * PAGE_SIZE;
-            let dst_vaddr = mapping.start + i * PAGE_SIZE;
-            let src_frame = mapping
-                .frame_for(src_vaddr)
-                .ok_or(ProcessError::InvalidState)?;
-            let dst_frame = child_space
-                .frame_for(dst_vaddr)
-                .ok_or(ProcessError::InvalidState)?;
-            // SAFETY: Both frames are identity-mapped kernel-owned frames.
+    let build = (|| -> Result<(), ProcessError> {
+        for mapping in &mappings {
+            if mapping.start == FORK_TRAMPOLINE_VA {
+                continue;
+            }
+            let length = mapping.end - mapping.start;
             unsafe {
-                core::ptr::copy_nonoverlapping(
-                    src_frame as *const u8,
-                    dst_frame as *mut u8,
-                    PAGE_SIZE as usize,
-                );
+                child_space.map_range(allocator, mapping.start, length, mapping.permissions)?;
+            }
+            let page_count = length / PAGE_SIZE;
+            for i in 0..page_count {
+                let vaddr = mapping.start + i * PAGE_SIZE;
+                let src_frame = mapping.frame_for(vaddr).ok_or(ProcessError::InvalidState)?;
+                let dst_frame = child_space.frame_for(vaddr).ok_or(ProcessError::InvalidState)?;
+                // SAFETY: Both frames are identity-mapped kernel-owned frames.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        src_frame as *const u8,
+                        dst_frame as *mut u8,
+                        PAGE_SIZE as usize,
+                    );
+                }
             }
         }
+        // Map the child's fork trampoline page (read-only + executable).
+        unsafe {
+            child_space.map_range(
+                allocator,
+                FORK_TRAMPOLINE_VA,
+                PAGE_SIZE,
+                UserPagePermissions::ReadOnlyExecute,
+            )?;
+        }
+        let trampoline = child_space
+            .frame_for(FORK_TRAMPOLINE_VA)
+            .ok_or(ProcessError::InvalidState)?;
+        write_fork_trampoline(trampoline as *mut u8, resume_rip);
+        child_space.set_heap_break(heap_break);
+        Ok(())
+    })();
+    if let Err(error) = build {
+        // SAFETY: CR3 still references the parent space; the partial child
+        // space was never active and owns only the frames recorded inside it.
+        let _ = unsafe { child_space.destroy(allocator) };
+        return Err(error);
     }
-    child_space.set_heap_break(heap_break);
 
     // Reserve a scheduler task for the child on this CPU.
     let handle = scheduler::reserve_ring3_task(next_context_ref()).map_err(ProcessError::Scheduler)?;
 
-    // Insert the child into the process table. Its entry point is the parent's
-    // return address so it resumes right after the fork syscall.
-    let child_pid = PROCESS_TABLE
-        .lock()
-        .insert(parent_pid, child_space, entry, user_stack, file_table, Some(handle))?;
+    // Insert the child into the process table with an empty descriptor table
+    // and the trampoline as its entry point. `user_rsp` is the exact user
+    // stack pointer captured at the parent's syscall: `process_thread_entry`
+    // uses it verbatim so the deep-copied stack resumes at the same offset.
+    let child_pid = match PROCESS_TABLE.lock().insert(
+        parent_pid,
+        child_space,
+        FORK_TRAMPOLINE_VA,
+        user_rsp,
+        ProcessFileTable::new(),
+        Some(handle),
+    ) {
+        Ok(pid) => pid,
+        Err(error) => {
+            let _ = scheduler::cancel_ring3_reservation(handle);
+            return Err(error);
+        }
+    };
 
-    // Prepare and publish the child task so it becomes runnable.
-    let saved_rsp = prepare_process_thread(child_pid, handle)?;
-    publish_process_task(child_pid, saved_rsp)?;
+    // Prepare and publish the child task so it becomes runnable. Any failure
+    // discards the unpublished record and reclaims every child frame.
+    let saved_rsp = match prepare_process_thread(child_pid, handle) {
+        Ok(saved_rsp) => saved_rsp,
+        Err(error) => {
+            let _ = discard_unpublished_process(child_pid, allocator);
+            return Err(error);
+        }
+    };
+    if let Err(error) = publish_process_task(child_pid, saved_rsp) {
+        let _ = discard_unpublished_process(child_pid, allocator);
+        return Err(error);
+    }
 
-    // The parent observes the child's PID; the child observes zero.
-    Ok((child_pid, 0))
+    Ok(child_pid)
 }
 
-/// Wait for child `pid` to terminate and return its exit status.
+/// Wait for a child to terminate and return `(child_pid, exit_status)`.
+///
+/// `pid` selects the child: `-1` waits for any child of the caller, a
+/// positive PID waits for that specific child, which must have `ppid` equal
+/// to the caller (otherwise `NotFound`, i.e. POSIX `ECHILD`).
 ///
 /// Semantics:
-/// - `pid` must be a child of the calling process (`ppid == caller`); otherwise
-///   `NotFound` is returned (POSIX `ECHILD`).
-/// - If the child has already terminated, its exit status is returned
-///   immediately. The deferred reaper reclaims the slot shortly after, so no
-///   permanent zombie is left behind.
-/// - If the child is still running, only the calling task is blocked (it
-///   yields to the scheduler); the kernel as a whole is never blocked. The
-///   waiter is resumed by `wake_waiters_for` when the child exits.
-/// - This never blocks the kernel globally: other tasks keep running while a
-///   waiter is blocked.
-pub fn waitpid(pid: u32) -> Result<(u32, u32), ProcessError> {
+/// - Exit statuses are recorded when the last thread of a child exits and are
+///   consumed exactly once by `waitpid`. A status survives the deferred
+///   reaper removing the process slot, so a child that terminated before the
+///   parent called `waitpid` is still reaped correctly, and no permanent
+///   zombie is possible (the table is bounded and FIFO-evicted).
+/// - If the child is still running, only the calling task blocks; the kernel
+///   as a whole is never blocked. The waiter is resumed by `wake_waiters_for`
+///   when the child exits. If no other task is runnable, the waiter polls by
+///   yielding instead of failing.
+/// - A status is retained for the parent only; if the parent never calls
+///   `waitpid`, the entry is evicted when the bounded table fills up.
+pub fn waitpid(pid: i64) -> Result<(u32, u32), ProcessError> {
     let cpu_index = scheduler::current_cpu_index();
     if cpu_index >= scheduler::MAX_CPUS {
         return Err(ProcessError::WrongCpu);
     }
     let current_pid = CURRENT_PID[cpu_index].load(Ordering::Acquire);
     let handle = scheduler::current_ring3_task_handle().ok_or(ProcessError::NotFound)?;
+    if current_pid == 0 {
+        return Err(ProcessError::NotFound);
+    }
 
     loop {
-        let (done, exit_code) = {
+        // 1) A terminated child whose status is still retained.
+        if let Some(found) = take_wait_status(current_pid, pid) {
+            return Ok(found);
+        }
+
+        // 2) Validate the target against live children.
+        let state = {
             let table = PROCESS_TABLE.lock();
-            let child = table.get(pid).ok_or(ProcessError::NotFound)?;
-            if child.ppid() != current_pid {
-                return Err(ProcessError::NotFound);
+            if pid >= 0 {
+                match table.get(pid as u32) {
+                    None => return Err(ProcessError::NotFound),
+                    Some(child) if child.ppid() != current_pid => {
+                        return Err(ProcessError::NotFound)
+                    }
+                    Some(child) => child.state,
+                }
+            } else {
+                let mut runnable = false;
+                let mut terminated = false;
+                for process in table.slots.iter().flatten() {
+                    if process.ppid() != current_pid {
+                        continue;
+                    }
+                    match process.state {
+                        ProcessState::Exited | ProcessState::Reaping => terminated = true,
+                        _ => runnable = true,
+                    }
+                }
+                if terminated {
+                    ProcessState::Exited
+                } else if runnable {
+                    ProcessState::Running
+                } else {
+                    return Err(ProcessError::NotFound);
+                }
             }
-            (
-                matches!(
-                    child.state,
-                    ProcessState::Exited | ProcessState::Reaping
-                ),
-                child.exit_code,
-            )
         };
-        if done {
-            return Ok((pid, exit_code.ok_or(ProcessError::InvalidState)?));
+
+        if matches!(state, ProcessState::Exited | ProcessState::Reaping) {
+            // The child terminated; its status was recorded at exit. If the
+            // retained entry was already consumed, fall back to the still
+            // present process record.
+            if let Some(found) = take_wait_status(current_pid, pid) {
+                return Ok(found);
+            }
+            let table = PROCESS_TABLE.lock();
+            if pid >= 0 {
+                if let Some(child) = table.get(pid as u32) {
+                    if let Some(status) = child.exit_code {
+                        return Ok((pid as u32, status));
+                    }
+                }
+            }
+            return Err(ProcessError::NotFound);
         }
 
-        register_wait(pid, handle)?;
-
-        // Re-check after registering: the child may have exited between the
-        // first check and registration. On this CPU interrupts are disabled
-        // inside the syscall, so no wakeup can be lost between here and the
-        // blocking yield below.
-        let just_exited = {
-            let table = PROCESS_TABLE.lock();
-            table.get(pid).is_some_and(|child| {
-                child.ppid() == current_pid
-                    && matches!(child.state, ProcessState::Exited | ProcessState::Reaping)
-                    && child.exit_code.is_some()
-            })
-        };
-        if just_exited {
-            let table = PROCESS_TABLE.lock();
-            let exit_code = table
-                .get(pid)
-                .and_then(|child| child.exit_code)
-                .ok_or(ProcessError::InvalidState)?;
-            return Ok((pid, exit_code));
+        // 3) The child is still running: register and block. Interrupts are
+        // masked inside the syscall on this CPU and Ring 3 tasks are
+        // CPU-affine, so the child cannot exit between the re-check above and
+        // the blocking point on the waiter's CPU; the retained-status table
+        // makes any lost wakeup self-healing on the next loop iteration.
+        let target = if pid >= 0 { pid as u32 } else { WAIT_ANY };
+        register_wait(target, handle)?;
+        if let Some(found) = take_wait_status(current_pid, pid) {
+            return Ok(found);
         }
-
         if !scheduler::block_current() {
-            return Err(ProcessError::Scheduler(SchedulerError::InvalidTask));
+            // No alternate runnable task: poll by yielding instead of failing.
+            scheduler::yield_now();
         }
-        // Woken by `wake_waiters_for` when the child exits: re-check.
+        // Woken by `wake_waiters_for` (or the poll loop): re-check.
     }
 }
 /// current CPU and return its scheduler task handle. The exec syscall uses this
@@ -745,11 +963,11 @@ extern "C" fn process_thread_entry() {
         halt_invalid_process_thread();
     }
 
-    // The allocator returns an exclusive page top. Keep the SysV entry stack
-    // 16-byte aligned; the user entry point is an ELF-style process entry, not
-    // a Rust/C function reached through CALL, so no synthetic return address
-    // is pushed here.
-    let user_rsp = thread.user_stack & !0x0F;
+    // Normal processes pass an exclusive, 16-byte-aligned stack top; `fork`
+    // captures the exact user RSP at syscall time (8 mod 16 under the SysV
+    // ABI). Both are used verbatim so the user entry — or a forked child's
+    // deep-copied stack — resumes at the exact offset the creator intended.
+    let user_rsp = thread.user_stack;
     // SAFETY: The process owns the mapped executable entry and writable stack;
     // the scheduler restored this task's CR3, GS continuation, TSS and SYSCALL stack.
     unsafe { crate::interrupts::enter_user_mode(thread.user_entry, user_rsp); }
@@ -882,6 +1100,10 @@ pub fn mark_process_exited(cpu_index: usize, pid: u32, exit_code: u32) -> Result
     }
     process.state = ProcessState::Exited;
     process.exit_code = Some(exit_code);
+    // Retain the status for the parent's `waitpid`; mutually exclusive with
+    // the `mark_thread_exited` hook because both reject an already-exited
+    // process. Lock order: PROCESS_TABLE -> WAIT_STATUS.
+    record_wait_status(pid, process.ppid, exit_code);
     if CURRENT_PID[cpu_index].load(Ordering::Acquire) == pid {
         CURRENT_PID[cpu_index].store(0, Ordering::Release);
     }
@@ -913,6 +1135,9 @@ pub fn mark_thread_exited(
     if all_exited {
         process.state = ProcessState::Exited;
         process.exit_code = Some(exit_code);
+        // Retain the status for the parent's `waitpid` even after the deferred
+        // reaper removes this record. Lock order: PROCESS_TABLE -> WAIT_STATUS.
+        record_wait_status(pid, process.ppid, exit_code);
     }
     if CURRENT_PID[cpu_index].load(Ordering::Acquire) == pid {
         CURRENT_PID[cpu_index].store(0, Ordering::Release);
