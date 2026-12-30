@@ -1,8 +1,8 @@
 # AUTONOMOUS CAMPAIGN STATUS
 
-## État actuel: Phase H (Done) / Phase I (Next)
-## Dernière mise à jour: 2026-12-30T22:00:00Z
-## Commit HEAD: 11e727dc (Phase H, branche feat/phase-f-mem-proc)
+## État actuel: Phase E validée end-to-end / Phase H (Done) / Phase I (en cours)
+## Dernière mise à jour: 2026-12-30T14:40:00Z
+## Commit HEAD: 0b4e915f (scripts FAT32 e2e, branche feat/phase-f-mem-proc)
 
 ## Travaux terminés:
 
@@ -70,7 +70,40 @@
 - (aucun — Phase H terminée)
 
 ## Blocages:
-- QEMU/OVMF non disponible sur cet hôte Windows pour exécution end-to-end. Les artefacts sont prêts ; validation CI s'exécute sur runners Linux GitHub Actions.
+- (lever) QEMU/OVMF **est** disponible sur cet hôte Windows : `C:\Program Files\qemu` fournit
+  `qemu-system-x86_64` et le firmware OVMF (`edk2-x86_64-code.fd` + vars). Les harnais Python
+  (`scripts/qemu_drive.py`, `fat32-e2e.py`, `test-e2e.py`) exécutent la validation end-to-end
+  directement sur Windows — voir la section « Validation Phase E » ci-dessous. La CI Linux
+  GitHub Actions reste la référence pour la matrice complète de fonctionnalités.
+
+## Validation Phase E (hôte Windows, 2026-12-30)
+
+Chaîne Phase E validée de bout en bout, exécution réelle incluse (pas de simulation) :
+
+- **FAT32** — `scripts/fat32-e2e.py` : **23/23 PASS**. Disque de test FAT32 pur Python
+  (`make_esp.Fat32Builder`, sans `mkfs.vfat`), boot UEFI/OVMF, montage root FAT32
+  (`SYSTEMES_TEST: rootfs FAT32 detected`, `SYSTEMES: FAT32 root mounted from virtio-blk`),
+  accès VFS (`ls /`, `ls /bin`, `cat`), exécution Ring 3 réelle de `hello.elf` et `sysinfo.elf`
+  depuis le disque FAT32, statut de sortie 0, retour contrôlé au shell, aucun panic/exception,
+  processus réapés (`ps` vide). `fs_test.elf` est installé sur le disque mais son chemin
+  d'écriture exige la persistance SYSFS2 (Phase F pour FAT32-RW) ; il est validé via SYSFS2.
+- **SYSFS2** — `scripts/test-e2e.py` : **32/32 PASS** sur l'arbre courant. Boot 1 : shell série,
+  `hello/sysinfo/fs_test` en Ring 3 (statut 0, `fs_test: PASS` pour mkdir/create/write/read/
+  readdir), IOAPIC IRQ1. Boot 2 : persistance fichiers/répertoires/ELFs + ré-exécution.
+  Boot 3 : ISO El Torito + montage SYSFS2 + ELF Ring 3. Boot 4 : clavier PS/2 via `sendkey`.
+- **Réparations FAT32 associées** (commit `caacb719`) : bug de précédence
+  `&mut buf[a..b].try_into()` dans `cluster.rs` (les lectures renvoyaient silencieusement des
+  zéros), signature `read/write_volume_flags` (passait `fat_sz32=0` → `Fat32Fs::mount`
+  impossible), fixtures de tests jamais compilées (39 tests FAT32 verts).
+- **Marqueur de démarrage restauré** : le pipeline G1 (`boot.rs`) lançait le shell sans émettre
+  `SYSTEMES: starting interactive shell` que les harnais attendent ; marqueur rétabli dans
+  `boot.rs` (le bloc équivalent de `main.rs` est du code mort depuis G1).
+- **Orchestrateur portable** : `scripts/qemu-fat32-test.sh` réécrit pour déléguer aux harnais
+  Python (l'ancien flux GNU-EFI/`mkfs.vfat` était obsolète et référençait une feature inexistante).
+- **Tests host** : 244 verts (défaut, parallèle), 284 verts (`--features fat32`), `--all-features`
+  vert ; `cargo check --target x86_64-unknown-none` vert. Note : l'arbre de travail courant
+  contient des WIP Phase I (audit compteurs SMP) qui cassent temporairement un test host
+  (instruction privilégiée en CPL3) — en cours de correction par la session Phase I.
 
 ## Prochaine action automatique:
 1. Phase I : renforcement stabilité, sécurité, performances (FAT32 écriture, COW fork, réseau, pilotes HW).
