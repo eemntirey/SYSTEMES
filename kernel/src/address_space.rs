@@ -26,6 +26,14 @@ const ADDRESS_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 pub const USER_BASE: u64 = 1 << 39;
 /// First non-canonical lower-half address (exclusive user limit).
 pub const USER_LIMIT: u64 = 1 << 47;
+/// Lower bound of the `brk` heap region. Reserved for the heap so ELF images
+/// (loaded at `USER_BASE + 0x4000`), the user stack (`USER_BASE + 0x10_0000`)
+/// and anonymous mappings can never collide with heap growth.
+pub const USER_HEAP_BASE: u64 = USER_BASE + 0x20_0000;
+/// Exclusive upper bound of the `brk` heap region. Anonymous `mmap` mappings
+/// are only placed at or above this ceiling, so `brk` growth can never overlap
+/// an existing mapping by construction.
+pub const USER_HEAP_CEILING: u64 = USER_BASE + 0x100_0000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AddressSpaceError {
@@ -381,7 +389,8 @@ impl AddressSpace {
         Ok((table, indices[3]))
     }
 
-    /// Return true when no existing mapping overlaps `[virtual_address, length)`.
+    /// Return true when `[virtual_address, virtual_address + length)` lies
+    /// inside the user window and no existing mapping overlaps it.
     pub fn range_is_free(&self, virtual_address: u64, length: u64) -> bool {
         if length == 0 || virtual_address % PAGE_SIZE != 0 || length % PAGE_SIZE != 0 {
             return false;
@@ -390,6 +399,9 @@ impl AddressSpace {
             Some(end) => end,
             None => return false,
         };
+        if !is_user_address(virtual_address) || end > USER_LIMIT {
+            return false;
+        }
         self.mappings.iter().all(|mapping| {
             mapping.end <= virtual_address || mapping.start >= end
         })
@@ -588,10 +600,12 @@ impl AddressSpace {
     }
 
     /// Establish or resize the process heap. `addr` is the desired program
-    /// break (page-aligned, inside the user window). Growing maps new
-    /// read/write no-exec pages above the current break; shrinking unmaps
-    /// pages above `addr`. Returns the new break. With `addr == 0` the
-    /// current break is reported without modification.
+    /// break (page-aligned, inside `[USER_HEAP_BASE, USER_HEAP_CEILING]`).
+    /// Growing maps new read/write no-exec pages above the current break;
+    /// shrinking unmaps pages above `addr`. Returns the new break. With
+    /// `addr == 0` the current break is reported without modification. The
+    /// heap is confined to its reserved region so it can never overlap ELF
+    /// images, the user stack or anonymous mappings.
     ///
     /// # Safety
     ///
@@ -605,24 +619,36 @@ impl AddressSpace {
         let current = if self.heap_break != 0 {
             self.heap_break
         } else {
-            USER_BASE + 0x1_0000
+            USER_HEAP_BASE
         };
         if addr == 0 {
             return Ok(current);
         }
-        if addr % PAGE_SIZE != 0 || !is_user_address(addr) || addr > USER_LIMIT {
+        if addr % PAGE_SIZE != 0 || !is_user_address(addr) {
             return Err(AddressSpaceError::InvalidUserAddress);
         }
+        // The heap is confined to [USER_HEAP_BASE, USER_HEAP_CEILING): below
+        // the base it would run into ELF images and the user stack, and above
+        // the ceiling anonymous mappings take over.
+        if addr < USER_HEAP_BASE {
+            return Err(AddressSpaceError::InvalidUserAddress);
+        }
+        if addr > USER_HEAP_CEILING {
+            return Err(AddressSpaceError::OutOfMemory);
+        }
         if addr > current {
-            // Grow the heap: map [current, addr).
-            let _ = unsafe {
-                self.map_range(allocator, current, addr - current, UserPagePermissions::ReadWriteNoExecute)?
+            // Grow the heap: map [current, addr). The heap region is reserved,
+            // so `AlreadyMapped` can only occur if a hostile mapping was
+            // placed there; report it as an allocation failure.
+            unsafe {
+                self.map_range(allocator, current, addr - current, UserPagePermissions::ReadWriteNoExecute)
+                    .map_err(|_| AddressSpaceError::OutOfMemory)?
             };
             self.heap_break = addr;
             Ok(addr)
         } else if addr < current {
             // Shrink the heap: unmap [addr, current).
-            let _ = unsafe { self.unmap_range(allocator, addr, current - addr)? };
+            unsafe { self.unmap_range(allocator, addr, current - addr)? };
             self.heap_break = addr;
             Ok(addr)
         } else {
@@ -633,6 +659,11 @@ impl AddressSpace {
     /// Return the current program break (zero means no heap established yet).
     pub const fn heap_break(&self) -> u64 {
         self.heap_break
+    }
+
+    /// Set the program break. Used by `fork` to replicate the parent's heap.
+    pub fn set_heap_break(&mut self, value: u64) {
+        self.heap_break = value;
     }
 
     /// Return a slice of all user mappings tracked by this address space.
@@ -2954,5 +2985,85 @@ mod tests {
         let root = 0x0000_0001_2345_6000;
         assert_eq!(cr3_root(root | 0xFFF), root);
         assert_eq!(cr3_root(0), 0);
+    }
+
+    /// Test-only helper: records a mapping without touching page tables or
+    /// physical memory (safe to run on the host).
+    #[cfg(test)]
+    fn add_test_mapping(
+        space: &mut AddressSpace,
+        start: u64,
+        end: u64,
+        permissions: UserPagePermissions,
+        frames: Vec<u64>,
+    ) {
+        space.mappings.push(MmapEntry {
+            start,
+            end,
+            permissions,
+            frames,
+        });
+    }
+
+    #[test]
+    fn mmap_entry_page_count_and_frame_for() {
+        let entry = MmapEntry {
+            start: USER_BASE,
+            end: USER_BASE + 3 * PAGE_SIZE,
+            permissions: UserPagePermissions::ReadWriteNoExecute,
+            frames: vec![0x1000, 0x2000, 0x3000],
+        };
+        assert_eq!(entry.page_count(), 3);
+        assert_eq!(entry.frame_for(USER_BASE), Some(0x1000));
+        assert_eq!(entry.frame_for(USER_BASE + PAGE_SIZE), Some(0x2000));
+        assert_eq!(entry.frame_for(USER_BASE + 2 * PAGE_SIZE), Some(0x3000));
+        assert_eq!(entry.frame_for(USER_BASE + 3 * PAGE_SIZE), None); // exclusive end
+        assert_eq!(entry.frame_for(USER_BASE + 1), None); // unaligned
+        assert_eq!(entry.frame_for(USER_BASE - PAGE_SIZE), None);
+        assert!(entry.contains_address(USER_BASE));
+        assert!(entry.contains_address(USER_BASE + PAGE_SIZE));
+        assert!(!entry.contains_address(USER_BASE + 3 * PAGE_SIZE));
+        assert!(!entry.contains_address(USER_BASE - 1));
+    }
+
+    #[test]
+    fn range_is_free_detects_overlaps() {
+        let mut space = AddressSpace::for_test(0);
+        // Empty space: everything is free.
+        assert!(space.range_is_free(USER_BASE, PAGE_SIZE));
+        assert!(space.range_is_free(USER_LIMIT - PAGE_SIZE, PAGE_SIZE));
+        // Register one mapping [USER_BASE, USER_BASE + 2*PAGE_SIZE).
+        add_test_mapping(
+            &mut space,
+            USER_BASE,
+            USER_BASE + 2 * PAGE_SIZE,
+            UserPagePermissions::ReadWriteNoExecute,
+            vec![0x1000, 0x2000],
+        );
+        // Overlapping ranges are rejected.
+        assert!(!space.range_is_free(USER_BASE, PAGE_SIZE));
+        assert!(!space.range_is_free(USER_BASE + PAGE_SIZE, PAGE_SIZE));
+        assert!(!space.range_is_free(USER_BASE, 3 * PAGE_SIZE));
+        assert!(!space.range_is_free(USER_BASE + PAGE_SIZE / 2, PAGE_SIZE));
+        // Non-overlapping ranges are free.
+        assert!(space.range_is_free(USER_BASE + 2 * PAGE_SIZE, PAGE_SIZE));
+        assert!(space.range_is_free(USER_BASE + 3 * PAGE_SIZE, PAGE_SIZE));
+        // Zero length or unaligned is not free.
+        assert!(!space.range_is_free(USER_BASE, 0));
+        assert!(!space.range_is_free(USER_BASE + 1, PAGE_SIZE));
+        // Out of the user window has no overlap with our mapping, so it is
+        // considered free by range_is_free itself (map_range rejects the
+        // window violation separately).
+        assert!(space.range_is_free(USER_LIMIT, PAGE_SIZE));
+    }
+
+    #[test]
+    fn heap_break_getter_and_setter() {
+        let mut space = AddressSpace::for_test(0);
+        assert_eq!(space.heap_break(), 0);
+        space.set_heap_break(USER_BASE + 0x1_0000);
+        assert_eq!(space.heap_break(), USER_BASE + 0x1_0000);
+        space.set_heap_break(0);
+        assert_eq!(space.heap_break(), 0);
     }
 }

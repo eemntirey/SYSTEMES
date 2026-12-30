@@ -1602,6 +1602,7 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
     // The shell is a normal scheduler-owned Process. The boot continuation
     // remains the synchronous observer and resumes after the task exit handoff.
     let (shell_pid, shell_handle) = match systemes_kernel::process::create_process_with_task(
+        0,
         shell_space,
         shell_entry,
         shell_stack,

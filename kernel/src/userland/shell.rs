@@ -625,6 +625,7 @@ fn launch_user_program(args: &[&str], ctx: &mut ShellContext, tag: &str) -> Resu
     let stack_top = stack_page + crate::memory::PAGE_SIZE - 16;
 
     let (pid, handle) = process::create_process_with_task(
+        0,
         space,
         entry,
         stack_top,

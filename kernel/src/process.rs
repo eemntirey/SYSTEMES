@@ -11,6 +11,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 use crate::{
     address_space::{AddressSpace, AddressSpaceError, cr3_root, read_cr3},
     file_descriptors::ProcessFileTable,
+    memory::{PhysicalFrameAllocator, PAGE_SIZE},
     rootfs,
     scheduler::{self, Ring3TaskContextRef, Ring3TaskHandle, SchedulerError, TaskId},
     sync::SpinLock,
@@ -210,6 +211,12 @@ pub enum ProcessError {
     AddressSpace(AddressSpaceError),
 }
 
+impl From<AddressSpaceError> for ProcessError {
+    fn from(error: AddressSpaceError) -> Self {
+        ProcessError::AddressSpace(error)
+    }
+}
+
 fn next_context_ref() -> Ring3TaskContextRef {
     let id = NEXT_CONTEXT_ID.fetch_add(1, Ordering::AcqRel);
     // usize::MAX is the scheduler's "no context" sentinel.
@@ -260,7 +267,200 @@ pub fn create_process_with_task(
     }
 }
 
-/// Validate that `pid` is a single-threaded Ring 3 process running on the
+/// One entry in the deferred wait queue. A process blocks here while waiting
+/// for a specific child to terminate; it is woken when the child exits.
+#[derive(Clone, Copy, Debug)]
+struct WaitEntry {
+    target_pid: u32,
+    waiter: Ring3TaskHandle,
+}
+
+static WAIT_QUEUE: SpinLock<[Option<WaitEntry>; MAX_PROCESSES]> =
+    SpinLock::new([None; MAX_PROCESSES]);
+
+/// Register the current task as a waiter for `target_pid`.
+fn register_wait(target_pid: u32, waiter: Ring3TaskHandle) -> Result<(), ProcessError> {
+    let mut queue = WAIT_QUEUE.lock();
+    let slot = queue
+        .iter_mut()
+        .find(|slot| slot.is_none())
+        .ok_or(ProcessError::TableFull)?;
+    *slot = Some(WaitEntry { target_pid, waiter });
+    Ok(())
+}
+
+/// Wake every task waiting for `target_pid`. Called when the target process
+/// exits so a blocked `waitpid` can resume and collect the exit status.
+pub fn wake_waiters_for(target_pid: u32) {
+    let mut queue = WAIT_QUEUE.lock();
+    for entry in queue.iter_mut() {
+        if let Some(waiter) = entry.take() {
+            if waiter.target_pid == target_pid {
+                let _ = scheduler::wake_task(waiter.waiter.task_id());
+            } else {
+                *entry = Some(waiter);
+            }
+        }
+    }
+}
+
+/// Fork the calling process.
+///
+/// The child receives a unique PID, a private address space that is a deep
+/// copy of the parent's user memory (initial deep copy; Copy-on-Write is not
+/// yet implemented), an independent file-descriptor table, and a scheduler
+/// task whose initial user context resumes at the instruction after the fork
+/// syscall with a zero return value. The parent resumes with the child's PID.
+///
+/// Returns `(child_pid, 0)`: the parent observes `child_pid`, the child
+/// observes `0`.
+///
+/// # Safety
+///
+/// `allocator` must be the live frame allocator and `kernel_root` the active
+/// identity-mapped PML4.
+pub unsafe fn fork_current(
+    allocator: &mut crate::memory::PhysicalFrameAllocator,
+    kernel_root: u64,
+    parent_pid: u32,
+    parent_entry: u64,
+    parent_user_stack: u64,
+) -> Result<(u32, u32), ProcessError> {
+    // Snapshot the parent's immutable state under the process-table lock, then
+    // release it before allocating frames (avoids lock-order inversion with the
+    // frame allocator held across the process-table lock elsewhere).
+    let (entry, user_stack, file_table, mappings, heap_break) = {
+        let table = PROCESS_TABLE.lock();
+        let parent = table.get(parent_pid).ok_or(ProcessError::NotFound)?;
+        let space = parent.address_space.as_ref().ok_or(ProcessError::InvalidState)?;
+        (
+            parent.entry,
+            parent.user_stack,
+            parent.file_table.lock().clone(),
+            space.mappings().to_vec(),
+            space.heap_break(),
+        )
+    };
+
+    // Build the child's private address space with a deep copy of the parent's
+    // user mappings, outside the process-table lock.
+    let mut child_space = unsafe {
+        AddressSpace::create(allocator, kernel_root)
+            .map_err(|_| ProcessError::AddressSpace(AddressSpaceError::OutOfFrames))?
+    };
+    for mapping in &mappings {
+        let length = mapping.end - mapping.start;
+        unsafe {
+            child_space.map_range(allocator, mapping.start, length, mapping.permissions)?;
+        }
+        let page_count = length / PAGE_SIZE;
+        for i in 0..page_count {
+            let src_vaddr = mapping.start + i * PAGE_SIZE;
+            let dst_vaddr = mapping.start + i * PAGE_SIZE;
+            let src_frame = mapping
+                .frame_for(src_vaddr)
+                .ok_or(ProcessError::InvalidState)?;
+            let dst_frame = child_space
+                .frame_for(dst_vaddr)
+                .ok_or(ProcessError::InvalidState)?;
+            // SAFETY: Both frames are identity-mapped kernel-owned frames.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    src_frame as *const u8,
+                    dst_frame as *mut u8,
+                    PAGE_SIZE as usize,
+                );
+            }
+        }
+    }
+    child_space.set_heap_break(heap_break);
+
+    // Reserve a scheduler task for the child on this CPU.
+    let handle = scheduler::reserve_ring3_task(next_context_ref()).map_err(ProcessError::Scheduler)?;
+
+    // Insert the child into the process table. Its entry point is the parent's
+    // return address so it resumes right after the fork syscall.
+    let child_pid = PROCESS_TABLE
+        .lock()
+        .insert(parent_pid, child_space, entry, user_stack, file_table, Some(handle))?;
+
+    // Prepare and publish the child task so it becomes runnable.
+    let saved_rsp = prepare_process_thread(child_pid, handle)?;
+    publish_process_task(child_pid, saved_rsp)?;
+
+    // The parent observes the child's PID; the child observes zero.
+    Ok((child_pid, 0))
+}
+
+/// Wait for child `pid` to terminate and return its exit status.
+///
+/// Semantics:
+/// - `pid` must be a child of the calling process (`ppid == caller`); otherwise
+///   `NotFound` is returned (POSIX `ECHILD`).
+/// - If the child has already terminated, its exit status is returned
+///   immediately. The deferred reaper reclaims the slot shortly after, so no
+///   permanent zombie is left behind.
+/// - If the child is still running, only the calling task is blocked (it
+///   yields to the scheduler); the kernel as a whole is never blocked. The
+///   waiter is resumed by `wake_waiters_for` when the child exits.
+/// - This never blocks the kernel globally: other tasks keep running while a
+///   waiter is blocked.
+pub fn waitpid(pid: u32) -> Result<(u32, u32), ProcessError> {
+    let cpu_index = scheduler::current_cpu_index();
+    if cpu_index >= scheduler::MAX_CPUS {
+        return Err(ProcessError::WrongCpu);
+    }
+    let current_pid = CURRENT_PID[cpu_index].load(Ordering::Acquire);
+    let handle = scheduler::current_ring3_task_handle().ok_or(ProcessError::NotFound)?;
+
+    loop {
+        let (done, exit_code) = {
+            let table = PROCESS_TABLE.lock();
+            let child = table.get(pid).ok_or(ProcessError::NotFound)?;
+            if child.ppid() != current_pid {
+                return Err(ProcessError::NotFound);
+            }
+            (
+                matches!(
+                    child.state,
+                    ProcessState::Exited | ProcessState::Reaping
+                ),
+                child.exit_code,
+            )
+        };
+        if done {
+            return Ok((pid, exit_code.ok_or(ProcessError::InvalidState)?));
+        }
+
+        register_wait(pid, handle)?;
+
+        // Re-check after registering: the child may have exited between the
+        // first check and registration. On this CPU interrupts are disabled
+        // inside the syscall, so no wakeup can be lost between here and the
+        // blocking yield below.
+        let just_exited = {
+            let table = PROCESS_TABLE.lock();
+            table.get(pid).is_some_and(|child| {
+                child.ppid() == current_pid
+                    && matches!(child.state, ProcessState::Exited | ProcessState::Reaping)
+                    && child.exit_code.is_some()
+            })
+        };
+        if just_exited {
+            let table = PROCESS_TABLE.lock();
+            let exit_code = table
+                .get(pid)
+                .and_then(|child| child.exit_code)
+                .ok_or(ProcessError::InvalidState)?;
+            return Ok((pid, exit_code));
+        }
+
+        if !scheduler::block_current() {
+            return Err(ProcessError::Scheduler(SchedulerError::InvalidTask));
+        }
+        // Woken by `wake_waiters_for` when the child exits: re-check.
+    }
+}
 /// current CPU and return its scheduler task handle. The exec syscall uses this
 /// as a read-only pre-flight so a rejected replacement leaves every record
 /// untouched.
@@ -891,6 +1091,20 @@ pub fn process_active_cpu_mask(pid: u32) -> Option<u64> {
     table.get(pid).map(|process| process.active_cpu_mask.load(Ordering::Acquire))
 }
 
+/// Mutably access the current process's private address space together with the
+/// live frame allocator. The frame allocator lock is held by the caller
+/// (FRAME_ALLOCATOR -> PROCESS_TABLE order, matching `exec`).
+pub fn with_current_address_space<R>(
+    pid: u32,
+    allocator: &mut PhysicalFrameAllocator,
+    f: impl FnOnce(&mut AddressSpace, &mut PhysicalFrameAllocator) -> R,
+) -> Result<R, ProcessError> {
+    let mut table = PROCESS_TABLE.lock();
+    let process = table.get_mut(pid).ok_or(ProcessError::NotFound)?;
+    let space = process.address_space.as_mut().ok_or(ProcessError::InvalidState)?;
+    Ok(f(space, allocator))
+}
+
 /// Move an exited process into the deferred reaper queue. This is the only path
 /// from task termination to resource reclamation; it never destroys directly.
 pub fn queue_process_for_reap(pid: u32) -> Result<(), ProcessError> {
@@ -1140,6 +1354,7 @@ mod tests {
         prepare_scheduler();
 
         let (pid, handle) = create_process_with_task(
+            0,
             AddressSpace::for_test(0x1000),
             0x2000,
             0x3000,
@@ -1173,9 +1388,11 @@ mod tests {
         let _guard = TEST_LOCK.lock().unwrap();
         prepare_scheduler();
         let first_pid = create_prepared_process(
+            0,
             AddressSpace::for_test(0xD100), 0xE100, 0xF100, ProcessFileTable::new(),
         ).unwrap();
         let second_pid = create_prepared_process(
+            0,
             AddressSpace::for_test(0xD200), 0xE200, 0xF200, ProcessFileTable::new(),
         ).unwrap();
         let first = pin_process(first_pid).unwrap();
@@ -1201,6 +1418,7 @@ mod tests {
         let _guard = TEST_LOCK.lock().unwrap();
         prepare_scheduler();
         let pid = create_prepared_process(
+            0,
             AddressSpace::for_test(0xD300), 0xE300, 0xF300, ProcessFileTable::new(),
         ).unwrap();
         let initial_pin = pin_process(pid).unwrap();
@@ -1243,6 +1461,7 @@ mod tests {
         let _guard = TEST_LOCK.lock().unwrap();
         prepare_scheduler();
         let pid = create_prepared_process(
+            0,
             AddressSpace::for_test(0xD000),
             0xE000,
             0xF000,
@@ -1264,6 +1483,7 @@ mod tests {
         prepare_scheduler();
 
         let (pid, handle) = create_process_with_task(
+            0,
             AddressSpace::for_test(0xA000),
             0xB000,
             0xC000,
@@ -1292,6 +1512,7 @@ mod tests {
         prepare_scheduler();
 
         let (pid, handle) = create_process_with_task(
+            0,
             AddressSpace::for_test(0x4000),
             0x5000,
             0x6000,
@@ -1320,6 +1541,7 @@ mod tests {
         let deferred_before = reaper_deferred_count();
 
         let (pid, handle) = create_process_with_task(
+            0,
             AddressSpace::for_test(0x7000),
             0x8000,
             0x9000,
@@ -1365,6 +1587,7 @@ mod tests {
         prepare_scheduler();
 
         let (pid, handle) = create_process_with_task(
+            0,
             AddressSpace::for_test(0x51000),
             0x52000,
             0x53000,
@@ -1392,6 +1615,7 @@ mod tests {
         prepare_scheduler();
 
         let (pid, handle) = create_process_with_task(
+            0,
             AddressSpace::for_test(0x61000),
             0x62000,
             0x63000,
@@ -1430,6 +1654,7 @@ mod tests {
         prepare_scheduler();
 
         let (pid, _handle) = create_process_with_task(
+            0,
             AddressSpace::for_test(0x7000),
             0x8000,
             0x9000,

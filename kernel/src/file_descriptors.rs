@@ -15,12 +15,13 @@ pub enum FileTableError {
     TooManyOpenFiles,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Entry {
     descriptor: u32,
     handle: FileHandle,
 }
 
+#[derive(Clone, Copy)]
 pub struct ProcessFileTable {
     entries: [Option<Entry>; MAX_PROCESS_FILES],
     next_descriptor: u32,

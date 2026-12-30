@@ -1224,6 +1224,9 @@ pub extern "C" fn systemes_task_exit_handler() -> usize {
                 {
                     // P0-D: only the final thread hands the process to the CPU-affine reaper.
                     let _ = crate::process::queue_process_for_reap(pid);
+                    // Wake any task waiting for this child via waitpid so it can
+                    // collect the exit status without blocking the kernel.
+                    crate::process::wake_waiters_for(pid);
                 }
             }
         }

@@ -18,6 +18,20 @@ pub const SYS_UNLINK: u64 = 11;
 pub const SYS_RMDIR: u64 = 12;
 pub const SYS_TRUNCATE: u64 = 13;
 pub const SYS_EXEC: u64 = 14;
+pub const SYS_MMAP: u64 = 15;
+pub const SYS_MUNMAP: u64 = 16;
+pub const SYS_BRK: u64 = 17;
+pub const SYS_FORK: u64 = 18;
+pub const SYS_WAITPID: u64 = 19;
+
+/// Memory-protection flags for `mmap`. `PROT_WRITE | PROT_EXEC` is rejected by
+/// the kernel (W^X).
+pub const PROT_READ: u64 = 0x1;
+pub const PROT_WRITE: u64 = 0x2;
+pub const PROT_EXEC: u64 = 0x4;
+
+/// Mapping flags for `mmap`. Only anonymous mappings are supported.
+pub const MAP_ANONYMOUS: u64 = 0x20;
 
 #[inline(always)]
 pub unsafe fn syscall3(number: u64, a1: u64, a2: u64, a3: u64) -> i64 {
@@ -29,6 +43,42 @@ pub unsafe fn syscall3(number: u64, a1: u64, a2: u64, a3: u64) -> i64 {
             in("rdi") a1,
             in("rsi") a2,
             in("rdx") a3,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    result
+}
+
+#[inline(always)]
+pub unsafe fn syscall0(number: u64) -> i64 {
+    let result: i64;
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") number as i64 => result,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    result
+}
+
+#[inline(always)]
+pub unsafe fn syscall6(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> i64 {
+    let result: i64;
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") number as i64 => result,
+            in("rdi") a1,
+            in("rsi") a2,
+            in("rdx") a3,
+            in("r10") a4,
+            in("r8") a5,
+            in("r9") a6,
             lateout("rcx") _,
             lateout("r11") _,
             options(nostack),
@@ -91,6 +141,37 @@ pub fn truncate(path: &[u8], size: u32) -> i64 {
 /// negative errno is returned in `RAX`.
 pub fn exec(path: &[u8]) -> i64 {
     unsafe { syscall3(SYS_EXEC, path.as_ptr() as u64, path.len() as u64, 0) }
+}
+
+/// Create an anonymous, page-aligned user mapping. Returns the mapped virtual
+/// address, or a negative errno.
+pub fn mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> i64 {
+    unsafe { syscall6(SYS_MMAP, addr, length, prot, flags, fd, offset) }
+}
+
+/// Unmap the pages overlapping `[addr, addr + length)`. Returns `0` on
+/// success, or a negative errno.
+pub fn munmap(addr: u64, length: u64) -> i64 {
+    unsafe { syscall3(SYS_MUNMAP, addr, length, 0) }
+}
+
+/// Establish or query the program break. With `addr == 0` returns the current
+/// break; otherwise sets it to `addr` and returns the new break, or a negative
+/// errno.
+pub fn brk(addr: u64) -> i64 {
+    unsafe { syscall3(SYS_BRK, addr, 0, 0) }
+}
+
+/// Create a child process as a copy of the caller. Returns the child's PID to
+/// the parent and `0` to the child, or a negative errno.
+pub fn fork() -> i64 {
+    unsafe { syscall0(SYS_FORK) }
+}
+
+/// Wait for child `pid` to terminate and write its exit status to `*status`.
+/// Returns the child's PID, or a negative errno.
+pub fn waitpid(pid: u64, status: *mut u64, options: u64) -> i64 {
+    unsafe { syscall3(SYS_WAITPID, pid, status as u64, options) }
 }
 
 pub fn close(fd: i64) -> i64 {

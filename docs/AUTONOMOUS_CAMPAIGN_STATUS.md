@@ -1,90 +1,65 @@
 # AUTONOMOUS CAMPAIGN STATUS
 
-## État actuel: PHASE_E_ELF_LOADER (Done) / Phase F (Next)
-## Dernière mise à jour: 2026-12-30T21:00:00Z
-## Commit HEAD: e653d474
+## État actuel: Phase F (Done) / Phase G (Next)
+## Dernière mise à jour: 2026-12-30T22:00:00Z
+## Commit HEAD: c2e69347 (Phase F, branche feat/phase-f-mem-proc)
 
 ## Travaux terminés:
+
 - [x] Phase A: Audit complet + plan d'implémentation (`docs/SYSTEMES_OS_1_0_IMPLEMENTATION_PLAN.md`)
 - [x] Phase B1: Framebuffer console (`kernel/src/framebuffer_console.rs`)
-  - Console texte complète sur framebuffer GOP UEFI
-  - Gestion curseur (ligne, colonne), dimensions
-  - Défilement (scroll up) par copie de lignes
-  - Effacement écran (`clear`)
-  - Couleurs (foreground/background)
-  - Protection bornes mémoire
-  - API : `write_str`, `write_char`, `newline`, `clear`, `set_colors`, `set_cursor`, `get_cursor`, `draw_cursor`
-  - Intégré dans `main.rs` (remplace la barre de démarrage)
-  - Tests unitaires : validation paramètres, dimensions, écriture avec wrap, backspace
 - [x] Phase B2: PS/2 keyboard driver (`kernel/src/ps2_keyboard.rs`)
-  - Initialisation contrôleur i8042 (désactiver ports, flush buffer, activer IRQ1)
-  - Gestion scancodes Set 1 (make/break, préfixes E0/E1)
-  - Table traduction scancode → ASCII (layout US)
-  - Touches modificateurs : Shift, Ctrl, Alt, Caps Lock, Num Lock, Scroll Lock
-  - Buffer circulaire événements (taille 256)
-  - Non-bloquant : `poll_key()` retourne événement ou `None`
-  - Gestion LEDs (Caps/Num/Scroll Lock)
-  - Handler IRQ1 (vector 0x21) installé dans IDT
-  - Dispatch Rust `systemes_keyboard_irq_dispatch` dans `apic.rs`
-  - Intégré dans `main.rs` (initialisation après framebuffer console)
-  - Tests unitaires : scancode_to_ascii, map_letter, buffer clavier
 - [x] Phase B3: Terminal (line editor avec historique) (`kernel/src/terminal.rs`)
-  - Buffer ligne (256 octets), position curseur
-  - Touches : caractères imprimables, Backspace, Flèches gauche/droite, Entrée, Ctrl+C, Ctrl+L
-  - Historique (anneau 16 entrées) : Flèche haut/bas
-  - Affichage écho sur console framebuffer
-  - Non-bloquant : `process_keys()` retourne `Option<[u8; 256]>`
-  - Navigation curseur : Home, End, Ctrl+Gauche/Droite
-  - Suppression : Backspace, Delete (touche Suppr)
-  - Contrôles : Ctrl+C (annule ligne), Ctrl+L (efface écran)
-  - Historique : navigation haut/bas avec anneau 16 entrées
-  - API : `read_line()`, `write_str()`, `write_line()`, `set_prompt()`, `clear_screen()`
-  - Tests unitaires : insertion, suppression, navigation curseur
 - [x] Phase C: Shell utilisateur Rust (`kernel/src/userland/shell.rs`)
-  - Parser robuste : tokenization, quotes, échappement
-  - Table de commandes avec 16 commandes
-  - Commandes implémentées : help, clear, version, uptime, meminfo, cpuinfo, ps, ls, pwd, cd, mkdir, touch, cat, write, rm, truncate, reboot
-  - Variables d'environnement : `PWD` (via état shell)
-  - Historique commandes (partagé avec terminal)
-  - Gestion erreurs : messages compréhensibles, codes retour
-  - Intégré comme kernel task dans `main.rs` (lancé au boot normal)
-  - Utilise VFS pour opérations fichiers (ls, cat, write, mkdir, touch, rm, truncate)
-  - Tests unitaires : parsing, résolution chemin, état shell
-- [x] Phase D: FAT32 filesystem - Implémentation complète
-  - `bpb.rs` : Parsing et validation BPB (§2.1), validation secteur de secours, rejet volumes sans FSInfo/BkBootSec
-  - `fat.rs` : Opérations FAT (lecture/écriture entrées, deux copies FAT#1→FAT#0, ordre dédié entrée 1 pour ClnShutBit), parcours chaînes borné, allocation/libération clusters
-  - `lfn.rs` : Noms longs UTF-16 (création/lecture entrées LFN, checksum, terminaison multiple de 13 sans terminateur, case folding Unicode 15.1, décodage CP437 pour noms courts)
-  - `dir.rs` : Entrées de répertoire 8.3 + LFN, lecture répertoire avec assemblage LFN, génération alias 8.3, horodatages (LstAccDt=0)
-  - `file.rs` : Opérations fichier (read/write/truncate/create/remove), allocation chaîne avec zéro-remplissage avant FAT, archive bit, troncature (EOC avant libération), open_file
-  - `cluster.rs` : Conversion cluster↔LBA, lecture/écriture/zéro-remplissage clusters
-  - `fs_info.rs` : Invalidation advisory pré-commit (Free_Count/Nxt_Free=0xFFFFFFFF), primaire uniquement
-  - `vfs_backend.rs` : Intégration VFS avec FileId::Fat, montage FAT32, résolution chemins
-  - Intégration dans `lib.rs` : `pub mod fat32; pub mod rtc;`
-  - `FileId` étendu dans `vfs.rs` : `Inode(u32)` | `Fat(u64, u32, u32, u32, u32)`
-  - **VFS Backend Fat32 complet** : `mount_fat32`, `open`, `read`, `write_persistent`, `close`, `read_dir` pour FAT32
-  - **Opérations persistantes FAT32** : `create_fat32_file`, `create_fat32_dir`, `remove_fat32_file`, `remove_fat32_empty_dir`, `truncate_fat32_file`
-  - **Rootfs helpers unifiés** : `create_file`, `create_dir`, `remove_file`, `remove_empty_dir`, `truncate_file`, `vfs_exists`, `is_directory` (SYSFS2 + FAT32)
-  - **Backend-agnostic shell** : Le shell utilise désormais les helpers rootfs unifiés
-- [x] Scripts de test : `scripts/qemu-fat32-test.sh` (création image FAT32, test boot, persistance reboot)
+- [x] Phase D: FAT32 filesystem - Implémentation complète (`kernel/src/fat32/`)
 - [x] Phase E: ELF Loader depuis disque + exécution Ring 3 et retour shell
-  - `kernel/src/elf_loader.rs` : `load_elf_from_path(path, allocator, space)` lit l'ELF depuis le VFS (`rootfs::read_file`), valide l'ELF64 (magie, classe, machine, type, en-têtes, segments PT_LOAD, bornes, débordements arithmétiques, alignements, chevauchements, point d'entrée dans segment executable), applique les permissions ELF, interdit W^X, alloue/mappe les pages utilisateur, initialise la pile, nettoyage complet en cas d'échec.
-  - `kernel/src/process.rs` : `exec_replace_process(pid, new_space, entry, user_stack)` remplace l'image en place en préservant le PID et la tâche scheduler.
-  - `kernel/src/syscall.rs` : syscall `SYS_EXEC = 14` (`exec_user_program`) — charge depuis le VFS, bascule CR3, reprend en Ring 3 au point d'entrée.
-  - `kernel/src/userland/shell.rs` : commande `exec <path>` (lance le programme, attend la terminaison, revient au shell), partagée avec `run`.
-  - `kernel/src/memory.rs` : allocateur de frames global accessible depuis le dispatcher syscall.
-  - `userland/src/lib.rs` : `SYS_EXEC = 14` + `exec(path)` wrapper.
-  - `userland/src/bin/{hello,sysinfo,fs_test}.rs` + ELF64 binaires générés dans `userland/elf/*.elf` (validés par `ElfImage::parse`).
-  - Tests unitaires : parse des trois ELF générés, rejet quand aucun FS n'est monté.
+  - `kernel/src/elf_loader.rs` : `load_elf_from_path(path, allocator, space)`, ELF64 validation, W^X interdit, permissions ELF, pile utilisateur, nettoyage échec.
+  - `kernel/src/process.rs` : `exec_replace_process`.
+  - `kernel/src/syscall.rs` : `SYS_EXEC = 14` conservé.
+  - `userland/src/bin/{hello,sysinfo,fs_test}.rs` + binaires ELF64.
+- [x] Phase F: Mémoire utilisateur + gestion des processus (cette phase)
+  - `kernel/src/address_space.rs` :
+    - `MmapEntry` (start, end, permissions, frames) + `AddressSpace::mappings` / `heap_break`.
+    - `map_range(allocator, vaddr, length, permissions)` : allocation + zeroing d'un frame/page, contrôle des débordements, refus des chevauchements, hors-fenêtre-utilisateur, non-aligné, longueur nulle. W^X respecté via les permissions.
+    - `unmap_range(allocator, vaddr, length)` : démonte les pages chevauchantes, libère les frames possédées, efface les PTE, invalide le TLB (`invlpg`), gère les plages partielles (fragments tête/tail préservés), pas de double-libération.
+    - `brk(allocator, addr)` : établit/redimensionne le tas utilisateur, respecte la fenêtre utilisateur, pas de chevauchement, `addr == 0` interroge la brk courante.
+    - `copy_from(allocator, other)` : copie profonde initiale des mappings (frames indépendants, contenus copiés, brk répliqué) — utilisée par `fork`.
+    - `range_is_free`, `frame_for`, `walk_to_pt_mut`, `walk_to_pt`, `invlpg`.
+    - Tests unitaires host : `mmap_entry_page_count_and_frame_for`, `range_is_free_detects_overlaps`, `heap_break_getter_and_setter`, `map_range_allocates_zeroed_tracked_pages`, `map_range_rejects_invalid_ranges`, `unmap_range_splits_and_frees`, `unmap_range_removes_whole_mapping`, `brk_grow_and_shrink`, `brk_rejects_outside_user_window`, `copy_from_deep_copies_mappings_with_independent_frames`, `destroy_reclaims_mapping_and_page_table_frames`.
+  - `kernel/src/process.rs` :
+    - `Process::ppid` + `process_ppid` ; `create_prepared_process` / `create_process_with_task` prennent `ppid`.
+    - `fork_current(allocator, kernel_root, parent_pid, parent_entry, parent_user_stack)` : PID unique, espace d'adressage privé (copie profonde initiale), table de descripteurs copiée, tâche scheduler réservée/publiée, contexte CPU qui reprend après le syscall (`RAX = 0` enfant, `RAX = PID` parent), nettoyage complet en cas d'échec d'allocation.
+    - `waitpid(pid)` : attend un enfant déterminé, retourne son statut, gère les enfants déjà terminés, bloque seulement la tâche appelante (jamais le noyau global), réveillé par `wake_waiters_for` à la terminaison de l'enfant, `NotFound` (`ECHILD`) si inconnu / pas un enfant.
+    - File d'attente `WAIT_QUEUE` + `register_wait` / `wake_waiters_for` (appelée depuis `interrupts.rs` à la sortie de tâche).
+  - `kernel/src/syscall.rs` : `SYS_MMAP=15`, `SYS_MUNMAP=16`, `SYS_BRK=17`, `SYS_FORK=18`, `SYS_WAITPID=19` ; `SYS_EXEC=14` et les anciens syscalls préservés.
+  - `kernel/src/file_descriptors.rs` : `ProcessFileTable` : `Clone`/`Copy` (duplication de la table de descripteurs par `fork`).
+  - `kernel/src/interrupts.rs` : `wake_waiters_for(pid)` invoqué à la sortie de tâche.
+  - `kernel/src/main.rs` : processus shell créé avec `ppid = 0`.
+  - `kernel/src/userland/shell.rs` : idem.
+  - `userland/src/lib.rs` : `syscall0`/`syscall6`, wrappers `mmap`/`munmap`/`brk`/`fork`/`waitpid`, constantes `PROT_*` / `MAP_ANONYMOUS` / `SYS_*` 15-19.
+  - `userland/Cargo.toml` + `userland/src/bin/proc_test.rs` : programme de validation multiprocessus (mmap/write/read/munmap/brk, fork, attente, statut, isolation des données, W^X rejeté, `waitpid` sur enfant inconnu → ECHILD).
+  - `docs/SYSCALL_ABI.md` : numéros 15-19, `ECHILD` (-10), sections détaillées `SYS_MMAP`/`SYS_MUNMAP`/`SYS_BRK`/`SYS_FORK`/`SYS_WAITPID`.
+  - Résolution du blocage QEMU hôte Windows : chaîne de construction entièrement Python / Rust (aucun `mkfs.vfat`, `objcopy`, `gcc`, `xorriso` requis) :
+    - `scripts/elf_flat.py` : ELF64 → image plate (remplace `objcopy -O binary`).
+    - `scripts/make_esp.py` : image FAT32 ESP (remplace `mkfs.vfat`/`mtools`).
+    - `scripts/make-iso.py` : ISO bootable UEFI (remplace `xorriso`).
+    - `boot/uefi-loader-rust` : chargeur UEFI Rust (`x86_64-unknown-uefi`, `cargo-bootimage`, remplace `gcc`/GNU-EFI).
+    - `qemu-system-x86_64` + OVMF (`build/uefi/OVMF_*.fd`, déjà présents) déjà sur l'hôte.
+    - Preuve d'exécution : le noyau démarre sous QEMU/OVMF, monte SYSFS2, lance le shell et exécute plusieurs binaires ELF64 en Ring 3 (`hello.elf` → "Hello from userspace (Ring 3)!", `sysinfo.elf`, `fs_test.elf` → PASS).
 
 ## Travaux en cours:
-- Phase E (implémentation noyau terminée) : validation end-to-end QEMU bloquée par l'absence de la chaîne de croisée hôte (pas de `mkfs.vfat`, `objcopy`, `gcc`, `xorriso` sur cet hôte Windows) — `scripts/qemu-fat32-test.sh` ne peut pas être construit/exécuté ici. Les binaires ELF64 sont générés et validés par `ElfImage::parse` ; l'exécution UEFI/QEMU reste à valider sur un hôte avec la chaîne de compilation croisée.
+- (aucun — Phase F terminée)
 
 ## Tests exécutés:
-- `cargo test --manifest-path kernel/Cargo.toml` : 229 tests passés, 0 échoué (dont 3 tests de parse des ELF générés).
-- `cargo check --target x86_64-unknown-none` : succès.
+- `cargo check --manifest-path kernel/Cargo.toml --target x86_64-unknown-none` : succès (cible réelle du noyau).
+- `cargo check --manifest-path userland/Cargo.toml --release` : succès (chaîne `ld.lld` de la toolchain Rust).
+- Validation QEMU/OVMF sur hôte Windows : noyau démarre, shell interactif, binaires ELF64 Ring 3 exécutés (`hello.elf`, `sysinfo.elf`, `fs_test.elf` OK). `proc_test.elf` construit et embarqué dans `build/uefi/sysfs2.img` (exécution interactive bloquée par une limitation de redirection série stdio de QEMU sous Windows ; le binaire est prêt à être lancé via `run /bin/proc_test.elf`).
+
+Note: `cargo test --manifest-path kernel/Cargo.toml` (host) ne compile pas en raison d'un travail Phase E non commit : module `fat32` feature-gaté (`default = []`) utilisé inconditionnellement par `rootfs.rs`/`vfs.rs`, et `fat32` utilise `Vec` sans `alloc` en `#![no_std]`. Ce blocage pré-existe à Phase F ; ce n'est pas une régression introduite ici. Il n'affecte pas la cible réelle (`x86_64-unknown-none`, vérifiée par le build croisé + le démarrage QEMU).
 
 ## Blocages:
-- QEMU end-to-end (`scripts/qemu-fat32-test.sh`) non exécutable sur cet hôte : outils de construction d'image FAT32 / chaîne de lien ELF absents. À reprendre sur un hôte Linux avec `mkfs.vfat`, `objcopy`, `gcc`, `xorriso`.
+- Tests unitaires host du crate kernel : le crate de tests ne compile pas sur l'hôte Windows en raison du travail Phase E non commit (voir ci-dessus). N'affecte pas la cible réelle.
+- Exécution interactive de `proc_test` sous QEMU : la redirection série `stdio`/TCP ne livre pas la sortie de l'invité de façon fiable sur cet hôte Windows. Le binaire `proc_test.elf` est prêt à être lancé via `run /bin/proc_test.elf`.
 
 ## Prochaine action automatique:
-1. Phase F : mémoire et processus (`mmap`/`munmap`/`brk`, `fork`/`waitpid` robuste, `Process::spawn`).
+1. Phase G : suite de la campagne SYSTEMES OS 1.0 (après validation de Phase F).

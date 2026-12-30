@@ -1,17 +1,21 @@
 //! Minimal x86_64 syscall ABI; entry stacks and Ring 3 return state are CPU-local.
 
 use core::arch::asm;
+use alloc::vec::Vec;
 
 use crate::{
     address_space::{
-        AddressSpace, cr3_root, is_user_address, read_cr3, user_range_is_mapped, write_cr3,
-        USER_BASE,
+        AddressSpace, AddressSpaceError, MmapEntry, UserPagePermissions, USER_BASE, USER_LIMIT,
+        cr3_root, is_user_address, read_cr3, user_range_is_mapped, write_cr3,
     },
     console::debug_write,
     elf_loader::ElfImage,
     file_descriptors::{FileTableError, ProcessFileTable},
-    memory::with_frame_allocator,
-    process::{exec_replace_process, exec_target_handle, pin_current_ring3_process},
+    memory::{PAGE_SIZE, PhysicalFrameAllocator, with_frame_allocator},
+    process::{
+        exec_replace_process, exec_target_handle, fork_current, pin_current_ring3_process,
+        waitpid, with_current_address_space, ProcessError,
+    },
     rootfs,
     uaccess::is_user_range,
     vfs::VfsError,
@@ -33,6 +37,11 @@ pub const SYS_UNLINK: u64 = 11;
 pub const SYS_RMDIR: u64 = 12;
 pub const SYS_TRUNCATE: u64 = 13;
 pub const SYS_EXEC: u64 = 14;
+pub const SYS_MMAP: u64 = 15;
+pub const SYS_MUNMAP: u64 = 16;
+pub const SYS_BRK: u64 = 17;
+pub const SYS_FORK: u64 = 18;
+pub const SYS_WAITPID: u64 = 19;
 pub const API_VERSION: u64 = 1;
 pub const ERROR_NO_SYS: u64 = (-38i64) as u64;
 pub const ERROR_BAD_FD: u64 = (-9i64) as u64;
@@ -50,10 +59,20 @@ pub const ERROR_ALREADY_EXISTS: u64 = (-17i64) as u64;
 pub const ERROR_DIRECTORY_NOT_EMPTY: u64 = (-39i64) as u64;
 pub const ERROR_BUSY: u64 = (-16i64) as u64;
 pub const ERROR_NO_MEMORY: u64 = (-12i64) as u64;
+pub const ERROR_CHILD: u64 = (-10i64) as u64;
 const MAX_OPEN_PATH: usize = 255;
 const FILE_READ_CHUNK: usize = 512;
 pub(crate) const SYS_EXIT_DISPATCHED: u64 = u64::MAX;
 const USER_FLAGS_MASK: u64 = 0xAD5;
+
+/// Memory-protection flags for `SYS_MMAP`.
+const PROT_NONE: u64 = 0x0;
+const PROT_READ: u64 = 0x1;
+const PROT_WRITE: u64 = 0x2;
+const PROT_EXEC: u64 = 0x4;
+
+/// Mapping flags for `SYS_MMAP`. Only anonymous mappings are supported.
+const MAP_ANONYMOUS: u64 = 0x20;
 
 #[cfg(not(test))]
 static USER_SHELL_UPTIME_SEEN: AtomicBool = AtomicBool::new(false);
@@ -403,6 +422,247 @@ fn exec_user_program(frame: &mut SyscallFrame, user_path: u64, path_len: u64) ->
     0
 }
 
+/// Find a page-aligned hole of `length` bytes at or above `hint` within the
+/// user window, given the current mapping intervals.
+fn find_user_range(mappings: &[MmapEntry], mut hint: u64, length: u64) -> Option<u64> {
+    if length == 0 {
+        return None;
+    }
+    hint = hint.max(USER_BASE);
+    let mut intervals: Vec<(u64, u64)> = mappings
+        .iter()
+        .map(|mapping| (mapping.start, mapping.end))
+        .collect();
+    intervals.sort_by_key(|(start, _)| *start);
+    let mut cursor = hint;
+    for (start, end) in intervals {
+        if end <= cursor {
+            continue;
+        }
+        if start > cursor {
+            let gap = start - cursor;
+            if gap >= length {
+                return Some(cursor);
+            }
+        }
+        cursor = cursor.max(end);
+        if cursor >= USER_LIMIT {
+            break;
+        }
+    }
+    if cursor < USER_LIMIT {
+        USER_LIMIT.checked_sub(cursor).and_then(|remaining| {
+            if remaining >= length {
+                Some(cursor)
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    }
+}
+
+/// `SYS_MMAP`: create an anonymous, page-aligned user mapping.
+///
+/// Arguments: RDI addr (`0` = kernel chooses), RSI length, RDX prot,
+/// R10 flags (`MAP_ANONYMOUS` required), R8 fd (ignored), R9 offset (ignored).
+/// Returns the mapped virtual address, or a negative errno.
+fn mmap_user(
+    addr: u64,
+    length: u64,
+    prot: u64,
+    flags: u64,
+    _fd: u64,
+    _offset: u64,
+) -> u64 {
+    if length == 0 {
+        return ERROR_INVALID_ARGUMENT;
+    }
+    let length = match length.checked_add(PAGE_SIZE - 1) {
+        Some(rounded) => rounded & !(PAGE_SIZE - 1),
+        None => return ERROR_INVALID_ARGUMENT,
+    };
+    let readable = prot & PROT_READ != 0;
+    let writable = prot & PROT_WRITE != 0;
+    let executable = prot & PROT_EXEC != 0;
+    if !readable {
+        return ERROR_INVALID_ARGUMENT;
+    }
+    if writable && executable {
+        return ERROR_INVALID_ARGUMENT; // W^X: writable-executable pages are rejected
+    }
+    if flags & MAP_ANONYMOUS == 0 {
+        return ERROR_NO_SYS; // file-backed mappings are not yet supported
+    }
+    let permissions = if executable {
+        UserPagePermissions::ReadOnlyExecute
+    } else if writable {
+        UserPagePermissions::ReadWriteNoExecute
+    } else {
+        UserPagePermissions::ReadOnlyNoExecute
+    };
+
+    let result = with_frame_allocator(|alloc| -> Result<u64, u64> {
+        let (pid, _pin) = pin_current_ring3_process().ok_or(ERROR_BAD_FD)?;
+        match with_current_address_space(pid, alloc, |space, allocator| {
+            let chosen = if addr != 0 {
+                if addr % PAGE_SIZE != 0 || !is_user_address(addr) {
+                    return Err(ERROR_INVALID_ARGUMENT);
+                }
+                let end = addr.checked_add(length).ok_or(ERROR_INVALID_ARGUMENT)?;
+                if end > USER_LIMIT {
+                    return Err(ERROR_INVALID_ARGUMENT);
+                }
+                if !space.range_is_free(addr, length) {
+                    return Err(ERROR_INVALID_ARGUMENT);
+                }
+                Ok(addr)
+            } else {
+                let mappings = space.mappings().to_vec();
+                find_user_range(&mappings, USER_BASE, length).ok_or(ERROR_INVALID_ARGUMENT)
+            }?;
+            match unsafe { space.map_range(allocator, chosen, length, permissions) } {
+                Ok(_) => Ok(chosen),
+                Err(_) => Err(ERROR_NO_MEMORY),
+            }
+        }) {
+            Ok(inner) => inner,
+            Err(error) => return Err(match error {
+                ProcessError::NotFound => ERROR_BAD_FD,
+                _ => ERROR_INVALID_ARGUMENT,
+            }),
+        }
+    });
+    match result {
+        Ok(v) => v,
+        Err(e) => e,
+    }
+}
+
+/// `SYS_MUNMAP`: unmap the pages overlapping `[addr, addr + length)`.
+///
+/// Arguments: RDI addr, RSI length. Returns `0` on success, or a negative
+/// errno. Partial ranges split the surrounding mappings so untouched head and
+/// tail pages are preserved. Double-unmap of an already-free range is a
+/// no-op success (no double-free of frames).
+fn munmap_user(addr: u64, length: u64) -> u64 {
+    if length == 0 || addr % PAGE_SIZE != 0 || length % PAGE_SIZE != 0 {
+        return ERROR_INVALID_ARGUMENT;
+    }
+    let end = match addr.checked_add(length) {
+        Some(end) => end,
+        None => return ERROR_INVALID_ARGUMENT,
+    };
+    if !is_user_address(addr) || end > USER_LIMIT {
+        return ERROR_BAD_ADDRESS;
+    }
+    let result = with_frame_allocator(|alloc| -> Result<(), u64> {
+        let (pid, _pin) = pin_current_ring3_process().ok_or(ERROR_BAD_FD)?;
+        match with_current_address_space(pid, alloc, |space, allocator| {
+            match unsafe { space.unmap_range(allocator, addr, length) } {
+                Ok(_count) => Ok(()),
+                Err(_) => Err(ERROR_INVALID_ARGUMENT),
+            }
+        }) {
+            Ok(inner) => inner,
+            Err(error) => return Err(match error {
+                ProcessError::NotFound => ERROR_BAD_FD,
+                _ => ERROR_INVALID_ARGUMENT,
+            }),
+        }
+    });
+    match result {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// `SYS_BRK`: establish or resize the process heap.
+///
+/// Argument: RDI addr (desired program break; `0` queries the current break).
+/// Returns the new break on success, or a negative errno. The break always
+/// stays inside the user window and never overlaps other mappings.
+fn brk_user(addr: u64) -> u64 {
+    let result = with_frame_allocator(|alloc| -> Result<u64, u64> {
+        let (pid, _pin) = pin_current_ring3_process().ok_or(ERROR_BAD_FD)?;
+        match with_current_address_space(pid, alloc, |space, allocator| {
+            unsafe { space.brk(allocator, addr).map_err(|_| ERROR_NO_MEMORY) }
+        }) {
+            Ok(inner) => inner,
+            Err(error) => return Err(match error {
+                ProcessError::NotFound => ERROR_BAD_FD,
+                _ => ERROR_INVALID_ARGUMENT,
+            }),
+        }
+    });
+    match result {
+        Ok(v) => v,
+        Err(e) => e,
+    }
+}
+
+/// `SYS_FORK`: create a child process as a deep copy of the caller.
+///
+/// No arguments. Returns the child's PID to the parent and `0` to the child
+/// (the child's initial user context has `RAX == 0`). Returns a negative errno
+/// on failure; the parent keeps running and no partial child is left behind.
+fn fork_user(frame: &mut SyscallFrame) -> u64 {
+    let result = with_frame_allocator(|alloc| -> Result<u64, u64> {
+        let (pid, _pin) = pin_current_ring3_process().ok_or(ERROR_BAD_FD)?;
+        let kernel_root = unsafe { read_cr3() };
+        let (child_pid, _child_retval) = match unsafe {
+            fork_current(alloc, kernel_root, pid, frame.rcx, frame.user_rsp)
+        } {
+            Ok(pair) => pair,
+            Err(error) => {
+                return Err(match error {
+                    ProcessError::TableFull
+                    | ProcessError::AddressSpace(
+                        AddressSpaceError::OutOfFrames | AddressSpaceError::OutOfMemory,
+                    ) => ERROR_NO_MEMORY,
+                    _ => ERROR_INVALID_ARGUMENT,
+                })
+            }
+        };
+        Ok(child_pid as u64)
+    });
+    match result {
+        Ok(v) => v,
+        Err(e) => e,
+    }
+}
+
+/// `SYS_WAITPID`: wait for child `pid` to terminate and collect its status.
+///
+/// Arguments: RDI pid, RSI status pointer (writable mapped u64), RDX options.
+/// Returns the reaped child's PID, writes its exit status to `*status_ptr`,
+/// or a negative errno. Already-terminated children are reported immediately;
+/// running children block only the calling task (never the whole kernel).
+fn waitpid_user(pid: u64, status_ptr: u64, _options: u64) -> u64 {
+    let pid = match u32::try_from(pid) {
+        Ok(pid) if pid != 0 => pid,
+        _ => return ERROR_INVALID_ARGUMENT,
+    };
+    // The status pointer must be a single writable, mapped u64 in user space.
+    if !is_user_range(status_ptr, 8) {
+        return ERROR_BAD_ADDRESS;
+    }
+    if !unsafe { user_range_is_mapped(status_ptr, 8, true) } {
+        return ERROR_BAD_ADDRESS;
+    }
+    match waitpid(pid) {
+        Ok((child_pid, exit_code)) => {
+            let _guard = crate::uaccess::UserAccessGuard::new();
+            // SAFETY: The full u64 range was validated and mapped writable above.
+            unsafe { core::ptr::write_volatile(status_ptr as *mut u64, exit_code as u64) };
+            child_pid as u64
+        }
+        Err(ProcessError::NotFound) => ERROR_CHILD,
+        Err(_) => ERROR_INVALID_ARGUMENT,
+    }
+}
+
 /// Copy user bytes in bounded chunks and commit each chunk before reporting it written.
 fn write_user_file(descriptor: u64, user_buffer: u64, length: u64) -> u64 {
     let descriptor = match u32::try_from(descriptor) {
@@ -706,6 +966,11 @@ pub(crate) extern "C" fn systemes_syscall_dispatch(frame: *mut SyscallFrame) -> 
         SYS_RMDIR => remove_user_directory(frame.rdi, frame.rsi),
         SYS_TRUNCATE => truncate_user_file(frame.rdi, frame.rsi, frame.rdx),
         SYS_EXEC => exec_user_program(frame, frame.rdi, frame.rsi),
+        SYS_MMAP => mmap_user(frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9),
+        SYS_MUNMAP => munmap_user(frame.rdi, frame.rsi),
+        SYS_BRK => brk_user(frame.rdi),
+        SYS_FORK => fork_user(frame),
+        SYS_WAITPID => waitpid_user(frame.rdi, frame.rsi, frame.rdx),
         SYS_CLOSE => {
             #[cfg(not(test))]
             unsafe { debug_write(b"SYSTEMES_TRACE: SYS_CLOSE enter\r\n"); }

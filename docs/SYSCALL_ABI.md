@@ -22,6 +22,11 @@ return. Pointer arguments must refer to mapped user memory.
 | 12 | `SYS_RMDIR` | `RDI`: user pointer to absolute UTF-8 path; `RSI`: path byte length (1–255) | `0` on durable empty-directory removal, or negative errno |
 | 13 | `SYS_TRUNCATE` | `RDI`: user pointer to absolute UTF-8 path; `RSI`: path byte length (1–255); `RDX`: new size in bytes (`u32`) | `0` on durable size change, or negative errno |
 | 14 | `SYS_EXEC` | `RDI`: user pointer to absolute UTF-8 path; `RSI`: path byte length (1–255) | `0` on success (control does not return to the caller's image); negative errno on failure |
+| 15 | `SYS_MMAP` | `RDI`: addr (`0` = kernel chooses), `RSI`: length, `RDX`: prot, `R10`: flags (`MAP_ANONYMOUS`), `R8`: fd (ignored), `R9`: offset (ignored) | Mapped virtual address, or negative errno |
+| 16 | `SYS_MUNMAP` | `RDI`: addr, `RSI`: length | `0` on success, or negative errno |
+| 17 | `SYS_BRK` | `RDI`: desired program break (`0` queries the current break) | New break, or negative errno |
+| 18 | `SYS_FORK` | — | Child's PID to the parent, `0` to the child, or negative errno |
+| 19 | `SYS_WAITPID` | `RDI`: pid, `RSI`: user pointer to a writable `u64` status, `RDX`: options | Reaped child's PID; `*status` receives its exit status; or negative errno |
 
 `SYS_UPTIME` reads the same monotonic Local APIC timer counter used by the scheduler; it does not read wall-clock time or dereference user memory. Convert to whole seconds with floor division (`ticks / 100`). The unsigned counter wraps modulo `2^64` after `u64::MAX`; callers comparing samples across wrap-around must use wrapping arithmetic.
 
@@ -37,6 +42,7 @@ Errors are returned in `RAX` as negative errno values:
 | Value | Name | Meaning |
 |---:|---|---|
 | `-5` | `EIO` | Serial input/output failure |
+| `-10` | `ECHILD` | `SYS_WAITPID`: no such child of the caller |
 | `-9` | `EBADF` | Unsupported file descriptor |
 | `-14` | `EFAULT` | Invalid, unmapped, or permission-incompatible user buffer |
 | `-19` | `ENODEV` | No mounted root filesystem |
@@ -60,13 +66,41 @@ kernel tasks. `SYS_UPTIME` is monotonic modulo its unsigned 64-bit wrap-around. 
 
 ## Périmètre non implémenté — ABI v1
 
-L'ABI v1 actuellement implémentée couvre les numéros **0 à 14** du tableau ci-dessus. Les appels suivants ne sont pas implémentés et aucun numéro ne leur est attribué par ce document :
+L'ABI v1 actuellement implémentée couvre les numéros **0 à 19** du tableau ci-dessus. Les appels suivants ne sont pas implémentés et aucun numéro ne leur est attribué par ce document :
 
-- Processus : `fork`, `waitpid`.
-- Mémoire : `mmap`, `munmap`, `brk`.
 - IPC/descripteurs : `pipe`, `dup`, `dup2`, `ioctl`.
 - Temps : `clock_gettime`, `nanosleep` en ABI utilisateur.
 - Répertoires : `chdir`, `getcwd`.
+
+### `SYS_MMAP` (numéro 15)
+
+`SYS_MMAP` crée un mapping anonyme (`MAP_ANONYMOUS` requis), aligné sur la page, dans l'espace virtuel utilisateur. Le noyau alloue et zéro une page physique par page du intervalle, vérifie que l'intervalle est à l'intérieur de la fenêtre utilisateur `[USER_BASE, USER_LIMIT)`, refuse tout chevauchement avec un mapping existant, détecte les dépassements d'entier et rejette les arguments invalides.
+
+Permissions (`RDX` prot) :
+- `PROT_READ | PROT_EXEC` → lecture seule, exécutable.
+- `PROT_READ | PROT_WRITE` → lecture/écriture, non exécutable.
+- `PROT_READ` seule → lecture seule, non exécutable.
+- `PROT_WRITE | PROT_EXEC` est refusé (W^X). `PROT_READ` est obligatoire.
+
+Le cache TLB est invalidé localement (`invlpg`) après le mapping.
+
+### `SYS_MUNMAP` (numéro 16)
+
+`SYS_MUNMAP` démonte les pages chevauchant `[addr, addr + length)`, libère les frames possédées, efface les entrées de table de pages et invalide le TLB (`invlpg`). Un intervalle partiel coupe le mapping existant en préservant les fragments de tête et de queue non touchés. La double libération d'un intervalle déjà libre est un succès sans effet (pas de double-libération de frames).
+
+### `SYS_BRK` (numéro 17)
+
+`SYS_BRK` établit ou redimensionne le tas utilisateur. Avec `addr == 0` il retourne la brk courante (sans la modifier). Sinon il positionne la brk à `addr` (alignée sur la page, dans la fenêtre utilisateur), en croissant (mapping de nouvelles pages lecture/écriture non-exécutables) ou en réduisant (démontage des pages au-dessus de `addr`). La brk ne chevauche jamais un autre mapping. Retourne la nouvelle brk.
+
+### `SYS_FORK` (numéro 18)
+
+`SYS_FORK` crée un processus enfant : PID unique, espace d'adressage privé qui est une **copie profonde initiale** de la mémoire utilisateur du parent (chaque page allouée et copiée, indépendance des données), copie de la table de descripteurs de fichiers, contexte CPU initialisé qui reprend à l'instruction juste après l'appel système, et réservation scheduler propre.
+
+Valeur de retour : le PID de l'enfant dans le parent, `0` dans l'enfant. En cas d'échec d'allocation partielle, aucun enfant n'est laissé derrière et le parent continue.
+
+### `SYS_WAITPID` (numéro 19)
+
+`SYS_WAITPID` attend la terminaison de l'enfant `pid`. Si l'enfant est déjà terminé, son statut est retourné immédiatement. S'il tourne encore, seule la tâche appelante est bloquée (elle cède au scheduller) ; le noyau dans son ensemble n'est jamais bloqué. Quand l'enfant sort, l'attendant est réveillé via `wake_waiters_for` et collecte le statut. Le statut est écrit dans le `u64` utilisateur pointé par `RSI`. Retourne le PID de l'enfant, ou `ECHILD` si `pid` n'est pas un enfant de l'appelant ou n'existe pas. Le réaper différé récupère le slot peu après, donc aucun zombie permanent.
 
 ### `SYS_EXEC` (numéro 14)
 
