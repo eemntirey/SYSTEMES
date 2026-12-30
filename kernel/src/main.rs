@@ -790,12 +790,19 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
         if let Some(madt) = discovered_madt.as_ref() {
             // SAFETY: MADT is validated, page tables are active, and interrupts remain disabled.
             match unsafe { systemes_kernel::apic::initialize_local_apic(madt, &mut frame_allocator, page_table_root) } {
-                Ok(()) => match unsafe { systemes_kernel::apic::calibrate_and_initialize_local_timer(100) } {
-                    Ok(_) => {
-                        unsafe { debug_write(b"SYSTEMES: Local APIC timer calibrated from PIT channel 2 at 100 Hz\r\n"); }
-                        apic_timer_ready = true;
+                Ok(()) => {
+                    // SAFETY: The IOAPIC MMIO page comes from the validated MADT and paging is active.
+                    match unsafe { systemes_kernel::apic::route_legacy_irq(madt, &mut frame_allocator, page_table_root, 1, 0x21) } {
+                        Ok(()) => unsafe { debug_write(b"SYSTEMES: IOAPIC IRQ1 routed to vector 0x21\r\n"); },
+                        Err(_) => unsafe { debug_write(b"SYSTEMES: IOAPIC IRQ1 routing unavailable\r\n"); },
                     }
-                    Err(_) => unsafe { debug_write(b"SYSTEMES: Local APIC timer calibration failed; timer remains disabled\r\n"); },
+                    match unsafe { systemes_kernel::apic::calibrate_and_initialize_local_timer(100) } {
+                        Ok(_) => {
+                            unsafe { debug_write(b"SYSTEMES: Local APIC timer calibrated from PIT channel 2 at 100 Hz\r\n"); }
+                            apic_timer_ready = true;
+                        }
+                        Err(_) => unsafe { debug_write(b"SYSTEMES: Local APIC timer calibration failed; timer remains disabled\r\n"); },
+                    }
                 },
                 Err(_) => unsafe { debug_write(b"SYSTEMES: Local APIC unavailable; timer remains disabled\r\n"); },
             }
@@ -1186,7 +1193,7 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
     if apic_timer_ready {
         if systemes_kernel::scheduler::initialize_cpu(bsp_cpu_index, &[]).is_ok() {
             systemes_kernel::scheduler::enable_preemption();
-            unsafe { debug_write(b"SYSTEMES: BSP scheduler initialized with shell task\r\n"); }
+            unsafe { debug_write(b"SYSTEMES: BSP scheduler initialized\r\n"); }
         } else {
             unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: BSP scheduler initialization failed\r\n"); }
             halt();

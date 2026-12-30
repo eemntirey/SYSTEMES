@@ -184,7 +184,10 @@ pub fn init_keyboard() -> Result<(), &'static str> {
     kbc_send_command(KBC_CMD_READ_CONFIG);
     let config = kbc_read_data();
 
-    let new_config = (config | KEYBOARD_CONFIG_PORT1_IRQ) & !KEYBOARD_CONFIG_PORT1_CLOCK & !KEYBOARD_CONFIG_PORT1_TRANSLATE;
+    // Keep controller translation enabled so the keys send Set 1 scancodes,
+    // which match the decoding table below.
+    let new_config = (config | KEYBOARD_CONFIG_PORT1_IRQ | KEYBOARD_CONFIG_PORT1_TRANSLATE)
+        & !KEYBOARD_CONFIG_PORT1_CLOCK;
     kbc_send_command(KBC_CMD_WRITE_CONFIG);
     kbc_send_data(new_config);
 
@@ -224,29 +227,43 @@ pub fn is_keyboard_initialized() -> bool {
 }
 
 pub fn handle_keyboard_irq() {
-    let scancode = unsafe { inb(KEYBOARD_DATA_PORT) };
-    process_scancode(scancode);
+    // Drain every pending byte of a multi-byte sequence from the controller.
+    for _ in 0..16 {
+        let status = unsafe { inb(KEYBOARD_STATUS_PORT) };
+        if status & STATUS_OUTPUT_FULL == 0 {
+            break;
+        }
+        // Ignore auxiliary (mouse) data when the status bit 5 is set.
+        if status & 0x20 != 0 {
+            continue;
+        }
+        let scancode = unsafe { inb(KEYBOARD_DATA_PORT) };
+        process_scancode(scancode);
+    }
 }
 
-fn process_scancode(scancode: u8) {
+fn process_scancode(raw: u8) {
     let mut state = KEYBOARD_STATE.lock();
 
-    if scancode == SCANCODE_EXTENDED {
+    if raw == SCANCODE_EXTENDED {
         state.extended_prefix = true;
         return;
     }
-    if scancode == SCANCODE_EXTENDED2 {
+    if raw == SCANCODE_EXTENDED2 || raw == 0xE1 {
+        // Pause/Break sentinel bytes carry no printable key.
         state.extended2_prefix = true;
         return;
     }
-    if scancode == SCANCODE_RELEASE {
+    if raw == SCANCODE_RELEASE {
+        // Set 2 release prefix; tolerated if translation is ever disabled.
         state.release_prefix = true;
         return;
     }
 
-    let pressed = !state.release_prefix;
+    // Translated Set 1: bit 7 marks a break (release) code.
+    let pressed = raw & 0x80 == 0;
+    let scancode = raw & 0x7F;
     let extended = state.extended_prefix;
-    let _extended2 = state.extended2_prefix;
 
     state.extended_prefix = false;
     state.extended2_prefix = false;
