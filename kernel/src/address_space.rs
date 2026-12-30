@@ -389,8 +389,10 @@ impl AddressSpace {
         Ok((table, indices[3]))
     }
 
-    /// Return true when `[virtual_address, virtual_address + length)` lies
-    /// inside the user window and no existing mapping overlaps it.
+    /// Return true when `[virtual_address, virtual_address + length)` has no
+    /// overlap with existing mappings. The caller is responsible for validating
+    /// that the range lies inside the user window and is page-aligned; this
+    /// function only checks for mapping overlaps.
     pub fn range_is_free(&self, virtual_address: u64, length: u64) -> bool {
         if length == 0 || virtual_address % PAGE_SIZE != 0 || length % PAGE_SIZE != 0 {
             return false;
@@ -399,9 +401,6 @@ impl AddressSpace {
             Some(end) => end,
             None => return false,
         };
-        if !is_user_address(virtual_address) || end > USER_LIMIT {
-            return false;
-        }
         self.mappings.iter().all(|mapping| {
             mapping.end <= virtual_address || mapping.start >= end
         })

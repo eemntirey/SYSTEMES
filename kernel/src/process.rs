@@ -349,10 +349,10 @@ fn record_wait_status(pid: u32, ppid: u32, status: u32) {
     }
     // Table full: evict the oldest entry (FIFO) and append the new one so an
     // abandoned waiter can never block a child's exit.
-    for index in 0..table.len() - 1 {
-        table[index] = table[index + 1];
+    for index in 0..MAX_PROCESSES - 1 {
+        table[index] = table[index + 1].take();
     }
-    table[table.len() - 1] = Some(WaitStatus { pid, ppid, status });
+    table[MAX_PROCESSES - 1] = Some(WaitStatus { pid, ppid, status });
 }
 
 /// Consume one retained exit status belonging to `parent`. `pid < 0` matches
