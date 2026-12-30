@@ -53,6 +53,7 @@ pub enum ProcessState {
 /// it never owns or frees these resources.
 pub struct Process {
     pid: u32,
+    ppid: u32,
     state: ProcessState,
     address_space: Option<AddressSpace>,
     entry: u64,
@@ -74,6 +75,7 @@ pub struct Process {
 impl Process {
     fn new(
         pid: u32,
+        ppid: u32,
         address_space: AddressSpace,
         entry: u64,
         user_stack: u64,
@@ -82,6 +84,7 @@ impl Process {
     ) -> Self {
         Self {
             pid,
+            ppid,
             state: ProcessState::Prepared,
             address_space: Some(address_space),
             entry,
@@ -104,6 +107,7 @@ impl Process {
     }
 
     pub const fn pid(&self) -> u32 { self.pid }
+    pub const fn ppid(&self) -> u32 { self.ppid }
     pub const fn state(&self) -> ProcessState { self.state }
     pub const fn entry(&self) -> u64 { self.entry }
     pub const fn user_stack(&self) -> u64 { self.user_stack }
@@ -134,6 +138,7 @@ impl ProcessTable {
 
     fn insert(
         &mut self,
+        ppid: u32,
         address_space: AddressSpace,
         entry: u64,
         user_stack: u64,
@@ -152,6 +157,7 @@ impl ProcessTable {
         }
         self.slots[slot] = Some(Process::new(
             pid,
+            ppid,
             address_space,
             entry,
             user_stack,
@@ -217,6 +223,7 @@ fn next_context_ref() -> Ring3TaskContextRef {
 
 /// Insert a fully constructed address space as a non-runnable process.
 pub fn create_prepared_process(
+    ppid: u32,
     address_space: AddressSpace,
     entry: u64,
     user_stack: u64,
@@ -224,12 +231,13 @@ pub fn create_prepared_process(
 ) -> Result<u32, ProcessError> {
     PROCESS_TABLE
         .lock()
-        .insert(address_space, entry, user_stack, file_table, None)
+        .insert(ppid, address_space, entry, user_stack, file_table, None)
 }
 
 /// Reserve the scheduler slot first, then insert the process that owns it.
 /// Any table failure cancels the unpublished reservation before returning.
 pub fn create_process_with_task(
+    ppid: u32,
     address_space: AddressSpace,
     entry: u64,
     user_stack: u64,
@@ -237,6 +245,7 @@ pub fn create_process_with_task(
 ) -> Result<(u32, Ring3TaskHandle), ProcessError> {
     let handle = scheduler::reserve_ring3_task(next_context_ref()).map_err(ProcessError::Scheduler)?;
     match PROCESS_TABLE.lock().insert(
+        ppid,
         address_space,
         entry,
         user_stack,
@@ -251,29 +260,68 @@ pub fn create_process_with_task(
     }
 }
 
+/// Validate that `pid` is a single-threaded Ring 3 process running on the
+/// current CPU and return its scheduler task handle. The exec syscall uses this
+/// as a read-only pre-flight so a rejected replacement leaves every record
+/// untouched.
+pub fn exec_target_handle(pid: u32) -> Result<Ring3TaskHandle, ProcessError> {
+    let cpu_index = scheduler::current_cpu_index();
+    if cpu_index >= scheduler::MAX_CPUS
+        || CURRENT_PID[cpu_index].load(Ordering::Acquire) != pid
+    {
+        return Err(ProcessError::WrongCpu);
+    }
+    let table = PROCESS_TABLE.lock();
+    let process = table.get(pid).ok_or(ProcessError::NotFound)?;
+    if process.state != ProcessState::Running
+        || process.thread_count() != 1
+        || process.closing.load(Ordering::Acquire)
+    {
+        return Err(ProcessError::InvalidState);
+    }
+    let handle = process.task.ok_or(ProcessError::TaskNotReserved)?;
+    if handle.cpu_index() != cpu_index {
+        return Err(ProcessError::WrongCpu);
+    }
+    Ok(handle)
+}
+
 /// Replace the running image of an existing process with a freshly loaded ELF
-/// address space, preserving the PID and the owning scheduler task.
+/// address space, preserving the PID, the descriptor table and the owning
+/// scheduler task.
 ///
-/// The caller must switch CR3 to `new_space.root()` *before* calling, so the
-/// old space is no longer active when it is returned for destruction. The
+/// The caller must have validated the target with [`exec_target_handle`] and
+/// must switch CR3 to `new_space.root()` only *after* this call succeeds, so
+/// the old space is no longer active when it is returned for destruction. The
 /// process's entry point, user stack and initial thread metadata are updated to
-/// match the new image.
+/// match the new image. Every validation happens before the swap: on error the
+/// process record is untouched and the caller keeps ownership of `new_space`.
 pub fn exec_replace_process(
     pid: u32,
     new_space: AddressSpace,
     entry: u64,
     user_stack: u64,
 ) -> Result<AddressSpace, ProcessError> {
+    let handle = exec_target_handle(pid)?;
     let mut table = PROCESS_TABLE.lock();
     let process = table.get_mut(pid).ok_or(ProcessError::NotFound)?;
-    let old_space = core::mem::replace(
-        &mut process.address_space,
-        Some(new_space),
-    )
-    .ok_or(ProcessError::InvalidState)?;
+    if process.state != ProcessState::Running
+        || process.thread_count() != 1
+        || process.closing.load(Ordering::Acquire)
+        || process.task != Some(handle)
+    {
+        return Err(ProcessError::InvalidState);
+    }
+    let old_space = core::mem::replace(&mut process.address_space, Some(new_space))
+        .ok_or(ProcessError::InvalidState)?;
     process.entry = entry;
     process.user_stack = user_stack;
-    if let Some(thread) = process.threads.iter_mut().flatten().next() {
+    if let Some(thread) = process
+        .threads
+        .iter_mut()
+        .flatten()
+        .find(|thread| thread.task == handle)
+    {
         thread.user_entry = entry;
         thread.user_stack = user_stack;
     }
@@ -1006,6 +1054,12 @@ pub fn process_state(pid: u32) -> Option<ProcessState> {
     PROCESS_TABLE.lock().get(pid).map(|process| process.state)
 }
 
+/// PML4 root of the process's currently owned address space, for diagnostics
+/// and lifecycle tests.
+pub fn process_address_space_root(pid: u32) -> Option<u64> {
+    PROCESS_TABLE.lock().get(pid).and_then(|process| process.address_space_root())
+}
+
 pub fn process_exit_code(pid: u32) -> Option<u32> {
     PROCESS_TABLE.lock().get(pid).and_then(|process| process.exit_code)
 }
@@ -1302,6 +1356,71 @@ mod tests {
         // consume this owner's entry.
         assert_eq!(drain_reaper(1, &mut allocator), Ok(0));
         assert_eq!(reaper_pending_count(), 1);
+        scheduler::reset_for_process_test();
+    }
+
+    #[test]
+    fn exec_target_requires_a_single_threaded_running_process_on_this_cpu() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        prepare_scheduler();
+
+        let (pid, handle) = create_process_with_task(
+            AddressSpace::for_test(0x51000),
+            0x52000,
+            0x53000,
+            ProcessFileTable::new(),
+        )
+        .unwrap();
+        // A prepared process is not yet an exec target.
+        assert_eq!(exec_target_handle(pid), Err(ProcessError::InvalidState));
+        // An unknown pid is not a target of this CPU either.
+        assert_eq!(exec_target_handle(pid + 999), Err(ProcessError::WrongCpu));
+
+        let saved_rsp = scheduler::prepare_ring3_task(handle, noop_task).unwrap();
+        publish_process_task(pid, saved_rsp).unwrap();
+        // Published but not yet running on this CPU: still not a target.
+        assert_eq!(exec_target_handle(pid), Err(ProcessError::InvalidState));
+
+        activate_process(0, pid).unwrap();
+        assert_eq!(exec_target_handle(pid), Ok(handle));
+        scheduler::reset_for_process_test();
+    }
+
+    #[test]
+    fn exec_replace_swaps_the_space_and_updates_thread_metadata() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        prepare_scheduler();
+
+        let (pid, handle) = create_process_with_task(
+            AddressSpace::for_test(0x61000),
+            0x62000,
+            0x63000,
+            ProcessFileTable::new(),
+        )
+        .unwrap();
+        let saved_rsp = scheduler::prepare_ring3_task(handle, noop_task).unwrap();
+        publish_process_task(pid, saved_rsp).unwrap();
+        activate_process(0, pid).unwrap();
+
+        let old_space = exec_replace_process(
+            pid,
+            AddressSpace::for_test(0x69000),
+            0x6A000,
+            0x6B000,
+        )
+        .expect("a running single-threaded process is a valid exec target");
+        assert_eq!(old_space.root(), 0x61000);
+        assert_eq!(process_state(pid), Some(ProcessState::Running));
+        assert_eq!(process_task_handle(pid), Some(handle));
+        assert_eq!(process_address_space_root(pid), Some(0x69000));
+        let thread = process_thread(pid, 1).expect("the initial thread survives exec");
+        assert_eq!(thread.tid, 1);
+        assert_eq!(thread.task, handle);
+        assert_eq!(thread.user_entry, 0x6A000);
+        assert_eq!(thread.user_stack, 0x6B000);
+        // The replacement keeps the process a valid exec target.
+        assert_eq!(exec_target_handle(pid), Ok(handle));
+
         scheduler::reset_for_process_test();
     }
 

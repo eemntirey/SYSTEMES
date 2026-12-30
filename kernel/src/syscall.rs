@@ -4,15 +4,14 @@ use core::arch::asm;
 
 use crate::{
     address_space::{
-        AddressSpace, is_user_address, read_cr3, user_range_is_mapped, write_cr3,
-        UserPagePermissions, USER_BASE,
+        AddressSpace, cr3_root, is_user_address, read_cr3, user_range_is_mapped, write_cr3,
+        USER_BASE,
     },
     console::debug_write,
     elf_loader::ElfImage,
     file_descriptors::{FileTableError, ProcessFileTable},
-    memory::{PAGE_SIZE, with_frame_allocator},
-    paging::IDENTITY_MAP_BYTES,
-    process::{exec_replace_process, pin_current_ring3_process},
+    memory::with_frame_allocator,
+    process::{exec_replace_process, exec_target_handle, pin_current_ring3_process},
     rootfs,
     uaccess::is_user_range,
     vfs::VfsError,
@@ -278,62 +277,130 @@ fn truncate_user_file(user_path: u64, path_len: u64, size: u64) -> u64 {
     })
 }
 
+/// Upper bound on the ELF image size accepted by SYS_EXEC; matches the shell
+/// launcher limit so a hostile volume cannot force an unbounded kernel read.
+const MAX_EXEC_IMAGE_BYTES: usize = 1024 * 1024;
+/// User stack page used by the exec syscall, mirroring the shell launcher.
+const EXEC_USER_STACK_PAGE: u64 = USER_BASE + 0x10_0000;
+
 /// Replace the current process image with an ELF64 executable loaded from the
-/// VFS. The PID and scheduler task are preserved; only the address space,
-/// entry point and user stack change. On success control never returns to the
-/// caller's old image: the syscall return path resumes at the ELF entry.
-fn exec_user_program(frame: &mut SyscallFrame, user_path: u64, _path_len: u64) -> u64 {
-    let result = with_frame_allocator(|alloc| -> Result<u64, u64> {
-        let (pid, _pin) = pin_current_ring3_process().ok_or(ERROR_BAD_FD)?;
-        let (path_bytes, path_len) = copy_user_c_path(user_path)?;
-        let path = validate_open_path(&path_bytes[..path_len])?;
-        let data = rootfs::read_file(path).ok_or(ERROR_NO_ENTRY)?;
-        let image = ElfImage::parse(&data).map_err(|_| ERROR_INVALID_ARGUMENT)?;
-        let kernel_root = unsafe { read_cr3() };
-        let mut new_space = unsafe { AddressSpace::create(alloc, kernel_root) }
-            .map_err(|_| ERROR_NO_MEMORY)?;
-        let entry = unsafe { image.load_into(&data, alloc, &mut new_space) }
-            .map_err(|_| ERROR_NO_MEMORY)?;
-        let stack_page = USER_BASE + 0x1_0000;
-        let stack_frame = alloc.allocate_frame().ok_or(ERROR_NO_MEMORY)?;
-        if stack_frame % PAGE_SIZE != 0
-            || stack_frame
-                .checked_add(PAGE_SIZE)
-                .is_none_or(|end| end > IDENTITY_MAP_BYTES)
-        {
-            return Err(ERROR_NO_MEMORY);
-        }
-        unsafe { core::ptr::write_bytes(stack_frame as *mut u8, 0, PAGE_SIZE as usize) };
-        unsafe {
-            new_space
-                .map_user_page(
-                    alloc,
-                    stack_page,
-                    stack_frame,
-                    UserPagePermissions::ReadWriteNoExecute,
-                )
-                .map_err(|_| ERROR_NO_MEMORY)?;
-        };
-        let stack_top = stack_page + PAGE_SIZE as u64 - 16;
-        let new_root = new_space.root();
-        // SAFETY: PML4 slot 0 is shared with the kernel identity map, so the
-        // kernel and this CPU's GS syscall context remain reachable after the
-        // CR3 switch. The old process space is no longer active.
-        unsafe { write_cr3(new_root) };
-        let old_space =
-            exec_replace_process(pid, new_space, entry, stack_top).map_err(|_| ERROR_INVALID_ARGUMENT)?;
-        // SAFETY: CR3 no longer references the old space, so its frames may be
-        // reclaimed. The current CPU is no longer using it.
-        unsafe { old_space.destroy(alloc).map_err(|_| ERROR_IO)? };
-        // Resume user mode at the new entry point on the new user stack.
-        frame.rcx = entry;
-        crate::interrupts::set_user_rsp(stack_top);
-        Ok(0)
-    });
-    match result {
-        Ok(value) => value,
-        Err(error) => error,
+/// VFS. The PID, descriptor table and scheduler task are preserved; only the
+/// user address space, entry point and user stack change. On success control
+/// never returns to the caller's old image: the SYSRET path resumes at the ELF
+/// entry point on the new stack. On failure the current image keeps running
+/// and a negative errno is returned in RAX.
+///
+/// The work is staged in three phases so no failure can leave the process
+/// between two inconsistent states:
+/// 1. build and fully validate the new image while the old one is untouched;
+/// 2. swap the process record (all validation precedes the swap);
+/// 3. commit: switch CR3 and reclaim the superseded space. After the CR3
+///    switch the replacement cannot fail — resuming the old image inside a
+///    dead space would fault — so reclaim errors are tolerated as bounded
+///    leaks instead of being reported.
+fn exec_user_program(frame: &mut SyscallFrame, user_path: u64, path_len: u64) -> u64 {
+    if path_len == 0 {
+        return ERROR_INVALID_ARGUMENT;
     }
+    if path_len > MAX_OPEN_PATH as u64 {
+        return ERROR_NAME_TOO_LONG;
+    }
+    if !is_user_range(user_path, path_len) {
+        return ERROR_BAD_ADDRESS;
+    }
+    // SAFETY: The complete bounded source range is canonical before page-table inspection.
+    if !unsafe { user_range_is_mapped(user_path, path_len, false) } {
+        return ERROR_BAD_ADDRESS;
+    }
+    let mut path_bytes = [0u8; MAX_OPEN_PATH];
+    {
+        let _guard = crate::uaccess::UserAccessGuard::new();
+        for (index, byte) in path_bytes[..path_len as usize].iter_mut().enumerate() {
+            // SAFETY: The full user range was validated and mapped above; SMAP is scoped.
+            *byte = unsafe { core::ptr::read_volatile((user_path + index as u64) as *const u8) };
+        }
+    }
+    let path = match validate_open_path(&path_bytes[..path_len as usize]) {
+        Ok(path) if path != "/" => path,
+        Ok(_) => return ERROR_INVALID_ARGUMENT,
+        Err(error) => return error,
+    };
+    let (pid, _pin) = match pin_current_ring3_process() {
+        Some(pair) => pair,
+        None => return ERROR_BAD_FD,
+    };
+
+    // Phase 1: build the complete new image. No process state changes until
+    // every validation and allocation succeeded.
+    let built = with_frame_allocator(|alloc| -> Result<(AddressSpace, u64, u64), u64> {
+        let data = rootfs::read_file(path).ok_or(ERROR_NO_ENTRY)?;
+        if data.is_empty() || data.len() > MAX_EXEC_IMAGE_BYTES {
+            return Err(ERROR_INVALID_ARGUMENT);
+        }
+        let image = ElfImage::parse(&data).map_err(|_| ERROR_INVALID_ARGUMENT)?;
+        // SAFETY: The current CR3 is this process's space; its PML4 slot 0 is
+        // the shared kernel identity map, which the new space inherits.
+        let kernel_base = unsafe { cr3_root(read_cr3()) };
+        let mut new_space =
+            unsafe { AddressSpace::create(alloc, kernel_base) }.map_err(|_| ERROR_NO_MEMORY)?;
+        let entry = match unsafe { image.load_into(&data, alloc, &mut new_space) } {
+            Ok(entry) => entry,
+            Err(_) => {
+                // SAFETY: CR3 still references the old space; the partial new
+                // space owns only the frames recorded inside it.
+                let _ = unsafe { new_space.destroy(alloc) };
+                return Err(ERROR_INVALID_ARGUMENT);
+            }
+        };
+        let stack_top =
+            match unsafe { new_space.allocate_user_stack_page(alloc, EXEC_USER_STACK_PAGE) } {
+                Ok(top) => top - 16,
+                Err(_) => {
+                    // SAFETY: CR3 still references the old space; the partial
+                    // new space owns only the frames recorded inside it.
+                    let _ = unsafe { new_space.destroy(alloc) };
+                    return Err(ERROR_NO_MEMORY);
+                }
+            };
+        Ok((new_space, entry, stack_top))
+    });
+    let (new_space, entry, stack_top) = match built {
+        Ok(built) => built,
+        Err(error) => return error,
+    };
+
+    // Phase 2: reject the replacement before touching any record. On failure
+    // the old image keeps running and the new space is reclaimed.
+    let new_root = new_space.root();
+    if exec_target_handle(pid).is_err() {
+        // SAFETY: CR3 still references the old space; new_space is owned here.
+        with_frame_allocator(|alloc| {
+            let _ = unsafe { new_space.destroy(alloc) };
+        });
+        return ERROR_INVALID_ARGUMENT;
+    }
+    let old_space = match exec_replace_process(pid, new_space, entry, stack_top) {
+        Ok(old_space) => old_space,
+        // Unreachable after exec_target_handle succeeded for this pinned,
+        // running process; the moved new space would be a bounded leak.
+        Err(_) => return ERROR_INVALID_ARGUMENT,
+    };
+
+    // Phase 3: commit. The CR3 switch makes the new space active on this CPU;
+    // Ring 3 tasks are CPU-affine, so no other CPU references the old space.
+    with_frame_allocator(|alloc| {
+        // SAFETY: The new PML4 shares slot 0 with the kernel identity map, so
+        // kernel code, stacks and this CPU's GS syscall context remain
+        // reachable after the switch.
+        unsafe { write_cr3(new_root) };
+        // SAFETY: CR3 no longer references old_space and this CPU-affine task
+        // cannot run elsewhere; its frames may be reclaimed.
+        let _ = unsafe { old_space.destroy(alloc) };
+    });
+    // Resume user mode at the new entry point on the new user stack.
+    frame.rcx = entry;
+    crate::interrupts::set_user_rsp(stack_top);
+    0
 }
 
 /// Copy user bytes in bounded chunks and commit each chunk before reporting it written.
@@ -984,6 +1051,36 @@ mod tests {
     fn uptime_syscall_returns_the_monotonic_tick_count() {
         let mut frame = valid_frame(SYS_UPTIME);
         assert_eq!(systemes_syscall_dispatch(&mut frame), crate::clock::ticks());
+    }
+
+    #[test]
+    fn exec_syscall_keeps_the_reserved_number_and_rejects_bad_lengths() {
+        // The ABI reserves 14 for SYS_EXEC; old callers never see this number.
+        assert_eq!(SYS_EXEC, 14);
+        assert!(SYS_TRUNCATE < SYS_EXEC);
+
+        let mut frame = valid_frame(SYS_EXEC);
+        frame.rdi = crate::address_space::USER_BASE + 0x4000;
+        frame.rsi = 0;
+        assert_eq!(systemes_syscall_dispatch(&mut frame), ERROR_INVALID_ARGUMENT);
+
+        let mut frame = valid_frame(SYS_EXEC);
+        frame.rdi = crate::address_space::USER_BASE + 0x4000;
+        frame.rsi = MAX_OPEN_PATH as u64 + 1;
+        assert_eq!(systemes_syscall_dispatch(&mut frame), ERROR_NAME_TOO_LONG);
+    }
+
+    #[test]
+    fn exec_syscall_rejects_non_user_path_pointers() {
+        let mut frame = valid_frame(SYS_EXEC);
+        frame.rdi = crate::address_space::USER_BASE - 1;
+        frame.rsi = 5;
+        assert_eq!(systemes_syscall_dispatch(&mut frame), ERROR_BAD_ADDRESS);
+
+        let mut frame = valid_frame(SYS_EXEC);
+        frame.rdi = crate::address_space::USER_LIMIT;
+        frame.rsi = 5;
+        assert_eq!(systemes_syscall_dispatch(&mut frame), ERROR_BAD_ADDRESS);
     }
 
 }

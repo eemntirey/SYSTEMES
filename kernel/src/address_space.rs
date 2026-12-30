@@ -9,6 +9,7 @@
 use crate::interrupts::RING3_TEST_MAGIC;
 use crate::memory::{PAGE_SIZE, PhysicalFrameAllocator};
 use crate::paging::{IDENTITY_MAP_BYTES, page_table_indices};
+use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 #[cfg(any(feature = "qemu-ring3-smp-test", feature = "qemu-ring3-task-test"))]
@@ -91,6 +92,39 @@ impl UserPagePermissions {
     }
 }
 
+/// One user-space memory mapping: a contiguous, page-aligned virtual range
+/// backed by one physical frame per page, plus its permissions. The frames
+/// are owned by this address space and are reclaimed on `destroy` or `munmap`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MmapEntry {
+    pub start: u64,
+    /// Exclusive virtual end.
+    pub end: u64,
+    pub permissions: UserPagePermissions,
+    /// One physical frame per page, in ascending virtual order.
+    pub frames: Vec<u64>,
+}
+
+impl MmapEntry {
+    pub const fn page_count(&self) -> usize {
+        ((self.end - self.start) / PAGE_SIZE) as usize
+    }
+
+    pub fn frame_for(&self, virtual_address: u64) -> Option<u64> {
+        if virtual_address < self.start || virtual_address >= self.end
+            || virtual_address % PAGE_SIZE != 0
+        {
+            return None;
+        }
+        let index = ((virtual_address - self.start) / PAGE_SIZE) as usize;
+        self.frames.get(index).copied()
+    }
+
+    pub fn contains_address(&self, virtual_address: u64) -> bool {
+        virtual_address >= self.start && virtual_address < self.end
+    }
+}
+
 pub const fn is_user_address(address: u64) -> bool {
     address >= USER_BASE && address < USER_LIMIT
 }
@@ -100,9 +134,17 @@ pub const fn cr3_root(value: u64) -> u64 {
 }
 
 /// A process-owned PML4 and the frames that must be reclaimed on exit.
+///
+/// User mappings are tracked in `mappings` (one entry per mmap/brk/stack
+/// region) so that `munmap` can unmap and free partial ranges without
+/// disturbing the rest of the address space. Page-table frames live in
+/// `owned_frames`. User frames live in the matching `MmapEntry.frames`.
 pub struct AddressSpace {
     root: u64,
     owned_frames: Vec<u64>,
+    mappings: Vec<MmapEntry>,
+    /// Current program break (brk). Zero means no heap has been established yet.
+    heap_break: u64,
 }
 
 impl AddressSpace {
@@ -116,6 +158,8 @@ impl AddressSpace {
         Self {
             root,
             owned_frames: Vec::new(),
+            mappings: Vec::new(),
+            heap_break: 0,
         }
     }
 
@@ -170,6 +214,8 @@ impl AddressSpace {
         Ok(Self {
             root,
             owned_frames,
+            mappings: Vec::new(),
+            heap_break: 0,
         })
     }
 
@@ -200,7 +246,20 @@ impl AddressSpace {
         if unsafe { pte.read() } & PRESENT != 0 {
             return Err(AddressSpaceError::AlreadyMapped);
         }
-        self.record_owned_frame(physical_frame)?;
+        // Record the user frame in this address space's mappings. Page-table
+        // frames allocated by `next_table` above remain in `owned_frames`.
+        self.mappings
+            .try_reserve_exact(1)
+            .map_err(|_| AddressSpaceError::OutOfMemory)?;
+        let end = virtual_address
+            .checked_add(PAGE_SIZE)
+            .ok_or(AddressSpaceError::InvalidUserAddress)?;
+        self.mappings.push(MmapEntry {
+            start: virtual_address,
+            end,
+            permissions,
+            frames: vec![physical_frame],
+        });
         // SAFETY: The leaf entry is not present and the frame was validated.
         unsafe { pte.write((physical_frame & ADDRESS_MASK) | permissions.flags()) };
         Ok(())
@@ -247,18 +306,16 @@ impl AddressSpace {
                 UserPagePermissions::ReadWriteNoExecute,
             )
         } {
-            Ok(()) => Ok(stack_top),
-            Err(error) => {
-                // map_user_page records the frame only after page-table allocation
-                // and leaf validation succeed. Otherwise the allocator still owns it.
-                if !self.owned_frames.contains(&frame) {
-                    allocator
-                        .free_frame(frame)
-                        .map_err(|_| AddressSpaceError::FrameReleaseFailed)?;
-                }
-                Err(error)
-            }
+        Ok(()) => Ok(stack_top),
+        Err(error) => {
+            // map_user_page commits the user frame to `mappings` only after the
+            // PTE write succeeds, so on any error the allocator still owns it.
+            allocator
+                .free_frame(frame)
+                .map_err(|_| AddressSpaceError::FrameReleaseFailed)?;
+            Err(error)
         }
+    }
     }
 
     fn record_owned_frame(&mut self, frame: u64) -> Result<(), AddressSpaceError> {
@@ -272,6 +329,378 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// Invalidate a single page translation on the current CPU.
+    unsafe fn invlpg(address: u64) {
+        // SAFETY: `invlpg` is a ring-0 instruction on a page-aligned address.
+        unsafe { core::arch::asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags)) };
+    }
+
+    /// Walk (allocating intermediate page tables as needed) to the leaf page
+    /// table holding `virtual_address`, returning the leaf table pointer and
+    /// the PTE index inside it.
+    unsafe fn walk_to_pt_mut(
+        &mut self,
+        allocator: &mut PhysicalFrameAllocator,
+        virtual_address: u64,
+    ) -> Result<(*mut u64, usize), AddressSpaceError> {
+        let indices = page_table_indices(virtual_address);
+        let mut table = self.root as *mut u64;
+        for &index in indices.iter().take(3) {
+            let entry_ptr = unsafe { table.add(index) };
+            let entry = unsafe { entry_ptr.read() };
+            if entry & PRESENT == 0 {
+                // SAFETY: `entry_ptr` belongs to a table owned by this address space.
+                table = unsafe { self.next_table(allocator, entry_ptr) }?;
+            } else {
+                if entry & HUGE != 0 {
+                    return Err(AddressSpaceError::HugePageUnsupported);
+                }
+                // SAFETY: `entry` is a present, non-huge table pointer in the identity window.
+                table = unsafe { table_pointer(entry)? } as *mut u64;
+            }
+        }
+        Ok((table, indices[3]))
+    }
+
+    /// Read-only walk to the leaf page table holding `virtual_address` without
+    /// allocating any tables. Used by `unmap_range` where every page is already
+    /// mapped.
+    fn walk_to_pt(&self, virtual_address: u64) -> Result<(*const u64, usize), AddressSpaceError> {
+        let indices = page_table_indices(virtual_address);
+        let mut table = self.root as *const u64;
+        for &index in indices.iter().take(3) {
+            let entry = unsafe { table.add(index).read() };
+            if entry & PRESENT == 0 {
+                return Err(AddressSpaceError::InvalidUserAddress);
+            }
+            if entry & HUGE != 0 {
+                return Err(AddressSpaceError::HugePageUnsupported);
+            }
+            table = unsafe { table_pointer(entry)? } as *const u64;
+        }
+        Ok((table, indices[3]))
+    }
+
+    /// Return true when no existing mapping overlaps `[virtual_address, length)`.
+    pub fn range_is_free(&self, virtual_address: u64, length: u64) -> bool {
+        if length == 0 || virtual_address % PAGE_SIZE != 0 || length % PAGE_SIZE != 0 {
+            return false;
+        }
+        let end = match virtual_address.checked_add(length) {
+            Some(end) => end,
+            None => return false,
+        };
+        self.mappings.iter().all(|mapping| {
+            mapping.end <= virtual_address || mapping.start >= end
+        })
+    }
+
+    /// Map a contiguous page-aligned virtual range `[virtual_address, end)`,
+    /// allocating and zeroing one backing frame per page. Returns the start
+    /// address. Rejects ranges outside the user window, unaligned arguments,
+    /// overflow, and any overlap with an existing mapping.
+    ///
+    /// # Safety
+    ///
+    /// The allocator and this address space must remain valid under the active
+    /// kernel identity mapping.
+    pub unsafe fn map_range(
+        &mut self,
+        allocator: &mut PhysicalFrameAllocator,
+        virtual_address: u64,
+        length: u64,
+        permissions: UserPagePermissions,
+    ) -> Result<u64, AddressSpaceError> {
+        if length == 0 || virtual_address % PAGE_SIZE != 0 || length % PAGE_SIZE != 0 {
+            return Err(AddressSpaceError::InvalidUserAddress);
+        }
+        let end = virtual_address
+            .checked_add(length)
+            .ok_or(AddressSpaceError::InvalidUserAddress)?;
+        if !is_user_address(virtual_address) || end > USER_LIMIT {
+            return Err(AddressSpaceError::InvalidUserAddress);
+        }
+        if !self.range_is_free(virtual_address, length) {
+            return Err(AddressSpaceError::AlreadyMapped);
+        }
+
+        let page_count = (length / PAGE_SIZE) as usize;
+        let mut frames = Vec::new();
+        frames
+            .try_reserve_exact(page_count)
+            .map_err(|_| AddressSpaceError::OutOfMemory)?;
+        let mut vaddr = virtual_address;
+        let mut mapped = 0usize;
+        let result = (|| -> Result<(), AddressSpaceError> {
+            for _ in 0..page_count {
+                let frame = allocator
+                    .allocate_frame()
+                    .ok_or(AddressSpaceError::OutOfFrames)?;
+                if frame % PAGE_SIZE != 0 || frame >= IDENTITY_MAP_BYTES {
+                    return Err(if frame % PAGE_SIZE != 0 {
+                        AddressSpaceError::InvalidFrameAlignment
+                    } else {
+                        AddressSpaceError::FrameOutsideIdentityWindow
+                    });
+                }
+                // SAFETY: `frame` is a fresh, identity-accessible page.
+                unsafe { core::ptr::write_bytes(frame as *mut u8, 0, PAGE_SIZE as usize) };
+                let (pt, pt_index) = unsafe { self.walk_to_pt_mut(allocator, vaddr)? };
+                // SAFETY: `pt` is the leaf table for `vaddr`; `pt_index` is in range.
+                let pte = unsafe { pt.add(pt_index) };
+                if unsafe { pte.read() } & PRESENT != 0 {
+                    return Err(AddressSpaceError::AlreadyMapped);
+                }
+                // SAFETY: The leaf entry is not present and the frame was validated.
+                unsafe {
+                    pte.write((frame & ADDRESS_MASK) | permissions.flags())
+                };
+                frames.push(frame);
+                mapped += 1;
+                vaddr = vaddr
+                    .checked_add(PAGE_SIZE)
+                    .ok_or(AddressSpaceError::InvalidUserAddress)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            // Roll back every frame and PTE that was already committed.
+            let mut vaddr = virtual_address;
+            for i in 0..mapped {
+                let frame = frames[i];
+                let (pt, pt_index) = match unsafe { self.walk_to_pt_mut(allocator, vaddr) } {
+                    Ok(p) => p,
+                    Err(_) => break,
+                };
+                let pte = unsafe { pt.add(pt_index) };
+                unsafe { pte.write(0) };
+                Self::invlpg(vaddr);
+                let _ = allocator.free_frame(frame);
+                vaddr = vaddr
+                    .checked_add(PAGE_SIZE)
+                    .ok_or(AddressSpaceError::InvalidUserAddress)?;
+            }
+            return Err(error);
+        }
+        self.mappings
+            .try_reserve_exact(1)
+            .map_err(|_| AddressSpaceError::OutOfMemory)?;
+        self.mappings.push(MmapEntry {
+            start: virtual_address,
+            end,
+            permissions,
+            frames,
+        });
+        Ok(virtual_address)
+    }
+
+    /// Unmap every page overlapping `[virtual_address, length)`. Mappings are
+    /// split at the range edges so a partial unmap preserves the untouched
+    /// head and tail. Backed frames are freed, PTEs are cleared, and the TLB
+    /// is invalidated locally. Returns the number of pages unmapped.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure no CPU is actively executing through the pages
+    /// being unmapped (or must issue a TLB shootdown afterwards).
+    pub unsafe fn unmap_range(
+        &mut self,
+        allocator: &mut PhysicalFrameAllocator,
+        virtual_address: u64,
+        length: u64,
+    ) -> Result<usize, AddressSpaceError> {
+        if length == 0 || virtual_address % PAGE_SIZE != 0 || length % PAGE_SIZE != 0 {
+            return Err(AddressSpaceError::InvalidUserAddress);
+        }
+        let range_end = virtual_address
+            .checked_add(length)
+            .ok_or(AddressSpaceError::InvalidUserAddress)?;
+        if !is_user_address(virtual_address) || range_end > USER_LIMIT {
+            return Err(AddressSpaceError::InvalidUserAddress);
+        }
+
+        let mut unmapped = 0usize;
+        let mut kept = Vec::new();
+        kept
+            .try_reserve_exact(self.mappings.len())
+            .map_err(|_| AddressSpaceError::OutOfMemory)?;
+        let mut to_unmap: Vec<(u64, u64)> = Vec::new();
+        to_unmap
+            .try_reserve_exact(self.mappings.len())
+            .map_err(|_| AddressSpaceError::OutOfMemory)?;
+
+        // First pass: split overlapping mappings and record pages to unmap.
+        // No `&mut self` is taken here so the walk below can borrow `self`.
+        for mapping in &self.mappings {
+            let ms = mapping.start;
+            let me = mapping.end;
+            let inter_start = ms.max(virtual_address);
+            let inter_end = me.min(range_end);
+            if inter_start >= inter_end {
+                kept.push(mapping.clone());
+                continue;
+            }
+            // Head fragment [ms, inter_start) is preserved.
+            if inter_start > ms {
+                let head_count = ((inter_start - ms) / PAGE_SIZE) as usize;
+                kept.push(MmapEntry {
+                    start: ms,
+                    end: inter_start,
+                    permissions: mapping.permissions,
+                    frames: mapping.frames[..head_count].to_vec(),
+                });
+            }
+            // Record every intersecting page for unmapping.
+            let mut vaddr = inter_start;
+            while vaddr < inter_end {
+                let frame = mapping
+                    .frame_for(vaddr)
+                    .ok_or(AddressSpaceError::InvalidUserAddress)?;
+                to_unmap.push((vaddr, frame));
+                unmapped += 1;
+                vaddr = vaddr
+                    .checked_add(PAGE_SIZE)
+                    .ok_or(AddressSpaceError::InvalidUserAddress)?;
+            }
+            // Tail fragment [inter_end, me) is preserved.
+            if me > inter_end {
+                let tail_offset = ((inter_end - ms) / PAGE_SIZE) as usize;
+                kept.push(MmapEntry {
+                    start: inter_end,
+                    end: me,
+                    permissions: mapping.permissions,
+                    frames: mapping.frames[tail_offset..].to_vec(),
+                });
+            }
+        }
+
+        // Second pass: clear PTEs, invalidate TLB, and free frames.
+        for (vaddr, frame) in to_unmap {
+            let (pt, pt_index) = self.walk_to_pt(vaddr)?;
+            // SAFETY: `pt` is the leaf table for `vaddr` and the PTE is present.
+            let pte = unsafe { pt.add(pt_index) as *mut u64 };
+            unsafe { pte.write(0) };
+            Self::invlpg(vaddr);
+            let _ = allocator.free_frame(frame);
+        }
+        self.mappings = kept;
+        Ok(unmapped)
+    }
+
+    /// Establish or resize the process heap. `addr` is the desired program
+    /// break (page-aligned, inside the user window). Growing maps new
+    /// read/write no-exec pages above the current break; shrinking unmaps
+    /// pages above `addr`. Returns the new break. With `addr == 0` the
+    /// current break is reported without modification.
+    ///
+    /// # Safety
+    ///
+    /// The allocator and this address space must remain valid under the active
+    /// kernel identity mapping.
+    pub unsafe fn brk(
+        &mut self,
+        allocator: &mut PhysicalFrameAllocator,
+        addr: u64,
+    ) -> Result<u64, AddressSpaceError> {
+        let current = if self.heap_break != 0 {
+            self.heap_break
+        } else {
+            USER_BASE + 0x1_0000
+        };
+        if addr == 0 {
+            return Ok(current);
+        }
+        if addr % PAGE_SIZE != 0 || !is_user_address(addr) || addr > USER_LIMIT {
+            return Err(AddressSpaceError::InvalidUserAddress);
+        }
+        if addr > current {
+            // Grow the heap: map [current, addr).
+            let _ = unsafe {
+                self.map_range(allocator, current, addr - current, UserPagePermissions::ReadWriteNoExecute)?
+            };
+            self.heap_break = addr;
+            Ok(addr)
+        } else if addr < current {
+            // Shrink the heap: unmap [addr, current).
+            let _ = unsafe { self.unmap_range(allocator, addr, current - addr)? };
+            self.heap_break = addr;
+            Ok(addr)
+        } else {
+            Ok(addr)
+        }
+    }
+
+    /// Return the current program break (zero means no heap established yet).
+    pub const fn heap_break(&self) -> u64 {
+        self.heap_break
+    }
+
+    /// Return a slice of all user mappings tracked by this address space.
+    pub fn mappings(&self) -> &[MmapEntry] {
+        &self.mappings
+    }
+
+    /// Deep-copy every user mapping from `other` into this address space,
+    /// allocating fresh frames and copying their contents. Used by `fork` to
+    /// give the child an independent copy of the parent's user memory.
+    ///
+    /// # Safety
+    ///
+    /// Both address spaces must be valid under the active kernel identity
+    /// mapping; `self` must have no user mappings yet.
+    pub unsafe fn copy_from(
+        &mut self,
+        allocator: &mut PhysicalFrameAllocator,
+        other: &AddressSpace,
+    ) -> Result<(), AddressSpaceError> {
+        if !self.mappings.is_empty() {
+            return Err(AddressSpaceError::AlreadyMapped);
+        }
+        for mapping in &other.mappings {
+            let length = mapping.end - mapping.start;
+            let start = unsafe {
+                self.map_range(
+                    allocator,
+                    mapping.start,
+                    length,
+                    mapping.permissions,
+                )?
+            };
+            // Copy the contents page by page.
+            let page_count = (length / PAGE_SIZE) as usize;
+            for i in 0..page_count {
+                let src_vaddr = mapping.start + i as u64 * PAGE_SIZE;
+                let dst_vaddr = start + i as u64 * PAGE_SIZE;
+                let src_frame = mapping
+                    .frame_for(src_vaddr)
+                    .ok_or(AddressSpaceError::InvalidUserAddress)?;
+                let dst_frame = self
+                    .frame_for(dst_vaddr)
+                    .ok_or(AddressSpaceError::InvalidUserAddress)?;
+                // SAFETY: Both frames are identity-mapped and owned by this kernel.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        src_frame as *const u8,
+                        dst_frame as *mut u8,
+                        PAGE_SIZE as usize,
+                    )
+                };
+            }
+        }
+        self.heap_break = other.heap_break;
+        Ok(())
+    }
+
+    /// Return the physical frame backing `virtual_address`, if tracked.
+    pub fn frame_for(&self, virtual_address: u64) -> Option<u64> {
+        for mapping in &self.mappings {
+            if let Some(frame) = mapping.frame_for(virtual_address) {
+                return Some(frame);
+            }
+        }
+        None
+    }
+
     /// Return all user mappings and page-table frames to the allocator.
     ///
     /// # Safety
@@ -283,6 +712,14 @@ impl AddressSpace {
     ) -> Result<(), AddressSpaceError> {
         if cr3_root(unsafe { read_cr3() }) == self.root {
             return Err(AddressSpaceError::ActiveAddressSpace);
+        }
+        // Reclaim every user mapping frame first, then the page-table frames.
+        for mapping in self.mappings {
+            for frame in mapping.frames {
+                allocator
+                    .free_frame(frame)
+                    .map_err(|_| AddressSpaceError::FrameReleaseFailed)?;
+            }
         }
         for frame in self.owned_frames {
             allocator
@@ -2420,6 +2857,8 @@ mod tests {
         let mut space = AddressSpace {
             root: 0,
             owned_frames: Vec::new(),
+            mappings: Vec::new(),
+            heap_break: 0,
         };
         assert_eq!(space.record_owned_frame(0x1000), Ok(()));
         assert_eq!(space.record_owned_frame(0x2000), Ok(()));
