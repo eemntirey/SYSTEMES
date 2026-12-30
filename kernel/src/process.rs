@@ -645,19 +645,12 @@ pub fn waitpid(pid: i64) -> Result<(u32, u32), ProcessError> {
         };
 
         if matches!(state, ProcessState::Exited | ProcessState::Reaping) {
-            // The child terminated; its status was recorded at exit. If the
-            // retained entry was already consumed, fall back to the still
-            // present process record.
+            // The child terminated; its status was recorded at exit in the
+            // retained table, which is the single source of truth. A missing
+            // entry means the status was already consumed (or FIFO-evicted),
+            // so the child must not be reported a second time.
             if let Some(found) = take_wait_status(current_pid, pid) {
                 return Ok(found);
-            }
-            let table = PROCESS_TABLE.lock();
-            if pid >= 0 {
-                if let Some(child) = table.get(pid as u32) {
-                    if let Some(status) = child.exit_code {
-                        return Ok((pid as u32, status));
-                    }
-                }
             }
             return Err(ProcessError::NotFound);
         }
@@ -1559,6 +1552,14 @@ pub fn reset_reaper_for_test() {
 }
 
 #[cfg(test)]
+pub fn reset_wait_status_for_test() {
+    let mut table = WAIT_STATUS.lock();
+    for slot in table.iter_mut() {
+        *slot = None;
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1571,6 +1572,7 @@ mod tests {
         NEXT_CONTEXT_ID.store(1, Ordering::Release);
         PROCESS_TABLE.lock().reset_for_test();
         reset_reaper_for_test();
+        reset_wait_status_for_test();
     }
 
     #[test]
@@ -1894,6 +1896,72 @@ mod tests {
             Err(ProcessError::InvalidState)
         );
         assert_eq!(process_state(pid), Some(ProcessState::Prepared));
+        scheduler::reset_for_process_test();
+    }
+
+    #[test]
+    fn wait_status_is_recorded_for_the_parent_and_consumed_exactly_once() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        prepare_scheduler();
+
+        record_wait_status(7, 3, 42);
+        // Another parent's status is invisible, and a wrong child does not match.
+        assert_eq!(take_wait_status(4, -1), None);
+        assert_eq!(take_wait_status(3, 8), None);
+        // The specific child matches; the status is consumed exactly once.
+        assert_eq!(take_wait_status(3, 7), Some((7, 42)));
+        assert_eq!(take_wait_status(3, 7), None);
+        // Any-child selection (`pid < 0`) works for remaining entries.
+        record_wait_status(9, 3, 1);
+        assert_eq!(take_wait_status(3, -1), Some((9, 1)));
+        // A status with no parent (ppid 0) is never recorded.
+        record_wait_status(11, 0, 5);
+        assert_eq!(take_wait_status(0, -1), None);
+        scheduler::reset_for_process_test();
+    }
+
+    #[test]
+    fn wait_status_table_evicts_the_oldest_entry_when_full() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        prepare_scheduler();
+
+        for pid in 1..=(MAX_PROCESSES as u32) {
+            record_wait_status(pid, 1, pid * 10);
+        }
+        // The table is full; the newest record evicts the oldest entry.
+        record_wait_status(99, 1, 990);
+        assert_eq!(take_wait_status(1, 1), None);
+        assert_eq!(take_wait_status(1, 2), Some((2, 20)));
+        assert_eq!(take_wait_status(1, 99), Some((99, 990)));
+        // Any-child returns the next remaining entry (pid 3).
+        assert_eq!(take_wait_status(1, -1), Some((3, 30)));
+        scheduler::reset_for_process_test();
+    }
+
+    #[test]
+    fn final_thread_exit_retains_the_status_for_the_parent() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        prepare_scheduler();
+
+        let (pid, handle) = create_process_with_task(
+            5, // parent pid
+            AddressSpace::for_test(0xA000),
+            0xB000,
+            0xC000,
+            ProcessFileTable::new(),
+        )
+        .unwrap();
+        let saved_rsp = prepare_process_thread(pid, handle).unwrap();
+        publish_process_task(pid, saved_rsp).unwrap();
+        activate_process(0, pid).unwrap();
+
+        assert_eq!(mark_thread_exited(0, pid, handle, 77), Ok(true));
+        // The retained status survives reaping and is consumed exactly once.
+        assert_eq!(take_wait_status(5, pid as i64), Some((pid, 77)));
+        assert_eq!(take_wait_status(5, pid as i64), None);
+        // A non-parent cannot see it.
+        record_wait_status(pid, 6, 1);
+        assert_eq!(take_wait_status(7, -1), None);
         scheduler::reset_for_process_test();
     }
 }

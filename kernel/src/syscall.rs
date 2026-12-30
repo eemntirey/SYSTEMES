@@ -1351,4 +1351,83 @@ mod tests {
         assert_eq!(systemes_syscall_dispatch(&mut frame), ERROR_BAD_ADDRESS);
     }
 
+    #[test]
+    fn find_user_range_selects_a_gap_around_the_hint() {
+        use crate::address_space::{MmapEntry, UserPagePermissions};
+        let entry = |start: u64, pages: u64| MmapEntry {
+            start,
+            end: start + pages * crate::memory::PAGE_SIZE,
+            permissions: UserPagePermissions::ReadWriteNoExecute,
+            frames: vec![start; pages as usize],
+        };
+        let page = crate::memory::PAGE_SIZE;
+        let mappings = vec![entry(USER_BASE, 4), entry(USER_BASE + 0x10 * page, 4)];
+
+        // A hint inside the first gap returns that gap's start.
+        assert_eq!(
+            find_user_range(&mappings, USER_BASE + 4 * page, page),
+            Some(USER_BASE + 4 * page)
+        );
+        // A hint below the second mapping fits in the gap before it.
+        assert_eq!(
+            find_user_range(&mappings, USER_BASE + 8 * page, 2 * page),
+            Some(USER_BASE + 8 * page)
+        );
+        // A hint whose gap is too small moves past the mapping.
+        assert_eq!(
+            find_user_range(&mappings, USER_BASE + 15 * page, 4 * page),
+            Some(USER_BASE + 20 * page)
+        );
+        // A request larger than the whole window never fits.
+        assert_eq!(
+            find_user_range(&mappings, USER_BASE, USER_LIMIT - USER_BASE),
+            None
+        );
+        // No room between the hint and a mapping at the very top of the window.
+        let top = vec![entry(USER_BASE, 4), entry(USER_LIMIT - page, 1)];
+        assert_eq!(
+            find_user_range(&top, USER_LIMIT - 2 * page, 2 * page),
+            None
+        );
+    }
+
+    #[test]
+    fn memory_syscalls_reject_malformed_arguments_without_a_process() {
+        // mmap: zero length, W^X, and missing MAP_ANONYMOUS are rejected up front.
+        let mut frame = valid_frame(SYS_MMAP);
+        frame.rsi = 0;
+        assert_eq!(systemes_syscall_dispatch(&mut frame), ERROR_INVALID_ARGUMENT);
+
+        let mut frame = valid_frame(SYS_MMAP);
+        frame.rsi = crate::memory::PAGE_SIZE;
+        frame.rdx = PROT_READ | PROT_WRITE | PROT_EXEC;
+        assert_eq!(systemes_syscall_dispatch(&mut frame), ERROR_INVALID_ARGUMENT);
+
+        let mut frame = valid_frame(SYS_MMAP);
+        frame.rsi = crate::memory::PAGE_SIZE;
+        frame.rdx = PROT_READ;
+        frame.r10 = 0;
+        assert_eq!(systemes_syscall_dispatch(&mut frame), ERROR_NO_SYS);
+
+        // munmap: unaligned base and zero length.
+        let mut frame = valid_frame(SYS_MUNMAP);
+        frame.rdi = USER_BASE + 1;
+        frame.rsi = crate::memory::PAGE_SIZE;
+        assert_eq!(systemes_syscall_dispatch(&mut frame), ERROR_INVALID_ARGUMENT);
+
+        let mut frame = valid_frame(SYS_MUNMAP);
+        frame.rdi = USER_BASE;
+        frame.rsi = 0;
+        assert_eq!(systemes_syscall_dispatch(&mut frame), ERROR_INVALID_ARGUMENT);
+
+        // waitpid: pid 0 is invalid and a non-user status pointer is EFAULT.
+        let mut frame = valid_frame(SYS_WAITPID);
+        frame.rdi = 0;
+        assert_eq!(systemes_syscall_dispatch(&mut frame), ERROR_INVALID_ARGUMENT);
+
+        let mut frame = valid_frame(SYS_WAITPID);
+        frame.rdi = 3;
+        frame.rsi = USER_BASE - 1;
+        assert_eq!(systemes_syscall_dispatch(&mut frame), ERROR_BAD_ADDRESS);
+    }
 }

@@ -636,12 +636,11 @@ impl AddressSpace {
             return Err(AddressSpaceError::OutOfMemory);
         }
         if addr > current {
-            // Grow the heap: map [current, addr). The heap region is reserved,
-            // so `AlreadyMapped` can only occur if a hostile mapping was
-            // placed there; report it as an allocation failure.
+            // Grow the heap: map [current, addr). Errors propagate verbatim
+            // (frame exhaustion, overlap); the syscall layer maps them to
+            // stable errno values.
             unsafe {
-                self.map_range(allocator, current, addr - current, UserPagePermissions::ReadWriteNoExecute)
-                    .map_err(|_| AddressSpaceError::OutOfMemory)?
+                self.map_range(allocator, current, addr - current, UserPagePermissions::ReadWriteNoExecute)?
             };
             self.heap_break = addr;
             Ok(addr)
@@ -3064,5 +3063,50 @@ mod tests {
         assert_eq!(space.heap_break(), USER_BASE + 0x1_0000);
         space.set_heap_break(0);
         assert_eq!(space.heap_break(), 0);
+    }
+
+    #[test]
+    fn brk_confines_the_heap_to_the_reserved_region() {
+        let mut allocator = PhysicalFrameAllocator::empty();
+        let mut space = AddressSpace::for_test(0);
+
+        // Querying an unset heap reports the reserved region base.
+        assert_eq!(unsafe { space.brk(&mut allocator, 0) }, Ok(USER_HEAP_BASE));
+        // Setting the break to the base is a no-op success.
+        assert_eq!(unsafe { space.brk(&mut allocator, USER_HEAP_BASE) }, Ok(USER_HEAP_BASE));
+        // Below the base (ELF images / user stack) is rejected.
+        assert_eq!(
+            unsafe { space.brk(&mut allocator, USER_HEAP_BASE - PAGE_SIZE) },
+            Err(AddressSpaceError::InvalidUserAddress)
+        );
+        // Above the ceiling (anonymous mappings) is an allocation failure.
+        assert_eq!(
+            unsafe { space.brk(&mut allocator, USER_HEAP_CEILING + PAGE_SIZE) },
+            Err(AddressSpaceError::OutOfMemory)
+        );
+        // Unaligned and non-user addresses are rejected.
+        assert_eq!(
+            unsafe { space.brk(&mut allocator, USER_HEAP_BASE + 1) },
+            Err(AddressSpaceError::InvalidUserAddress)
+        );
+        assert_eq!(
+            unsafe { space.brk(&mut allocator, USER_BASE - PAGE_SIZE) },
+            Err(AddressSpaceError::InvalidUserAddress)
+        );
+        // Growth without physical frames fails without corrupting the break.
+        assert_eq!(
+            unsafe { space.brk(&mut allocator, USER_HEAP_BASE + PAGE_SIZE) },
+            Err(AddressSpaceError::OutOfFrames)
+        );
+        assert_eq!(space.heap_break(), 0);
+    }
+
+    #[test]
+    fn heap_region_layout_leaves_the_stack_and_images_free() {
+        // The heap region starts above the user stack page (USER_BASE +
+        // 0x10_0000, one page) and stays inside the user window.
+        assert!(USER_HEAP_BASE >= USER_BASE + 0x11_0000);
+        assert!(USER_HEAP_CEILING > USER_HEAP_BASE);
+        assert!(USER_HEAP_CEILING < USER_LIMIT);
     }
 }
