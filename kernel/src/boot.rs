@@ -125,6 +125,35 @@ fn halt_with_message(message: &[u8]) -> ! {
     }
 }
 
+/// Handle a boot step failure based on criticality.
+/// Returns true if boot should continue, false if it should halt.
+fn handle_boot_failure(
+    stage: BootStage,
+    criticality: SubsystemCriticality,
+    message: &[u8],
+) -> bool {
+    match criticality {
+        SubsystemCriticality::Critical => {
+            unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: ") };
+            unsafe { debug_write(message) };
+            unsafe { debug_write(b"\r\n") };
+            false
+        }
+        SubsystemCriticality::Degraded => {
+            unsafe { debug_write(b"SYSTEMES_DEGRADED: ") };
+            unsafe { debug_write(message) };
+            unsafe { debug_write(b"\r\n") };
+            true
+        }
+        SubsystemCriticality::Optional => {
+            unsafe { debug_write(b"SYSTEMES_WARNING: ") };
+            unsafe { debug_write(message) };
+            unsafe { debug_write(b"\r\n") };
+            true
+        }
+    }
+}
+
 /// Validate UEFI BootInfo contract.
 fn validate_boot_info(boot: &BootInfo) -> Result<(), BootInfoError> {
     boot.validate()
@@ -197,29 +226,12 @@ fn init_gdt_idt_tss() -> Result<u8, &'static str> {
 fn init_paging(
     allocator: &mut PhysicalFrameAllocator,
     _bsp_cpu_index: u8,
+    kernel_regions: &[MemoryRegion],
 ) -> Result<u64, &'static str> {
     let page_table_root = unsafe { build_identity_map(allocator) }
         .map_err(|_| "page-table allocation failed")?;
 
-    unsafe extern "C" {
-        static __text_start: u8;
-        static __text_end: u8;
-        static __rodata_start: u8;
-        static __rodata_end: u8;
-        static __data_start: u8;
-        static __data_end: u8;
-        static __bss_start: u8;
-        static __bss_end: u8;
-    }
-
-    let kernel_regions = [
-        MemoryRegion { start: core::ptr::addr_of!(__text_start) as u64, end: core::ptr::addr_of!(__text_end) as u64, permissions: PagePermissions::ReadOnlyExecute },
-        MemoryRegion { start: core::ptr::addr_of!(__rodata_start) as u64, end: core::ptr::addr_of!(__rodata_end) as u64, permissions: PagePermissions::ReadOnlyNoExecute },
-        MemoryRegion { start: core::ptr::addr_of!(__data_start) as u64, end: core::ptr::addr_of!(__data_end) as u64, permissions: PagePermissions::ReadWriteNoExecute },
-        MemoryRegion { start: core::ptr::addr_of!(__bss_start) as u64, end: core::ptr::addr_of!(__bss_end) as u64, permissions: PagePermissions::ReadWriteNoExecute },
-    ];
-
-    unsafe { protect_regions(allocator, page_table_root, &kernel_regions) }
+    unsafe { protect_regions(allocator, page_table_root, kernel_regions) }
         .map_err(|_| "W^X section mapping failed")?;
 
     // Activate new page tables
@@ -231,7 +243,7 @@ fn init_paging(
     }
 
     enable_write_protect().map_err(|_| "CR0.WP activation failed")?;
-    unsafe { verify_regions(page_table_root, &kernel_regions) }
+    unsafe { verify_regions(page_table_root, kernel_regions) }
         .map_err(|_| "W^X page-table verification failed")?;
 
     Ok(page_table_root)
@@ -698,7 +710,10 @@ fn smp_failure_name(error: crate::smp::SmpBringUpError) -> &'static [u8] {
 }
 
 /// Execute the complete boot initialization pipeline.
-pub fn run_boot_pipeline(boot_info_ptr: *const BootInfo) -> ! {
+pub fn run_boot_pipeline(
+    boot_info_ptr: *const BootInfo,
+    kernel_regions: &[MemoryRegion],
+) -> ! {
     // Stage 0: UEFI Handoff Validation
     if boot_info_ptr.is_null() {
         halt_with_message(b"null BootInfo");
@@ -761,7 +776,7 @@ pub fn run_boot_pipeline(boot_info_ptr: *const BootInfo) -> ! {
     unsafe { debug_write(b"SYSTEMES: user GDT descriptors and DPL3 exit gate verified\r\n") };
 
     // Stage 4: Paging + Kernel W^X
-    let page_table_root = match init_paging(&mut frame_allocator, bsp_cpu_index) {
+    let page_table_root = match init_paging(&mut frame_allocator, bsp_cpu_index, kernel_regions) {
         Ok(root) => root,
         Err(e) => halt_with_message(e.as_bytes()),
     };
@@ -794,21 +809,28 @@ pub fn run_boot_pipeline(boot_info_ptr: *const BootInfo) -> ! {
     ctx.kernel_root = kernel_root;
     ctx.bsp_cpu_index = bsp_cpu_index;
 
-    // Stage 7: Framebuffer Console
+    // Stage 7: Framebuffer Console (Optional)
     ctx.advance_stage(BootStage::FramebufferConsole);
     ctx.framebuffer_available = init_framebuffer_console(&ctx).unwrap_or(false);
     if ctx.framebuffer_available {
         unsafe { debug_write(b"SYSTEMES: GOP framebuffer console initialized\r\n") };
+    } else {
+        let _ = handle_boot_failure(BootStage::FramebufferConsole, SubsystemCriticality::Optional, b"framebuffer console unavailable");
     }
 
-    // Stage 8: Keyboard
+    // Stage 8: Keyboard (Degraded)
     ctx.advance_stage(BootStage::Keyboard);
     ctx.keyboard_available = init_keyboard().unwrap_or(false);
+    if !ctx.keyboard_available {
+        let _ = handle_boot_failure(BootStage::Keyboard, SubsystemCriticality::Degraded, b"PS/2 keyboard unavailable");
+    }
 
-    // Stage 9: ACPI + APIC
+    // Stage 9: ACPI + APIC (Degraded)
     ctx.advance_stage(BootStage::Apic);
     if let Err(e) = init_apic_and_madt(&mut ctx, page_table_root) {
-        halt_with_message(e.as_bytes());
+        if !handle_boot_failure(BootStage::Apic, SubsystemCriticality::Degraded, e.as_bytes()) {
+            halt_with_message(e.as_bytes());
+        }
     }
 
     // Enable interrupts if APIC timer ready
@@ -816,25 +838,40 @@ pub fn run_boot_pipeline(boot_info_ptr: *const BootInfo) -> ! {
         unsafe { asm!("sti", options(nomem, nostack)) };
     }
 
-    // Stage 10: SMP
+    // Stage 10: SMP (Optional)
     ctx.advance_stage(BootStage::Smp);
     if let Err(e) = init_smp(&mut ctx, page_table_root) {
-        halt_with_message(e.as_bytes());
+        if !handle_boot_failure(BootStage::Smp, SubsystemCriticality::Optional, e.as_bytes()) {
+            halt_with_message(e.as_bytes());
+        }
     }
 
-    // Stage 11: Scheduler
+    // Stage 11: Scheduler (Critical if APIC timer ready, else Optional)
     ctx.advance_stage(BootStage::Scheduler);
+    let sched_criticality = if ctx.apic_timer_ready { SubsystemCriticality::Critical } else { SubsystemCriticality::Optional };
     if let Err(e) = init_scheduler(&mut ctx, bsp_cpu_index) {
-        halt_with_message(e.as_bytes());
+        if !handle_boot_failure(BootStage::Scheduler, sched_criticality, e.as_bytes()) {
+            halt_with_message(e.as_bytes());
+        }
     }
 
-    // Stage 12: Serial UART
+    // Stage 12: Serial UART (Optional)
     ctx.advance_stage(BootStage::StorageDiscovery);
     init_serial();
 
-    // Stage 13: Root Filesystem
+    // Stage 13: Root Filesystem (Optional)
     ctx.advance_stage(BootStage::FilesystemInit);
-    let _ = mount_root_filesystem(&mut ctx);
+    if let Err(e) = mount_root_filesystem(&mut ctx) {
+        let msg: &[u8] = match e {
+            RootFsError::DeviceNotFound => b"no virtio-blk disk found",
+            RootFsError::DeviceInitialization => b"virtio-blk initialization failed",
+            RootFsError::DiskRead => b"disk read failed",
+            RootFsError::InvalidImage => b"invalid filesystem image",
+            RootFsError::Allocation => b"memory allocation failed",
+            RootFsError::Mount => b"filesystem mount failed",
+        };
+        let _ = handle_boot_failure(BootStage::FilesystemInit, SubsystemCriticality::Optional, msg);
+    }
     ctx.vfs_ready = rootfs::is_mounted();
 
     // Stage 14: Install global frame allocator for syscalls

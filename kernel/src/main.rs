@@ -132,7 +132,7 @@ fn smp_failure_name(error: systemes_kernel::smp::SmpBringUpError) -> &'static [u
         BringUp::NoApplicationProcessors => b"no-application-processors",
         BringUp::NoLowMemoryPage => b"no-low-memory-page",
         BringUp::TrampolineTooLarge => b"trampoline-too-large",
-        BringUp::Cr3Beyond4GiB => b"cr3-beyond-4gib",
+        BringUp::Crash3Beyond4GiB => b"cr3-beyond-4gib",
         BringUp::KernelEntryBeyond4GiB => b"kernel-entry-beyond-4gib",
         BringUp::LapicBaseBeyond4GiB => b"lapic-base-beyond-4gib",
         BringUp::ApicIdOutOfRange => b"apic-id-out-of-range",
@@ -459,6 +459,14 @@ fn qemu_migration_integrity_probe(slot: usize) -> u8 {
 pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
     unsafe { debug_write(b"SYSTEMES: kernel entry reached\r\n") };
 
+    // Kernel regions defined by the linker script
+    let kernel_regions = [
+        MemoryRegion { start: core::ptr::addr_of!(__text_start) as u64, end: core::ptr::addr_of!(__text_end) as u64, permissions: PagePermissions::ReadOnlyExecute },
+        MemoryRegion { start: core::ptr::addr_of!(__rodata_start) as u64, end: core::ptr::addr_of!(__rodata_end) as u64, permissions: PagePermissions::ReadOnlyNoExecute },
+        MemoryRegion { start: core::ptr::addr_of!(__data_start) as u64, end: core::ptr::addr_of!(__data_end) as u64, permissions: PagePermissions::ReadWriteNoExecute },
+        MemoryRegion { start: core::ptr::addr_of!(__bss_start) as u64, end: core::ptr::addr_of!(__bss_end) as u64, permissions: PagePermissions::ReadWriteNoExecute },
+    ];
+
     // Delegate to the structured boot pipeline for the common path
     #[cfg(not(any(
         feature = "qemu-smp-scheduler-test",
@@ -491,7 +499,7 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
         feature = "qemu-user-fs-test",
     )))]
     {
-        systemes_kernel::boot::run_boot_pipeline(info);
+        systemes_kernel::boot::run_boot_pipeline(info, &kernel_regions);
     }
 
     // For test configurations, fall through to the original inline sequence
@@ -615,12 +623,7 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
             halt();
         }
     };
-    let kernel_regions = [
-        MemoryRegion { start: core::ptr::addr_of!(__text_start) as u64, end: core::ptr::addr_of!(__text_end) as u64, permissions: PagePermissions::ReadOnlyExecute },
-        MemoryRegion { start: core::ptr::addr_of!(__rodata_start) as u64, end: core::ptr::addr_of!(__rodata_end) as u64, permissions: PagePermissions::ReadOnlyNoExecute },
-        MemoryRegion { start: core::ptr::addr_of!(__data_start) as u64, end: core::ptr::addr_of!(__data_end) as u64, permissions: PagePermissions::ReadWriteNoExecute },
-        MemoryRegion { start: core::ptr::addr_of!(__bss_start) as u64, end: core::ptr::addr_of!(__bss_end) as u64, permissions: PagePermissions::ReadWriteNoExecute },
-    ];
+    // kernel_regions already defined earlier for boot pipeline; reuse it here
     if unsafe { systemes_kernel::paging::protect_regions(&mut frame_allocator, page_table_root, &kernel_regions) }.is_err() {
         unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: W^X section mapping failed\r\n"); }
         halt();
