@@ -436,24 +436,32 @@ Fichier : `docs/AUTONOMOUS_CAMPAIGN_STATUS.md` (mis à jour à chaque étape)
 - [x] Phase E: ELF loader + exec + programmes userspace (implémenté : `load_elf_from_path`, syscall `SYS_EXEC=14` replace-in-place préservant le PID, shell `exec`, cinq ELF64 userspace: hello, sysinfo, fs_test, proc_test, fork_test)
 - [x] Phase F: mmap/fork/wait + processus robustes (AddressSpace, Process, fork/waitpid, proc_test, fork_test)
 - [x] Phase G: Séquence démarrage cohérente (boot.rs pipeline, SubsystemCriticality, userspace bootstrap, error handling)
-- [ ] Phase H: Tests automatisés + CI matrix
+- [x] Phase H: Tests automatisés + CI matrix
+  - H0: Infrastructure QEMU (`qemu_test_harness.py`) — gestion processus, console série/TCP, port debug, marqueurs boot
+  - H1: Validation boot end-to-end — 17 marqueurs, SYSTEMES_KERNEL_OK, prompt shell
+  - H2: Automatisation shell — envoi commandes TCP, attente prompt, capture sortie
+  - H3: Suite régression 3 boots (ESP, reboot persistance, ISO) + clavier PS/2
+  - H4: Pipeline CI GitHub Actions (4 jobs : build, regression, memory-faults, SMP)
+  - H5/H6: Validation FAT32 lecture + COW fork (proc_test, fork_test)
+  - H7: Documentation `QEMU_VALIDATION_PROCEDURE.md`
 - [ ] Phase I: Performance/stabilité
 - [ ] Phase J: Livraison artefacts
 
 ## Travaux en cours:
-- (aucun — Phase G terminée)
+- (aucun — Phase H terminée)
 
 ## Tests exécutés:
-- `cargo test --manifest-path kernel/Cargo.toml --lib` : 237 passed
+- `cargo test --manifest-path kernel/Cargo.toml --lib` : 244 passed
 - `cargo build --target x86_64-unknown-none` : succès
 - Build UEFI ESP (40 MB) + ISO (63 MB) + SYSFS2 disk (58 KB) : succès
 - 5 userland ELF64 Ring 3 programs built
+- Phase H regression suite ready for Linux CI execution.
 
 ## Blocages:
 - QEMU/OVMF non disponible sur cet hôte Windows pour exécution end-to-end. Artefacts prêts.
 
 ## Prochaine action automatique:
-1. Phase H : Tests de régression end-to-end automatisés + CI pipeline
+1. Phase I : Performance/stabilité (FAT32 écriture, COW fork, réseau, pilotes HW)
 ```
 
 ---
