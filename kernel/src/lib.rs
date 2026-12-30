@@ -24,6 +24,8 @@ pub mod framebuffer_console;
 pub mod ps2_keyboard;
 pub mod terminal;
 pub mod userland;
+#[cfg(feature = "fat32")]
+pub mod fat32;
 pub mod rtc;
 pub mod uaccess;
 pub mod elf_loader;
