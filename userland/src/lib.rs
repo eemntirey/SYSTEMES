@@ -33,6 +33,16 @@ pub const PROT_EXEC: u64 = 0x4;
 /// Mapping flags for `mmap`. Only anonymous mappings are supported.
 pub const MAP_ANONYMOUS: u64 = 0x20;
 
+/// First user virtual address (PML4 slot 1), matching the kernel layout.
+pub const USER_BASE: u64 = 1 << 39;
+/// Lower bound of the `brk` heap region (kernel-enforced).
+pub const USER_HEAP_BASE: u64 = USER_BASE + 0x20_0000;
+/// Exclusive upper bound of the `brk` heap region (kernel-enforced).
+pub const USER_HEAP_CEILING: u64 = USER_BASE + 0x100_0000;
+
+/// Sentinel pid selecting "any child" in `waitpid`.
+pub const WAIT_ANY: u64 = u64::MAX;
+
 #[inline(always)]
 pub unsafe fn syscall3(number: u64, a1: u64, a2: u64, a3: u64) -> i64 {
     let result: i64;
@@ -172,6 +182,12 @@ pub fn fork() -> i64 {
 /// Returns the child's PID, or a negative errno.
 pub fn waitpid(pid: u64, status: *mut u64, options: u64) -> i64 {
     unsafe { syscall3(SYS_WAITPID, pid, status as u64, options) }
+}
+
+/// Wait for any child of the caller to terminate. Returns the child's pid and
+/// writes its exit status to `*status`, or a negative errno.
+pub fn waitpid_any(status: *mut u64) -> i64 {
+    waitpid(WAIT_ANY, status, 0)
 }
 
 pub fn close(fd: i64) -> i64 {

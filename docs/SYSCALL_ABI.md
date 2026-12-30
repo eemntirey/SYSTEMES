@@ -54,8 +54,9 @@ Errors are returned in `RAX` as negative errno values:
 | `-16` | `EBUSY` | Target inode is still referenced by an open VFS handle |
 | `-22` | `EINVAL` | Invalid path or syscall argument |
 | `-24` | `EMFILE` | Process has reached the 16-open-file limit |
+| `-11` | `EAGAIN` | `SYS_FORK`: process table or PID space exhausted |
 | `-36` | `ENAMETOOLONG` | Path exceeds the supported length |
-| `-38` | `ENOSYS` | Unknown syscall number |
+| `-38` | `ENOSYS` | Unknown syscall number, or `SYS_MMAP` without `MAP_ANONYMOUS` |
 
 `SYS_EXIT` returns through the saved ring-0 continuation, not `SYSRET`. The
 kernel restores its address space and releases the exiting process's user
@@ -76,13 +77,15 @@ L'ABI v1 actuellement implémentée couvre les numéros **0 à 19** du tableau c
 
 `SYS_MMAP` crée un mapping anonyme (`MAP_ANONYMOUS` requis), aligné sur la page, dans l'espace virtuel utilisateur. Le noyau alloue et zéro une page physique par page du intervalle, vérifie que l'intervalle est à l'intérieur de la fenêtre utilisateur `[USER_BASE, USER_LIMIT)`, refuse tout chevauchement avec un mapping existant, détecte les dépassements d'entier et rejette les arguments invalides.
 
+Emplacement : les mappings anonymes sont placés à partir de `USER_HEAP_CEILING` (`USER_BASE + 0x100_0000`, 16 MiB dans la fenêtre utilisateur) et uniquement au-dessus. La région `[USER_HEAP_BASE, USER_HEAP_CEILING)` (`USER_BASE + 0x20_0000` à `+ 0x100_0000`) est réservée au tas `brk` : `mmap` y est refusé (`EINVAL`), ce qui garantit par construction que la croissance du tas ne chevauche jamais un mapping anonyme. Un `addr` explicite (`RDI != 0`) doit être aligné sur la page, `>= USER_HEAP_CEILING`, dans la fenêtre utilisateur et libre ; sinon `EINVAL`.
+
 Permissions (`RDX` prot) :
 - `PROT_READ | PROT_EXEC` → lecture seule, exécutable.
 - `PROT_READ | PROT_WRITE` → lecture/écriture, non exécutable.
 - `PROT_READ` seule → lecture seule, non exécutable.
 - `PROT_WRITE | PROT_EXEC` est refusé (W^X). `PROT_READ` est obligatoire.
 
-Le cache TLB est invalidé localement (`invlpg`) après le mapping.
+Échecs : `EINVAL` (longueur nulle, prot invalide/W^X, intervalle hors fenêtre ou chevauchant, hint invalide), `ENOSYS` (mapping non anonyme, `MAP_ANONYMOUS` absent), `ENOMEM` (épuisement des frames physiques).
 
 ### `SYS_MUNMAP` (numéro 16)
 
@@ -90,17 +93,32 @@ Le cache TLB est invalidé localement (`invlpg`) après le mapping.
 
 ### `SYS_BRK` (numéro 17)
 
-`SYS_BRK` établit ou redimensionne le tas utilisateur. Avec `addr == 0` il retourne la brk courante (sans la modifier). Sinon il positionne la brk à `addr` (alignée sur la page, dans la fenêtre utilisateur), en croissant (mapping de nouvelles pages lecture/écriture non-exécutables) ou en réduisant (démontage des pages au-dessus de `addr`). La brk ne chevauche jamais un autre mapping. Retourne la nouvelle brk.
+`SYS_BRK` établit ou redimensionne le tas utilisateur. Avec `addr == 0` il retourne la brk courante (sans la modifier) ; la brk initiale d'un processus est `USER_HEAP_BASE` (tas vide). Sinon il positionne la brk à `addr` (alignée sur la page), en croissant (mapping de nouvelles pages lecture/écriture non-exécutables) ou en réduisant (démontage des pages au-dessus de `addr`, libération des frames). Le tas est confiné à la région réservée `[USER_HEAP_BASE, USER_HEAP_CEILING]` : en dessous, `EINVAL` (collision avec les segments ELF et la pile utilisateur) ; au-dessus, `ENOMEM` (la fenêtre `mmap` prend le relais). La croissance ne chevauche jamais un autre mapping. Retourne la nouvelle brk.
 
 ### `SYS_FORK` (numéro 18)
 
-`SYS_FORK` crée un processus enfant : PID unique, espace d'adressage privé qui est une **copie profonde initiale** de la mémoire utilisateur du parent (chaque page allouée et copiée, indépendance des données), copie de la table de descripteurs de fichiers, contexte CPU initialisé qui reprend à l'instruction juste après l'appel système, et réservation scheduler propre.
+`SYS_FORK` crée un processus enfant : PID unique, espace d'adressage privé qui est une **copie profonde initiale** de la mémoire utilisateur du parent (chaque page allouée, zéro puis copiée via la mapping identité — indépendance totale des données, pas de partage de frames), et réservation scheduler propre sur le CPU appelant (les tâches Ring 3 sont CPU-affines).
 
-Valeur de retour : le PID de l'enfant dans le parent, `0` dans l'enfant. En cas d'échec d'allocation partielle, aucun enfant n'est laissé derrière et le parent continue.
+Sémantique définie pour la Phase F :
+- **Table de descripteurs : l'enfant démarre avec une table vide.** Les descripteurs ne sont pas hérités, afin qu'aucun handle VFS ne soit jamais partagé entre deux processus (pas de double-fermeture possible).
+- **Reprise de l'enfant :** le noyau mappe une page de trampoline en `USER_BASE + 0x2000` (lecture seule + exécutable, `RAX = 0` puis `jmp` vers l'instruction suivant le `SYS_FORK` du parent). La pile utilisateur de l'enfant est la copie octave par octave de la pile du parent au moment du syscall : la chaîne d'appels et les registres sauvegardés (callee-saved) sont restaurés correctement.
+- **Registres volatils non préservés :** `RCX`, `RDX`, `RSI`, `RDI`, `R8`–`R11` ne sont pas conservés à travers le retour de `fork()` dans l'enfant (contrairement à POSIX). Le code utilisateur doit recharger ses valeurs depuis la mémoire après l'appel, comme pour tout syscall.
+- Le tas (`brk`) de l'enfant réplique la brk du parent.
+
+Valeur de retour : le PID de l'enfant dans le parent, `0` dans l'enfant. En cas d'échec (table pleine → `EAGAIN`, frames épuisées → `ENOMEM`), aucun enfant n'est laissé derrière (l'espace partiel est détruit, un enfant non publié est discarded avec ses frames) et le parent continue.
 
 ### `SYS_WAITPID` (numéro 19)
 
-`SYS_WAITPID` attend la terminaison de l'enfant `pid`. Si l'enfant est déjà terminé, son statut est retourné immédiatement. S'il tourne encore, seule la tâche appelante est bloquée (elle cède au scheduller) ; le noyau dans son ensemble n'est jamais bloqué. Quand l'enfant sort, l'attendant est réveillé via `wake_waiters_for` et collecte le statut. Le statut est écrit dans le `u64` utilisateur pointé par `RSI`. Retourne le PID de l'enfant, ou `ECHILD` si `pid` n'est pas un enfant de l'appelant ou n'existe pas. Le réaper différé récupère le slot peu après, donc aucun zombie permanent.
+`SYS_WAITPID` attend la terminaison d'un enfant. `RDI` sélectionne la cible : `pid > 0` attend cet enfant précis (qui doit avoir `ppid == appelant`, sinon `ECHILD`) ; `RDI == -1` (`u64::MAX`) attend **n'importe quel** enfant de l'appelant ; `pid == 0` et `pid < -1` sont `EINVAL`.
+
+Statut : le statut de sortie est écrit dans le `u64` utilisateur pointé par `RSI` (valeur brute : code de sortie passé à `SYS_EXIT`, ou le statut de fault truncate `0x7FA01701` si l'enfant a été terminé par une page fault Ring 3). Retour : le PID de l'enfant collecté, ou un errno négatif.
+
+Sémantique :
+- Le statut est enregistré au dernier exit du thread enfant dans une table bornée (`MAX_PROCESSES`), puis **consommé exactement une fois** par `waitpid`. Un enfant terminé avant le premier appel à `waitpid` est donc toujours collectable (le statut survit au réaper qui retire le slot), et un second `waitpid` sur le même enfant retourne `ECHILD`.
+- Si l'enfant tourne encore, seule la tâche appelante attend ; le noyau dans son ensemble n'est jamais bloqué (les autres tâches continuent). L'attendant est réveillé par `wake_waiters_for` à la sortie de l'enfant ; s'aucune tâche alternative n'est exécutable, l'attendant sonde en cédant au scheduler (`yield`) au lieu d'échouer.
+- `ECHILD` : `pid` n'est pas un enfant de l'appelant, n'existe pas, ou son statut a déjà été consommé.
+- Aucun zombie permanent : le réaper différé récupère le slot et libère les frames ; la table de statuts est bornée et FIFO-évictée si un parent ne collecte jamais.
+- Pas de `WNOHANG` ni de timeout en Phase F : un enfant qui ne termine jamais garde l'attendant en attente (documenté).
 
 ### `SYS_EXEC` (numéro 14)
 
