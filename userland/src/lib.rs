@@ -23,6 +23,7 @@ pub const SYS_MUNMAP: u64 = 16;
 pub const SYS_BRK: u64 = 17;
 pub const SYS_FORK: u64 = 18;
 pub const SYS_WAITPID: u64 = 19;
+pub const SYS_CLONE: u64 = 20;
 
 /// Memory-protection flags for `mmap`. `PROT_WRITE | PROT_EXEC` is rejected by
 /// the kernel (W^X).
@@ -188,6 +189,20 @@ pub fn waitpid(pid: u64, status: *mut u64, options: u64) -> i64 {
 /// writes its exit status to `*status`, or a negative errno.
 pub fn waitpid_any(status: *mut u64) -> i64 {
     waitpid(WAIT_ANY, status, 0)
+}
+
+/// Yield the CPU to another runnable task. Returns `0` on success.
+pub fn yield_() -> i64 {
+    unsafe { syscall0(SYS_YIELD) }
+}
+
+/// Create a new thread in the calling process. `entry` is the user-mode entry
+/// point and `stack` is a page-aligned user virtual address for the new stack
+/// (pass 0 to let the kernel allocate a stack). Returns the child's TID to the
+/// parent and `0` to the child, or a negative errno. The child shares the
+/// parent's address space and gets its own stack.
+pub fn clone(entry: u64, stack: u64) -> i64 {
+    unsafe { syscall6(SYS_CLONE, entry, stack, 0, 0, 0, 0) }
 }
 
 pub fn close(fd: i64) -> i64 {

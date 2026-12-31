@@ -14,9 +14,11 @@ use crate::{
     memory::{PAGE_SIZE, PhysicalFrameAllocator, with_frame_allocator},
     process::{
         exec_replace_process, exec_target_handle, fork_current, pin_current_ring3_process,
-        waitpid, with_current_address_space, ProcessError,
+        prepare_process_thread, publish_process_thread, reserve_process_thread, waitpid,
+        with_current_address_space, ProcessError,
     },
     rootfs,
+    scheduler::{cancel_ring3_reservation, SchedulerError},
     uaccess::is_user_range,
     vfs::VfsError,
 };
@@ -42,6 +44,7 @@ pub const SYS_MUNMAP: u64 = 16;
 pub const SYS_BRK: u64 = 17;
 pub const SYS_FORK: u64 = 18;
 pub const SYS_WAITPID: u64 = 19;
+pub const SYS_CLONE: u64 = 20;
 pub const API_VERSION: u64 = 1;
 pub const ERROR_NO_SYS: u64 = (-38i64) as u64;
 pub const ERROR_BAD_FD: u64 = (-9i64) as u64;
@@ -588,7 +591,13 @@ fn brk_user(addr: u64) -> u64 {
     let result = with_frame_allocator(|alloc| -> Result<u64, u64> {
         let (pid, _pin) = pin_current_ring3_process().ok_or(ERROR_BAD_FD)?;
         match with_current_address_space(pid, alloc, |space, allocator| {
-            unsafe { space.brk(allocator, addr).map_err(|_| ERROR_NO_MEMORY) }
+            unsafe {
+                space.brk(allocator, addr).map_err(|e| match e {
+                    AddressSpaceError::InvalidUserAddress => ERROR_INVALID_ARGUMENT,
+                    AddressSpaceError::OutOfMemory => ERROR_NO_MEMORY,
+                    _ => ERROR_NO_MEMORY,
+                })
+            }
         }) {
             Ok(inner) => inner,
             Err(error) => return Err(match error {
@@ -613,7 +622,17 @@ fn fork_user(frame: &mut SyscallFrame) -> u64 {
     let result = with_frame_allocator(|alloc| -> Result<u64, u64> {
         let (pid, _pin) = pin_current_ring3_process().ok_or(ERROR_BAD_FD)?;
         let kernel_root = unsafe { read_cr3() };
-        match unsafe { fork_current(alloc, kernel_root, pid, frame.rcx, frame.user_rsp) } {
+        let resume = crate::process::ForkResume {
+            rip: frame.rcx,
+            rsp: frame.user_rsp,
+            rbx: frame.rbx,
+            rbp: frame.rbp,
+            r12: frame.r12,
+            r13: frame.r13,
+            r14: frame.r14,
+            r15: frame.r15,
+        };
+        match unsafe { fork_current(alloc, kernel_root, pid, &resume) } {
             Ok(child_pid) => Ok(child_pid as u64),
             Err(error) => Err(match error {
                 ProcessError::TableFull | ProcessError::PidExhausted => ERROR_RESOURCE,
@@ -623,6 +642,85 @@ fn fork_user(frame: &mut SyscallFrame) -> u64 {
                 _ => ERROR_INVALID_ARGUMENT,
             }),
         }
+    });
+    match result {
+        Ok(v) => v,
+        Err(e) => e,
+    }
+}
+
+/// `SYS_CLONE`: create a new thread in the calling process.
+///
+/// Arguments: RDI user_entry (thread entry point; must be a mapped user address),
+/// RSI stack_virtual_address (page-aligned user address for the new thread stack;
+/// 0 means the kernel chooses a free stack page in the process's address space).
+/// Returns the child's TID to the parent in RAX. The child resumes at `user_entry`
+/// with `RAX == 0` on its own stack, sharing the parent's `AddressSpace`/CR3.
+/// Returns a negative errno on failure; the parent keeps running and no partial
+/// thread is left behind.
+fn clone_user(frame: &mut SyscallFrame) -> u64 {
+    let user_entry = frame.rdi;
+    let mut stack_vaddr = frame.rsi;
+    if !is_user_address(user_entry) {
+        return ERROR_INVALID_ARGUMENT;
+    }
+
+    // If stack_vaddr is 0, find a free page in the process's address space for the stack.
+    let stack_vaddr = if stack_vaddr == 0 {
+        let result = with_frame_allocator(|alloc| -> Result<u64, u64> {
+            let (pid, _pin) = pin_current_ring3_process().ok_or(ERROR_BAD_FD)?;
+            let inner = with_current_address_space(pid, alloc, |space, _allocator| {
+                // Search for a free page starting from a reasonable hint.
+                // Use a hint that avoids common regions: code (USER_BASE+0x4000),
+                // initial stack (USER_BASE+0x10_0000), heap (USER_BASE+0x20_0000).
+                let hint = USER_BASE + 0x100_0000;
+                let mappings = space.mappings().to_vec();
+                find_user_range(&mappings, hint, PAGE_SIZE)
+                    .ok_or(ERROR_NO_MEMORY)
+            });
+            inner.map_err(|e| match e {
+                ProcessError::NotFound => ERROR_BAD_FD,
+                _ => ERROR_INVALID_ARGUMENT,
+            })?
+        });
+        match result {
+            Ok(addr) => addr,
+            Err(e) => return e,
+        }
+    } else {
+        if stack_vaddr % PAGE_SIZE != 0 || !is_user_address(stack_vaddr) {
+            return ERROR_INVALID_ARGUMENT;
+        }
+        stack_vaddr
+    };
+
+    let result = with_frame_allocator(|alloc| -> Result<u64, u64> {
+        let (pid, _pin) = pin_current_ring3_process().ok_or(ERROR_BAD_FD)?;
+        let (tid, _handle, _user_stack) = reserve_process_thread(
+            pid,
+            user_entry,
+            stack_vaddr,
+            alloc,
+        ).map_err(|e| match e {
+            ProcessError::NotFound => ERROR_BAD_FD,
+            ProcessError::InvalidState => ERROR_INVALID_ARGUMENT,
+            ProcessError::TableFull | ProcessError::ThreadIdExhausted => ERROR_RESOURCE,
+            ProcessError::Scheduler(SchedulerError::NoFreeTaskSlot) => ERROR_RESOURCE,
+            ProcessError::AddressSpace(
+                AddressSpaceError::OutOfFrames | AddressSpaceError::OutOfMemory,
+            ) => ERROR_NO_MEMORY,
+            _ => ERROR_INVALID_ARGUMENT,
+        })?;
+        let saved_rsp = prepare_process_thread(pid, _handle)
+            .map_err(|_| ERROR_INVALID_ARGUMENT)?;
+        if let Err(e) = publish_process_thread(pid, _handle, saved_rsp) {
+            let _ = cancel_ring3_reservation(_handle);
+            return Err(match e {
+                ProcessError::TaskNotReserved => ERROR_INVALID_ARGUMENT,
+                _ => ERROR_INVALID_ARGUMENT,
+            });
+        }
+        Ok(tid as u64)
     });
     match result {
         Ok(v) => v,
@@ -974,6 +1072,7 @@ pub(crate) extern "C" fn systemes_syscall_dispatch(frame: *mut SyscallFrame) -> 
         SYS_BRK => brk_user(frame.rdi),
         SYS_FORK => fork_user(frame),
         SYS_WAITPID => waitpid_user(frame.rdi, frame.rsi, frame.rdx),
+        SYS_CLONE => clone_user(frame),
         SYS_CLOSE => {
             #[cfg(not(test))]
             unsafe { debug_write(b"SYSTEMES_TRACE: SYS_CLOSE enter\r\n"); }

@@ -10,7 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 USERLAND = ROOT / "userland"
 OUT = ROOT / "build" / "userland"
-PROGRAMS = ("hello", "sysinfo", "fs_test", "proc_test", "fork_test")
+PROGRAMS = ("hello", "sysinfo", "fs_test", "proc_test", "fork_test", "thread_test")
 
 
 def main() -> None:
