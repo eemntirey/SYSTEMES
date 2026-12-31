@@ -792,6 +792,7 @@ fn join_user(frame: &mut SyscallFrame) -> u64 {
             Err(ProcessError::InvalidState) => Err(ERROR_INVALID_ARGUMENT),
             Err(ProcessError::NotFound) => Err(ERROR_CHILD),
             Err(ProcessError::AlreadyExited) => Err(ERROR_DEADLOCK),
+            Err(ProcessError::Deadlock) => Err(ERROR_DEADLOCK),
             Err(ProcessError::WrongCpu) => Err(ERROR_INVALID_ARGUMENT),
             Err(_) => Err(ERROR_INVALID_ARGUMENT),
         }

@@ -32,6 +32,10 @@ path = "src/bin/fork_test.rs"
 name = "thread_test"
 path = "src/bin/thread_test.rs"
 
+[[bin]]
+name = "thread_join_test"
+path = "src/bin/thread_join_test.rs"
+
 [profile.release]
 panic = "abort"
 opt-level = "s"

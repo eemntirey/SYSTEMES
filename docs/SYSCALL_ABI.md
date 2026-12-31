@@ -27,6 +27,8 @@ return. Pointer arguments must refer to mapped user memory.
 | 17 | `SYS_BRK` | `RDI`: desired program break (`0` queries the current break) | New break, or negative errno |
 | 18 | `SYS_FORK` | — | Child's PID to the parent, `0` to the child, or negative errno |
 | 19 | `SYS_WAITPID` | `RDI`: pid, `RSI`: user pointer to a writable `u64` status, `RDX`: options | Reaped child's PID; `*status` receives its exit status; or negative errno |
+| 20 | `SYS_CLONE` | `RDI`: user_entry, `RSI`: stack_virtual_address | Child's TID to parent, `0` to child, or negative errno |
+| 21 | `SYS_JOIN` | `RDI`: target_tid, `RSI`: user pointer to a writable `u32` status (optional, `0` to ignore) | `0` on success with `*status` receiving exit code; or negative errno |
 
 `SYS_UPTIME` reads the same monotonic Local APIC timer counter used by the scheduler; it does not read wall-clock time or dereference user memory. Convert to whole seconds with floor division (`ticks / 100`). The unsigned counter wraps modulo `2^64` after `u64::MAX`; callers comparing samples across wrap-around must use wrapping arithmetic.
 
@@ -57,6 +59,7 @@ Errors are returned in `RAX` as negative errno values:
 | `-11` | `EAGAIN` | `SYS_FORK`: process table or PID space exhausted |
 | `-36` | `ENAMETOOLONG` | Path exceeds the supported length |
 | `-38` | `ENOSYS` | Unknown syscall number, or `SYS_MMAP` without `MAP_ANONYMOUS` |
+| `-35` | `EDEADLK` | `SYS_JOIN`: double join or deadlock detected |
 
 `SYS_EXIT` returns through the saved ring-0 continuation, not `SYSRET`. The
 kernel restores its address space and releases the exiting process's user
@@ -67,7 +70,7 @@ kernel tasks. `SYS_UPTIME` is monotonic modulo its unsigned 64-bit wrap-around. 
 
 ## Périmètre non implémenté — ABI v1
 
-L'ABI v1 actuellement implémentée couvre les numéros **0 à 19** du tableau ci-dessus. Les appels suivants ne sont pas implémentés et aucun numéro ne leur est attribué par ce document :
+L'ABI v1 actuellement implémentée couvre les numéros **0 à 21** du tableau ci-dessus. Les appels suivants ne sont pas implémentés et aucun numéro ne leur est attribué par ce document :
 
 - IPC/descripteurs : `pipe`, `dup`, `dup2`, `ioctl`.
 - Temps : `clock_gettime`, `nanosleep` en ABI utilisateur.
@@ -119,6 +122,20 @@ Sémantique :
 - `ECHILD` : `pid` n'est pas un enfant de l'appelant, n'existe pas, ou son statut a déjà été consommé.
 - Aucun zombie permanent : le réaper différé récupère le slot et libère les frames ; la table de statuts est bornée et FIFO-évictée si un parent ne collecte jamais.
 - Pas de `WNOHANG` ni de timeout en Phase F : un enfant qui ne termine jamais garde l'attendant en attente (documenté).
+
+### `SYS_JOIN` (numéro 21)
+
+`SYS_JOIN` attend la terminaison d'un thread dans le même processus. `RDI` contient le TID du thread cible (doit être un thread du processus appelant, non-nul) ; `RSI` est un pointeur utilisateur vers un `u32` pour recevoir le code de sortie (peut être `0` pour ignorer).
+
+Statut : le code de sortie du thread est écrit dans le `u32` utilisateur pointé par `RSI` si non-nul. Retour : `0` sur succès, ou un errno négatif.
+
+Sémantique :
+- Le code de sortie est enregistré à la sortie du thread cible dans une table bornée, puis **consommé exactement une fois** par `join`. Un thread terminé avant l'appel à `join` est donc toujours collectable, et un second `join` sur le même thread retourne `EDEADLK`.
+- Si le thread cible tourne encore, seule la tâche appelante attend ; le noyau dans son ensemble n'est jamais bloqué. L'attendant est réveillé à la sortie du thread cible ; s'aucune tâche alternative n'est exécutable, l'attendant sonde en cédant au scheduler (`yield`) au lieu d'échouer.
+- `EINVAL` : `target_tid` est nul, ou désigne le thread appelant lui-même (auto-join refusé).
+- `ECHILD` : `target_tid` n'est pas un thread du processus appelant, ou n'existe pas.
+- `EDEADLK` : double join détecté (le statut a déjà été consommé).
+- Pas de `WNOHANG` ni de timeout : un thread qui ne termine jamais garde l'attendant en attente (documenté).
 
 ### `SYS_EXEC` (numéro 14)
 

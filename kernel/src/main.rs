@@ -132,7 +132,7 @@ fn smp_failure_name(error: systemes_kernel::smp::SmpBringUpError) -> &'static [u
         BringUp::NoApplicationProcessors => b"no-application-processors",
         BringUp::NoLowMemoryPage => b"no-low-memory-page",
         BringUp::TrampolineTooLarge => b"trampoline-too-large",
-        BringUp::Crash3Beyond4GiB => b"cr3-beyond-4gib",
+        BringUp::Cr3Beyond4GiB => b"cr3-beyond-4gib",
         BringUp::KernelEntryBeyond4GiB => b"kernel-entry-beyond-4gib",
         BringUp::LapicBaseBeyond4GiB => b"lapic-base-beyond-4gib",
         BringUp::ApicIdOutOfRange => b"apic-id-out-of-range",
