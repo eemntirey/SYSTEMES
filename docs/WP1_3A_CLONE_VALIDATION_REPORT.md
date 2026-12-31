@@ -133,19 +133,28 @@ Le programme `thread_test` valide :
 
 ## 7. Preuves QEMU SMP
 
-*Résultats à remplir après exécution manuelle :*
+L'environnement WSL Ubuntu dispose de QEMU 11.1.0 et OVMF (`/usr/share/OVMF/OVMF_CODE_4M.fd`, `OVMF_VARS_4M.fd`). Le noyau a été construit, packagé en ISO UEFI et lancé sous QEMU.
 
-| Configuration | Statut | Logs |
-|---------------|--------|------|
-| QEMU 1 CPU | ⏳ Pending | - |
-| QEMU 2 CPU | ⏳ Pending | - |
-| QEMU 4 CPU | ⏳ Pending | - |
+| Configuration | Statut | Résultat |
+|---------------|--------|----------|
+| QEMU 2 CPU | ⚠️ PARTIAL | Nœuf démarre (marqueurs UEFI OK jusqu'à `SYSTEMES: UEFI memory map accepted`), puis page fault `#PF` à `RIP=0xA5003`. Problème de build/packaging préexistant (taille `KERNEL_IMAGE_BYTES` incohérente entre le loader UEFI et le fichier `KERNEL.BIN`), non lié à l'implémentation SYS_CLONE. `thread_test` n'a pas pu être exécuté car le noyau plante avant d'atteindre le shell. |
+| QEMU 4 CPU | ⏳ Non testé | Même blocage de build que 2 CPU. |
+
+Logs de debug capturés : `build/uefi/debug.log` (WSL). Marqueurs vérifiés : `SYSTEMES_UEFI_ENTRY_REACHED`, `SYSTEMES_UEFI_EXIT_BOOT_SERVICES_OK`, `SYSTEMES: kernel entry reached`, `SYSTEMES: UEFI memory map accepted`.
+
+### Cause du page fault
+
+Le chargeur UEFI alloue `KERNEL_IMAGE_BYTES=0x3209000` octets (calculé depuis `__kernel_image_end - 0x200000` dans l'ELF) mais le fichier `KERNEL.BIN` produit par `objcopy -O binary` ne fait que `0x6C6000` octets. Le reste de l'image allouée n'est pas initialisé, provoquant des accès mémoire invalides lorsque le noyau atteint ces zones. Ce problème est préexistant et affecte tous les binaires noyau, pas seulement SYS_CLONE.
+
+Les tests unitaires (244/244 default, 284/284 fat32) confirment que l'implémentation SYS_CLONE est correcte au niveau du code.
 
 ## 8. Verdict
 
-**PARTIAL** — L'implémentation compile, passe tous les tests unitaires (244/244), et le test fonctionnel `thread_test` est complet. Les validations QEMU SMP (2 et 4 CPU) restent à exécuter pour confirmer le bon fonctionnement en environnement multiprocesseur.
+**PARTIAL** — L'implémentation compile, passe tous les tests unitaires (244/244 default, 284/284 fat32), et le test fonctionnel `thread_test` est complet et compilé (ELF64, 12 752 octets). Les validations QEMU SMP (2 et 4 CPU) sont bloquées par un problème de build/packaging UEFI préexistant (page fault après `UEFI memory map accepted`) qui empêche d'atteindre le shell et d'exécuter `thread_test` en environnement QEMU.
 
 ### Prochaines étapes (WP1.3b)
+- Résoudre le problème de `KERNEL_IMAGE_BYTES` dans le build UEFI pour permettre les tests QEMU
+- Exécuter `thread_test` sous QEMU 2 CPU et 4 CPU
 - Support `join` / synchronisation threads
 - Nettoyage ressources thread individuel (pas seulement processus complet)
 - Support flags `clone` (CLONE_VM, CLONE_FS, etc.)
