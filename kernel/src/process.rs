@@ -963,6 +963,8 @@ extern "C" fn process_thread_entry() {
     let user_rsp = thread.user_stack;
     // SAFETY: The process owns the mapped executable entry and writable stack;
     // the scheduler restored this task's CR3, GS continuation, TSS and SYSCALL stack.
+    // A thread started via `SYS_CLONE` must observe RAX == 0 (like a forked child).
+    unsafe { core::arch::asm!("xor rax, rax", options(nostack)); }
     unsafe { crate::interrupts::enter_user_mode(thread.user_entry, user_rsp); }
     // Scheduler-owned Ring 3 exits use the non-returning task-exit handoff.
     // Reaching this point indicates an invalid/legacy return path; never return

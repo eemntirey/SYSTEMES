@@ -24,6 +24,7 @@ pub const SYS_BRK: u64 = 17;
 pub const SYS_FORK: u64 = 18;
 pub const SYS_WAITPID: u64 = 19;
 pub const SYS_CLONE: u64 = 20;
+pub const SYS_JOIN: u64 = 21;
 
 /// Memory-protection flags for `mmap`. `PROT_WRITE | PROT_EXEC` is rejected by
 /// the kernel (W^X).
@@ -203,6 +204,14 @@ pub fn yield_() -> i64 {
 /// parent's address space and gets its own stack.
 pub fn clone(entry: u64, stack: u64) -> i64 {
     unsafe { syscall6(SYS_CLONE, entry, stack, 0, 0, 0, 0) }
+}
+
+/// Wait for a thread in the same process to terminate and collect its exit code.
+/// `tid` is the target thread ID. `status` is an optional pointer to store the
+/// exit code (pass a null pointer to ignore). Returns 0 on success, or a negative errno.
+/// Errors: EINVAL (self-join, invalid TID), ECHILD (TID not found), EDEADLK (double join).
+pub fn join(tid: u64, status: *mut u32) -> i64 {
+    unsafe { syscall3(SYS_JOIN, tid, status as u64, 0) }
 }
 
 pub fn close(fd: i64) -> i64 {

@@ -13,12 +13,12 @@ use crate::{
     file_descriptors::{FileTableError, ProcessFileTable},
     memory::{PAGE_SIZE, PhysicalFrameAllocator, with_frame_allocator},
     process::{
-        exec_replace_process, exec_target_handle, fork_current, pin_current_ring3_process,
-        prepare_process_thread, publish_process_thread, reserve_process_thread, waitpid,
-        with_current_address_space, ProcessError,
+        exec_replace_process, exec_target_handle, fork_current, ForkResume,
+        join_thread, pin_current_ring3_process, prepare_process_thread, publish_process_thread,
+        reserve_process_thread, waitpid, with_current_address_space, ProcessError,
     },
     rootfs,
-    scheduler::{cancel_ring3_reservation, SchedulerError},
+    scheduler::{cancel_ring3_reservation, current_cpu_index, current_ring3_task_handle, MAX_CPUS, SchedulerError},
     uaccess::is_user_range,
     vfs::VfsError,
 };
@@ -45,6 +45,7 @@ pub const SYS_BRK: u64 = 17;
 pub const SYS_FORK: u64 = 18;
 pub const SYS_WAITPID: u64 = 19;
 pub const SYS_CLONE: u64 = 20;
+pub const SYS_JOIN: u64 = 21;
 pub const API_VERSION: u64 = 1;
 pub const ERROR_NO_SYS: u64 = (-38i64) as u64;
 pub const ERROR_BAD_FD: u64 = (-9i64) as u64;
@@ -64,6 +65,7 @@ pub const ERROR_BUSY: u64 = (-16i64) as u64;
 pub const ERROR_NO_MEMORY: u64 = (-12i64) as u64;
 pub const ERROR_CHILD: u64 = (-10i64) as u64;
 pub const ERROR_RESOURCE: u64 = (-11i64) as u64;
+pub const ERROR_DEADLOCK: u64 = (-35i64) as u64;
 const MAX_OPEN_PATH: usize = 255;
 const FILE_READ_CHUNK: usize = 512;
 pub(crate) const SYS_EXIT_DISPATCHED: u64 = u64::MAX;
@@ -691,7 +693,29 @@ fn clone_user(frame: &mut SyscallFrame) -> u64 {
         if stack_vaddr % PAGE_SIZE != 0 || !is_user_address(stack_vaddr) {
             return ERROR_INVALID_ARGUMENT;
         }
-        stack_vaddr
+        // Validate that the user-provided stack page is already mapped and writable
+        let result = with_frame_allocator(|alloc| -> Result<u64, u64> {
+            let (pid, _pin) = pin_current_ring3_process().ok_or(ERROR_BAD_FD)?;
+            let kernel_root = unsafe { read_cr3() };
+            with_current_address_space(pid, alloc, |space, _allocator| {
+                let user_root = space.root();
+                // Temporarily switch to user CR3 to check mapping
+                unsafe { write_cr3(user_root) };
+                let ok = unsafe { user_range_is_mapped(stack_vaddr, PAGE_SIZE, true) };
+                unsafe { write_cr3(kernel_root) };
+                if !ok {
+                    return Err(ERROR_BAD_ADDRESS);
+                }
+                Ok(stack_vaddr)
+            }).map_err(|e| match e {
+                ProcessError::NotFound => ERROR_BAD_FD,
+                _ => ERROR_INVALID_ARGUMENT,
+            })?
+        });
+        match result {
+            Ok(addr) => addr,
+            Err(e) => return e,
+        }
     };
 
     let result = with_frame_allocator(|alloc| -> Result<u64, u64> {
@@ -724,6 +748,63 @@ fn clone_user(frame: &mut SyscallFrame) -> u64 {
     });
     match result {
         Ok(v) => v,
+        Err(e) => e,
+    }
+}
+
+/// `SYS_JOIN`: wait for a thread in the same process to terminate and collect its exit code.
+///
+/// Arguments: RDI target TID, RSI user pointer to store exit code (u32*, optional, can be 0).
+/// Returns 0 on success with exit code written to *RSI (if non-zero), or negative errno.
+/// Errors: EINVAL (self-join, invalid TID), ECHILD (TID not found in current process),
+/// EDEADLK (double join detected).
+fn join_user(frame: &mut SyscallFrame) -> u64 {
+    let target_tid = frame.rdi as u32;
+    let status_ptr = frame.rsi;
+
+    if target_tid == 0 {
+        return ERROR_INVALID_ARGUMENT;
+    }
+
+    // Validate status pointer if provided (non-zero).
+    if status_ptr != 0 {
+        if !is_user_range(status_ptr, 4) {
+            return ERROR_BAD_ADDRESS;
+        }
+        if !unsafe { user_range_is_mapped(status_ptr, 4, true) } {
+            return ERROR_BAD_ADDRESS;
+        }
+    }
+
+    let result = (|| -> Result<u32, u64> {
+        let (pid, _pin) = pin_current_ring3_process().ok_or(ERROR_BAD_FD)?;
+        let handle = current_ring3_task_handle().ok_or(ERROR_BAD_FD)?;
+        let cpu_index = current_cpu_index();
+        if cpu_index >= MAX_CPUS {
+            return Err(ERROR_INVALID_ARGUMENT);
+        }
+        let target_tid_u32: u32 = match target_tid.try_into() {
+            Ok(t) => t,
+            Err(_) => return Err(ERROR_INVALID_ARGUMENT),
+        };
+        match crate::process::join_thread(cpu_index, pid, handle, target_tid_u32) {
+            Ok(exit_code) => Ok(exit_code),
+            Err(ProcessError::InvalidState) => Err(ERROR_INVALID_ARGUMENT),
+            Err(ProcessError::NotFound) => Err(ERROR_CHILD),
+            Err(ProcessError::AlreadyExited) => Err(ERROR_DEADLOCK),
+            Err(ProcessError::WrongCpu) => Err(ERROR_INVALID_ARGUMENT),
+            Err(_) => Err(ERROR_INVALID_ARGUMENT),
+        }
+    })();
+
+    match result {
+        Ok(exit_code) => {
+            if status_ptr != 0 {
+                let _guard = crate::uaccess::UserAccessGuard::new();
+                unsafe { core::ptr::write_volatile(status_ptr as *mut u32, exit_code) };
+            }
+            0
+        }
         Err(e) => e,
     }
 }
@@ -1073,6 +1154,7 @@ pub(crate) extern "C" fn systemes_syscall_dispatch(frame: *mut SyscallFrame) -> 
         SYS_FORK => fork_user(frame),
         SYS_WAITPID => waitpid_user(frame.rdi, frame.rsi, frame.rdx),
         SYS_CLONE => clone_user(frame),
+        SYS_JOIN => join_user(frame),
         SYS_CLOSE => {
             #[cfg(not(test))]
             unsafe { debug_write(b"SYSTEMES_TRACE: SYS_CLOSE enter\r\n"); }
