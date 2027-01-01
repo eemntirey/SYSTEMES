@@ -167,6 +167,87 @@ pub unsafe fn initialize_local_apic(
     Ok(())
 }
 
+const IOAPIC_REGSEL: u32 = 0x00;
+const IOAPIC_IOWIN: u32 = 0x10;
+const IOAPIC_VER: u32 = 0x01;
+
+unsafe fn ioapic_read(base: *mut u8, register: u32) -> u32 {
+    // SAFETY: base is a UC-mapped IOAPIC MMIO page owned by this kernel.
+    unsafe {
+        core::ptr::write_volatile(base.add(IOAPIC_REGSEL as usize) as *mut u32, register);
+        core::ptr::read_volatile(base.add(IOAPIC_IOWIN as usize) as *const u32)
+    }
+}
+
+unsafe fn ioapic_write(base: *mut u8, register: u32, value: u32) {
+    // SAFETY: base is a UC-mapped IOAPIC MMIO page owned by this kernel.
+    unsafe {
+        core::ptr::write_volatile(base.add(IOAPIC_REGSEL as usize) as *mut u32, register);
+        core::ptr::write_volatile(base.add(IOAPIC_IOWIN as usize) as *mut u32, value);
+    }
+}
+
+/// Program an IOAPIC redirection entry for one legacy IRQ and deliver it to
+/// the boot CPU. Honors MADT interrupt source overrides for GSI and polarity.
+pub unsafe fn route_legacy_irq(
+    madt: &MadtInfo,
+    allocator: &mut PhysicalFrameAllocator,
+    page_table_root: u64,
+    irq: u8,
+    vector: u8,
+) -> Result<(), ApicInitError> {
+    if !APIC_ACTIVE.load(Ordering::Acquire) {
+        return Err(ApicInitError::TimerUnavailable);
+    }
+    let mut gsi = irq as u32;
+    let mut active_low = false;
+    let mut level_triggered = false;
+    for index in 0..madt.override_count {
+        let entry = madt.overrides[index];
+        if entry.bus == 0 && entry.source == irq {
+            gsi = entry.gsi;
+            active_low = entry.flags & 0x02 != 0;
+            level_triggered = entry.flags & 0x08 != 0;
+            break;
+        }
+    }
+    let mut selected: Option<(u32, u32)> = None;
+    for index in 0..madt.io_apic_count {
+        let io = madt.io_apics[index];
+        if gsi >= io.gsi_base && gsi < io.gsi_base.saturating_add(24) {
+            selected = Some((io.address, gsi - io.gsi_base));
+            break;
+        }
+    }
+    let (ioapic_address, pin) = selected.ok_or(ApicInitError::InvalidPhysicalAddress)?;
+    let physical = (ioapic_address as u64) & !0xFFF;
+    if physical == 0 || physical >= IDENTITY_MAP_BYTES {
+        return Err(ApicInitError::InvalidPhysicalAddress);
+    }
+    // SAFETY: `physical` is the MADT-declared IOAPIC MMIO page.
+    let mapped = unsafe { crate::paging::map_mmio_uncached(allocator, page_table_root, physical, 4096) }
+        .map_err(|_| ApicInitError::MmioMappingFailed)?;
+    let base = mapped;
+    let max_redirection = unsafe { (ioapic_read(base, IOAPIC_VER) >> 16) & 0xFF } as u32;
+    if pin > max_redirection {
+        return Err(ApicInitError::InvalidPhysicalAddress);
+    }
+    let destination = BSP_APIC_ID.load(Ordering::Acquire) as u32;
+    let mut low = vector as u32;
+    if active_low {
+        low |= 1 << 13;
+    }
+    if level_triggered {
+        low |= 1 << 15;
+    }
+    // Unmasked (bit 16 clear), fixed delivery, physical destination mode.
+    unsafe {
+        ioapic_write(base, 0x10 + 2 * pin, low);
+        ioapic_write(base, 0x10 + 2 * pin + 1, (destination & 0xFF) << 24);
+    }
+    Ok(())
+}
+
 /// Calibrate the Local APIC countdown against PIT channel 2 and start a periodic timer.
 pub unsafe fn calibrate_and_initialize_local_timer(target_hz: u32) -> Result<TimerCalibration, ApicInitError> {
     if !APIC_ACTIVE.load(Ordering::Acquire) || target_hz == 0 {
@@ -444,6 +525,15 @@ pub extern "C" fn systemes_apic_timer_dispatch(vector: u64, saved_rsp: usize) ->
             }
             crate::scheduler::on_timer(saved_rsp)
         }
+        0x21 => {
+            crate::ps2_keyboard::handle_keyboard_irq();
+            let base = LOCAL_APIC_BASE.load(Ordering::Acquire) as *mut u8;
+            if !base.is_null() {
+                // SAFETY: The keyboard IRQ is delivered by the programmed IOAPIC.
+                unsafe { lapic_write(base, LAPIC_EOI, 0); }
+            }
+            saved_rsp
+        }
         0x41 => crate::scheduler::on_yield(saved_rsp),
         TLB_SHOOTDOWN_VECTOR_U64 => {
             // Reload CR3 locally before publishing the ACK. Re-reading CR3
@@ -457,6 +547,21 @@ pub extern "C" fn systemes_apic_timer_dispatch(vector: u64, saved_rsp: usize) ->
             let base = LOCAL_APIC_BASE.load(Ordering::Acquire) as *mut u8;
             if !base.is_null() {
                 // SAFETY: The LAPIC mapping is active while the vector is delivered.
+                unsafe { lapic_write(base, LAPIC_EOI, 0); }
+            }
+            saved_rsp
+        }
+            _ => saved_rsp,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn systemes_keyboard_irq_dispatch(vector: u64, saved_rsp: usize) -> usize {
+    match vector {
+        0x21 => {
+            crate::ps2_keyboard::handle_keyboard_irq();
+            let base = LOCAL_APIC_BASE.load(Ordering::Acquire) as *mut u8;
+            if !base.is_null() {
                 unsafe { lapic_write(base, LAPIC_EOI, 0); }
             }
             saved_rsp

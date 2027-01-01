@@ -31,7 +31,7 @@ const USER_CODE_DESCRIPTOR: u64 = 0x00AF_FA00_0000_FFFF;
 const EXCEPTION_VECTOR_COUNT: usize = 32;
 const INTERRUPT_STACK_SIZE: usize = 16 * 1024;
 const USER_EXIT_VECTOR: u64 = 0x80;
-const USER_FAULT_EXIT_STATUS: u64 = 0xF001_FA01_7FA0_1701;
+pub(crate) const USER_FAULT_EXIT_STATUS: u64 = 0xF001_FA01_7FA0_1701;
 
 /// Maximum number of CPUs supported (matches smp::MAX_CPUS_PER_APIC_ID).
 pub const MAX_CPUS: usize = 64;
@@ -108,6 +108,10 @@ pub struct Ring3CpuState {
     pub saved_kernel_rsp: u64,
     pub ring3_active: bool,
     pub exit_validated: bool,
+    /// User stack pointer restored by SYSRET. It is saved by SYSCALL entry and
+    /// must belong to the task: a task blocked inside a syscall and preempted
+    /// must resume with its own user RSP, not a sibling thread's.
+    pub user_rsp: u64,
     pub expected_user_rsp: u64,
     pub exit_status: u64,
     pub fault: Option<UserFaultInfo>,
@@ -125,6 +129,7 @@ impl Ring3CpuState {
             saved_kernel_rsp: 0,
             ring3_active: false,
             exit_validated: false,
+            user_rsp: 0,
             expected_user_rsp: 0,
             exit_status: 0,
             fault: None,
@@ -334,6 +339,7 @@ unsafe extern "C" {
     fn systemes_isr31();
     fn systemes_lapic_timer();
     fn systemes_scheduler_yield();
+    fn systemes_keyboard_irq();
     fn systemes_apic_spurious();
     fn systemes_user_exit();
     fn systemes_syscall_entry();
@@ -684,6 +690,12 @@ systemes_lapic_timer:
 systemes_scheduler_yield:
     push 0
     push 65
+    jmp systemes_irq_common
+
+.global systemes_keyboard_irq
+systemes_keyboard_irq:
+    push 0
+    push 33
     jmp systemes_irq_common
 
 .global systemes_tlb_shootdown
@@ -1123,6 +1135,13 @@ pub(crate) fn set_user_exit_status(status: u64) {
     unsafe { (*current_syscall_local()).exit_status.store(status, Ordering::Release) };
 }
 
+/// Set the user stack pointer that `SYSRET` restores on return to Ring 3.
+/// Used by `SYS_EXEC` to resume the new image on its own user stack.
+pub fn set_user_rsp(rsp: u64) {
+    // SAFETY: The current CPU exclusively owns its local syscall context.
+    unsafe { (*current_syscall_local()).user_rsp.store(rsp, Ordering::Release) };
+}
+
 pub(crate) fn user_exit_status() -> u64 {
     // SAFETY: The current CPU exclusively owns its local syscall context.
     unsafe { (*current_syscall_local()).exit_status.load(Ordering::Acquire) }
@@ -1210,6 +1229,9 @@ pub extern "C" fn systemes_task_exit_handler() -> usize {
                 {
                     // P0-D: only the final thread hands the process to the CPU-affine reaper.
                     let _ = crate::process::queue_process_for_reap(pid);
+                    // Wake any task waiting for this child via waitpid so it can
+                    // collect the exit status without blocking the kernel.
+                    crate::process::wake_waiters_for(pid);
                 }
             }
         }
@@ -1258,6 +1280,7 @@ unsafe fn snapshot_ring3_cpu_state(
             saved_kernel_rsp: (*local).saved_kernel_rsp.load(Ordering::Acquire),
             ring3_active: (*local).ring3_active.load(Ordering::Acquire),
             exit_validated: (*local).exit_validated.load(Ordering::Acquire),
+            user_rsp: (*local).user_rsp.load(Ordering::Acquire),
             expected_user_rsp: (*local).expected_user_rsp.load(Ordering::Acquire),
             exit_status: (*local).exit_status.load(Ordering::Acquire),
             fault: (vector != 0).then_some(UserFaultInfo {
@@ -1284,6 +1307,7 @@ unsafe fn write_ring3_cpu_state(
         (*local).saved_kernel_rsp.store(state.saved_kernel_rsp, Ordering::Release);
         (*local).ring3_active.store(state.ring3_active, Ordering::Release);
         (*local).exit_validated.store(state.exit_validated, Ordering::Release);
+        (*local).user_rsp.store(state.user_rsp, Ordering::Release);
         (*local).expected_user_rsp.store(state.expected_user_rsp, Ordering::Release);
         (*local).exit_status.store(state.exit_status, Ordering::Release);
         let fault = state.fault.unwrap_or(UserFaultInfo {
@@ -1486,6 +1510,7 @@ pub unsafe fn initialize_cpu(cpu_index: usize) {
 
     // Local APIC timer and spurious vectors are installed above the exception range.
     unsafe {
+        idt.add(0x21).write(IdtEntry::interrupt_gate(systemes_keyboard_irq as *const () as usize as u64, 0));
         idt.add(0x40).write(IdtEntry::interrupt_gate(systemes_lapic_timer as *const () as usize as u64, 0));
         idt.add(0x41).write(IdtEntry::interrupt_gate(systemes_scheduler_yield as *const () as usize as u64, 0));
         idt.add(crate::apic::TLB_SHOOTDOWN_VECTOR as usize)
@@ -1741,6 +1766,7 @@ mod tests {
             saved_kernel_rsp: 0x1234_5678,
             ring3_active: true,
             exit_validated: true,
+            user_rsp: 0x8000_00F0,
             expected_user_rsp: 0x9ABC_DEF0,
             exit_status: 42,
             fault: Some(UserFaultInfo {

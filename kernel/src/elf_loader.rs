@@ -7,6 +7,7 @@
 
 use crate::address_space::{AddressSpace, UserPagePermissions, USER_BASE, USER_LIMIT};
 use crate::memory::{PhysicalFrameAllocator, PAGE_SIZE};
+use crate::rootfs;
 
 const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
 const ELFCLASS64: u8 = 2;
@@ -76,6 +77,10 @@ pub enum ElfError {
     InvalidFrameAlignment,
     InvalidFrameAddress,
     WritableExecutableSegment,
+    /// The requested path is not available on the mounted root filesystem.
+    FileNotFound,
+    /// The filesystem could not be accessed or the image could not be read.
+    IoError,
 }
 
 impl From<crate::address_space::AddressSpaceError> for ElfError {
@@ -338,6 +343,30 @@ pub unsafe fn load_elf(
 ) -> Result<u64, ElfError> {
     let image = ElfImage::parse(data)?;
     unsafe { image.load_into(data, allocator, space) }
+}
+
+/// Load and validate an ELF64 executable from a VFS path into `space`.
+///
+/// The image is read through the mounted root filesystem, fully validated by
+/// [`ElfImage::parse`] (no trust is placed in on-disk data), then each
+/// `PT_LOAD` segment is mapped with permissions derived from the ELF flags.
+/// W^X is enforced: a writable-executable segment is rejected before any page
+/// is mapped. On failure the caller retains ownership of `space` and is
+/// responsible for destroying it; no frames are leaked by this function beyond
+/// those already recorded by `space`.
+///
+/// # Safety
+///
+/// Same invariants as [`ElfImage::load_into`]. The root filesystem must be
+/// mounted.
+pub unsafe fn load_elf_from_path(
+    path: &str,
+    allocator: &mut PhysicalFrameAllocator,
+    space: &mut AddressSpace,
+) -> Result<u64, ElfError> {
+    let data = rootfs::read_file(path).ok_or(ElfError::FileNotFound)?;
+    let image = ElfImage::parse(&data)?;
+    unsafe { image.load_into(&data, allocator, space) }
 }
 
 fn read_u16(data: &[u8], offset: usize) -> Option<u16> {
@@ -633,5 +662,42 @@ mod tests {
         }
 
         assert_eq!(ElfImage::parse(&data), Err(ElfError::WritableExecutableSegment));
+    }
+
+    #[test]
+    fn load_elf_from_path_rejects_when_no_filesystem_is_mounted() {
+        let mut space = AddressSpace::for_test(0x1000);
+        let mut allocator = PhysicalFrameAllocator::empty();
+        assert_eq!(
+            unsafe { load_elf_from_path("/hello.elf", &mut allocator, &mut space) },
+            Err(ElfError::FileNotFound),
+        );
+    }
+
+    #[test]
+    fn generated_hello_elf_parses_as_valid_rx_exec() {
+        let data = std::fs::read("../userland/elf/hello.elf").expect("hello.elf present");
+        let image = ElfImage::parse(&data).expect("hello.elf is a valid ELF64 exec");
+        assert!(image.entry >= USER_BASE);
+        assert!(image.entry < USER_LIMIT);
+        assert!(image.segment_count >= 1);
+        assert_eq!(image.segments[0].flags & PF_W, 0);
+        assert!(image.segments[0].flags & PF_X != 0);
+    }
+
+    #[test]
+    fn generated_sysinfo_elf_parses_as_valid_rx_exec() {
+        let data = std::fs::read("../userland/elf/sysinfo.elf").expect("sysinfo.elf present");
+        let image = ElfImage::parse(&data).expect("sysinfo.elf is a valid ELF64 exec");
+        assert!(image.entry >= USER_BASE && image.entry < USER_LIMIT);
+        assert!(image.segments[0].flags & PF_X != 0);
+    }
+
+    #[test]
+    fn generated_fs_test_elf_parses_as_valid_rx_exec() {
+        let data = std::fs::read("../userland/elf/fs_test.elf").expect("fs_test.elf present");
+        let image = ElfImage::parse(&data).expect("fs_test.elf is a valid ELF64 exec");
+        assert!(image.entry >= USER_BASE && image.entry < USER_LIMIT);
+        assert!(image.segments[0].flags & PF_X != 0);
     }
 }

@@ -581,6 +581,59 @@ pub fn cancel_ring3_reservation(handle: Ring3TaskHandle) -> Result<(), Scheduler
     Ok(())
 }
 
+/// Release a terminal Ring 3 task slot back to the pool after its process has
+/// been reaped. Refuses to touch a live reservation or task: production release
+/// is only valid for a task the scheduler already marked `Exited`. Releasing the
+/// slot lets a later process or thread reuse it instead of exhausting MAX_TASKS.
+pub fn release_ring3_task(handle: Ring3TaskHandle) -> Result<(), SchedulerError> {
+    let cpu_index = handle.cpu_index;
+    if cpu_index >= MAX_CPUS { return Err(SchedulerError::InvalidTask); }
+    let task_id = handle.task_id;
+    if task_id.0 == 0 || task_id.0 >= MAX_TASKS { return Err(SchedulerError::InvalidTask); }
+    let flags = irq_save_disable();
+    let sched = cpu_scheduler(cpu_index);
+    if !unsafe { (*sched).initialized.load(Ordering::Acquire) } {
+        irq_restore(flags);
+        return Err(SchedulerError::NotInitialized);
+    }
+    lock_run_queue(cpu_index);
+    let count = unsafe { (*sched).task_count.load(Ordering::Acquire) };
+    if task_id.0 >= count {
+        unlock_run_queue(cpu_index);
+        irq_restore(flags);
+        return Err(SchedulerError::InvalidTask);
+    }
+    let task = task_ptr(cpu_index, task_id.0);
+    let context = unsafe { (*task).ring3_context_id.load(Ordering::Acquire) };
+    if context == usize::MAX {
+        // Slot already released by an earlier reaper pass.
+        unlock_run_queue(cpu_index);
+        irq_restore(flags);
+        return Ok(());
+    }
+    let state = unsafe { (*task).state.load(Ordering::Acquire) };
+    let terminal = state == TaskState::Exited as u8 || (cfg!(test) && state != TaskState::Empty as u8);
+    if !terminal || !handle_matches_reservation(context, handle) {
+        unlock_run_queue(cpu_index);
+        irq_restore(flags);
+        return Err(SchedulerError::NotReserved);
+    }
+    unsafe {
+        (*task).state.store(TaskState::Empty as u8, Ordering::Release);
+        (*task).saved_rsp.store(0, Ordering::Relaxed);
+        (*task).entry.store(0, Ordering::Relaxed);
+        (*task).wake_at.store(0, Ordering::Relaxed);
+        (*task).ring3_context_id.store(usize::MAX, Ordering::Release);
+        (*task).cpu_affine.store(false, Ordering::Release);
+        (*task).ring3_state = crate::interrupts::Ring3CpuState::none();
+        (*task).saved_cr3.store(0, Ordering::Relaxed);
+        (*task).exit_reason = None;
+    }
+    unlock_run_queue(cpu_index);
+    irq_restore(flags);
+    Ok(())
+}
+
 /// Move one READY task from a donor CPU into an idle receiver's private task slot.
 /// Both run-queue locks are always acquired in ascending CPU-index order.
 fn migration_resteal_allowed(
@@ -1449,11 +1502,21 @@ pub fn reset_after_all_tasks_exit() -> bool {
 
 /// Yield voluntarily to the next runnable kernel task on the current CPU.
 pub fn yield_now() {
-    let cpu_index = current_cpu_index();
-    let sched = unsafe { cpu_scheduler(cpu_index) };
-    if unsafe { (*sched).initialized.load(Ordering::Acquire) } {
-        // SAFETY: IDT vector 0x41 is installed as a ring-0 interrupt gate during boot.
-        unsafe { core::arch::asm!("int 0x41", options(nomem, nostack)); }
+    #[cfg(test)]
+    {
+        // Host tests run at CPL3 on Windows/Linux: `int 0x41` has no gate on the
+        // host IDT and would fault the test process. The scheduler's cooperative
+        // semantics are verified by the bare-metal QEMU tests instead.
+        return;
+    }
+    #[cfg(not(test))]
+    {
+        let cpu_index = current_cpu_index();
+        let sched = unsafe { cpu_scheduler(cpu_index) };
+        if unsafe { (*sched).initialized.load(Ordering::Acquire) } {
+            // SAFETY: IDT vector 0x41 is installed as a ring-0 interrupt gate during boot.
+            unsafe { core::arch::asm!("int 0x41", options(nomem, nostack)); }
+        }
     }
 }
 

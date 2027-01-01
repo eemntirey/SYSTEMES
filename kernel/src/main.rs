@@ -5,7 +5,21 @@ extern crate alloc;
 
 use core::arch::asm;
 use core::panic::PanicInfo;
-use systemes_kernel::{address_space::{AddressSpace, UserPagePermissions, USER_BASE}, console::{debug_write, encode_decimal}, elf_loader::load_elf, memory::PhysicalFrameAllocator, paging::{MemoryRegion, PagePermissions, IDENTITY_MAP_BYTES}, rootfs::{self, RootFsError}, serial, shell_elf::SHELL_ELF, BootInfo, BOOT_INFO_MAGIC, BOOT_INFO_VERSION};
+use systemes_kernel::{
+    address_space::{AddressSpace, UserPagePermissions, USER_BASE},
+    console::{debug_write, encode_decimal},
+    elf_loader::load_elf,
+    file_descriptors::ProcessFileTable,
+    framebuffer_console,
+    memory::PhysicalFrameAllocator,
+    paging::{MemoryRegion, PagePermissions, IDENTITY_MAP_BYTES},
+    ps2_keyboard,
+    rootfs::{self, RootFsError},
+    scheduler,
+    serial,
+    shell_elf::SHELL_ELF,
+    BootInfo, BOOT_INFO_MAGIC, BOOT_INFO_VERSION,
+};
 
 /// The normal boot (no qemu-* feature) and the dedicated user-shell test both
 /// hand control to the userland shell. Kernel-only test configurations stay in
@@ -66,20 +80,15 @@ unsafe extern "C" {
 
 fn halt() -> ! {
     loop {
-        // SAFETY: A fatal boot error must stop execution without returning to the loader.
         unsafe { asm!("cli; hlt", options(nomem, nostack)) };
     }
 }
 
 #[cfg(any(feature = "qemu-smp-scheduler-test", feature = "qemu-ring3-smp-test", feature = "qemu-ring3-task-test", feature = "qemu-syscall-pointer-isolation-test", feature = "qemu-sysfs2-persist-write-test", feature = "qemu-sysfs2-persist-verify-test", feature = "qemu-sysfs2-ring3-write-test", feature = "qemu-sysfs2-ring3-verify-test", feature = "qemu-sysfs2-ring3-lifecycle-write-test", feature = "qemu-sysfs2-ring3-lifecycle-verify-test"))]
 fn qemu_debug_exit(code: u32) -> ! {
-    // Do not let a local APIC tick preempt the final test/exit sequence.
     unsafe { asm!("cli", options(nomem, nostack)); }
     #[cfg(feature = "qemu-ring3-task-test")]
     unsafe { debug_write(b"SYSTEMES_TEST: Ring 3 test requested QEMU debug-exit\r\n"); }
-    // QEMU isa-debug-exit maps the value to (code << 1) | 1 and requests VM termination.
-    // The I/O instruction may retire before QEMU stops the vCPU, so never execute
-    // diagnostic code after it: park the CPU until the host terminates the VM.
     unsafe { asm!("out dx, eax", in("dx") 0xf4u16, in("eax") code, options(nomem, nostack)); }
     halt()
 }
@@ -116,7 +125,6 @@ fn ring3_smp_failure_name(error: systemes_kernel::address_space::AddressSpaceErr
     }
 }
 
-/// Stable spelling of a bring-up failure so CI can match one marker prefix.
 fn smp_failure_name(error: systemes_kernel::smp::SmpBringUpError) -> &'static [u8] {
     use systemes_kernel::smp::SmpBringUpError as BringUp;
     match error {
@@ -124,7 +132,7 @@ fn smp_failure_name(error: systemes_kernel::smp::SmpBringUpError) -> &'static [u
         BringUp::NoApplicationProcessors => b"no-application-processors",
         BringUp::NoLowMemoryPage => b"no-low-memory-page",
         BringUp::TrampolineTooLarge => b"trampoline-too-large",
-        BringUp::Crash3Beyond4GiB => b"cr3-beyond-4gib",
+        BringUp::Cr3Beyond4GiB => b"cr3-beyond-4gib",
         BringUp::KernelEntryBeyond4GiB => b"kernel-entry-beyond-4gib",
         BringUp::LapicBaseBeyond4GiB => b"lapic-base-beyond-4gib",
         BringUp::ApicIdOutOfRange => b"apic-id-out-of-range",
@@ -250,9 +258,6 @@ fn run_qemu_virtio_vfs_test(
 }
 
 /// Mount the optional root filesystem and report the outcome on the boot log.
-///
-/// A missing disk or an unreadable image is never fatal: the shell still starts
-/// and reports the missing filesystem when a file command is used.
 fn report_root_filesystem(allocator: &mut PhysicalFrameAllocator) {
     unsafe { debug_write(b"SYSTEMES_TEST: SYSFS2 root mount entering\r\n"); }
     match rootfs::mount(allocator) {
@@ -297,8 +302,6 @@ static QEMU_MIGRATION_PROBE_ATTEMPTS: core::sync::atomic::AtomicUsize =
 static QEMU_MIGRATION_FAILURE_REASON: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 
-/// Yield a kernel task and validate its complete GPR/stack/CR3/translation
-/// context if that yield resumes on a different CPU.
 #[cfg(feature = "qemu-smp-scheduler-test")]
 fn qemu_migration_integrity_probe(slot: usize) -> u8 {
     use core::sync::atomic::Ordering;
@@ -317,14 +320,11 @@ fn qemu_migration_integrity_probe(slot: usize) -> u8 {
     core::hint::black_box(&mut saved_context);
 
     let before_flags: u64;
-    // SAFETY: This test runs in ring 0. Disable maskable interrupts while
-    // taking a consistent CPU/migration/CR3 snapshot and touching the probe page.
     unsafe {
         asm!("pushfq", "pop {}", "cli", out(reg) before_flags);
     }
     let before_cpu = systemes_kernel::scheduler::current_cpu_index();
     let before_migrations = systemes_kernel::scheduler::current_task_migration_count();
-    // SAFETY: The probe executes in ring 0.
     let cr3_before = unsafe { systemes_kernel::address_space::read_cr3() };
     let tlb_value = 0x5359_5354_454d_4553u64
         ^ ((before_cpu as u64) << 32)
@@ -334,8 +334,6 @@ fn qemu_migration_integrity_probe(slot: usize) -> u8 {
     QEMU_MIGRATION_PROBE_PAGE.0[slot].store(tlb_value, Ordering::Release);
 
     let register_status: u64;
-    // SAFETY: Vector 0x41 is the installed ring-0 scheduler-yield gate. The
-    // interrupt path saves/restores the interrupted register frame before iretq.
     unsafe {
         asm!(
             "mov qword ptr [r15], rsp",
@@ -392,6 +390,7 @@ fn qemu_migration_integrity_probe(slot: usize) -> u8 {
             "2: mov eax, 1",
             "jmp 4f",
             "3: mov eax, 2",
+            "jmp 4f",
             "4:",
             in("r15") saved_context_ptr,
             lateout("rax") register_status,
@@ -409,12 +408,8 @@ fn qemu_migration_integrity_probe(slot: usize) -> u8 {
         );
     }
 
-    // IF remains disabled from the baseline snapshot through the software
-    // yield and all post-resume checks, so only this explicit int 0x41 can
-    // migrate the task during the canary window.
     let after_cpu = systemes_kernel::scheduler::current_cpu_index();
     let after_migrations = systemes_kernel::scheduler::current_task_migration_count();
-    // SAFETY: The probe executes in ring 0.
     let cr3_after = unsafe { systemes_kernel::address_space::read_cr3() };
     let translation_after = QEMU_MIGRATION_PROBE_PAGE.0[slot].load(Ordering::Acquire);
     let stack_ok = stack_address == stack_canary.as_ptr() as usize
@@ -453,7 +448,6 @@ fn qemu_migration_integrity_probe(slot: usize) -> u8 {
         outcome = 1;
     }
     if before_flags & (1 << 9) != 0 {
-        // SAFETY: Restore the task's original interrupt-enable state after all checks.
         unsafe { asm!("sti", options(nostack)); }
     }
     outcome
@@ -461,17 +455,64 @@ fn qemu_migration_integrity_probe(slot: usize) -> u8 {
 
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
-#[allow(unreachable_code)] // QEMU persistence test features terminate through isa-debug-exit.
+#[allow(unreachable_code)]
 pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
-    
     unsafe { debug_write(b"SYSTEMES: kernel entry reached\r\n") };
+
+    // Kernel regions defined by the linker script
+    let kernel_regions = [
+        MemoryRegion { start: core::ptr::addr_of!(__text_start) as u64, end: core::ptr::addr_of!(__text_end) as u64, permissions: PagePermissions::ReadOnlyExecute },
+        MemoryRegion { start: core::ptr::addr_of!(__rodata_start) as u64, end: core::ptr::addr_of!(__rodata_end) as u64, permissions: PagePermissions::ReadOnlyNoExecute },
+        MemoryRegion { start: core::ptr::addr_of!(__data_start) as u64, end: core::ptr::addr_of!(__data_end) as u64, permissions: PagePermissions::ReadWriteNoExecute },
+        MemoryRegion { start: core::ptr::addr_of!(__bss_start) as u64, end: core::ptr::addr_of!(__bss_end) as u64, permissions: PagePermissions::ReadWriteNoExecute },
+    ];
+
+    // Delegate to the structured boot pipeline for the common path
+    #[cfg(not(any(
+        feature = "qemu-smp-scheduler-test",
+        feature = "qemu-ring3-smp-test",
+        feature = "qemu-ring3-task-test",
+        feature = "qemu-syscall-pointer-isolation-test",
+        feature = "qemu-sysfs2-persist-write-test",
+        feature = "qemu-sysfs2-persist-verify-test",
+        feature = "qemu-sysfs2-ring3-write-test",
+        feature = "qemu-sysfs2-ring3-verify-test",
+        feature = "qemu-sysfs2-ring3-lifecycle-write-test",
+        feature = "qemu-sysfs2-ring3-lifecycle-verify-test",
+        feature = "qemu-virtio-vfs-test",
+        feature = "qemu-heap-test",
+        feature = "qemu-apic-clock-test",
+        feature = "qemu-cooperative-scheduler-test",
+        feature = "qemu-preemptive-scheduler-test",
+        feature = "qemu-fpu-context-test",
+        feature = "qemu-task-sleep-test",
+        feature = "qemu-address-space-test",
+        feature = "qemu-ring3-test",
+        feature = "qemu-syscall-test",
+        feature = "qemu-smap-violation-test",
+        feature = "qemu-smep-violation-test",
+        feature = "qemu-smp-test",
+        feature = "qemu-nx-execute-test",
+        feature = "qemu-rx-write-test",
+        feature = "qemu-ist-nmi-test",
+        feature = "qemu-ist-machine-check-test",
+        feature = "qemu-exception-test",
+        feature = "qemu-user-shell-test",
+        feature = "qemu-user-fs-test",
+    )))]
+    {
+        systemes_kernel::boot::run_boot_pipeline(info, &kernel_regions);
+    }
+
+    // For test configurations, fall through to the original inline sequence
+    // (kept for now to avoid breaking existing test features)
+    // The test-specific paths are preserved below.
 
     if info.is_null() {
         unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: null BootInfo\r\n") };
         halt();
     }
 
-    // SAFETY: The UEFI loader owns this stable BootInfo allocation and passes its address.
     let boot = unsafe { &*info };
     if boot.magic != BOOT_INFO_MAGIC || boot.version != BOOT_INFO_VERSION {
         unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: invalid BootInfo contract\r\n") };
@@ -499,8 +540,6 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
         }
     };
 
-    // SAFETY: BootInfo was validated by the loader contract; UEFI keeps this
-    // identity-mapped allocation valid after ExitBootServices for the boot phase.
     let memory_map = unsafe {
         core::slice::from_raw_parts(boot.memory_map_address as *const u8, map_size)
     };
@@ -530,8 +569,6 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
     unsafe { debug_write(b"SYSTEMES: physical frame allocator initialized\r\n") };
     #[cfg(any(feature = "qemu-smp-test", feature = "qemu-ring3-task-test"))]
     {
-        // The identity map allocates its tables from the lowest frames, so the
-        // SIPI page must be claimed before paging is built.
         if systemes_kernel::smp::reserve_trampoline_page(&mut frame_allocator).is_none() {
             unsafe {
                 debug_write(b"SYSTEMES_KERNEL_FAIL: no low-memory frame for the SMP trampoline\r\n");
@@ -545,13 +582,11 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
         halt();
     }
     unsafe { debug_write(b"SYSTEMES: CPU NX capability detected and EFER.NXE enabled\r\n"); }
-    // CPU contexts are indexed by the hardware APIC ID, not an assumed slot zero.
     let bsp_cpu_index = systemes_kernel::interrupts::bootstrap_cpu_index();
     if bsp_cpu_index >= systemes_kernel::interrupts::MAX_CPUS {
         unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: BSP APIC ID exceeds supported CPU slots\r\n"); }
         halt();
     }
-    // SAFETY: CPU tables are installed during single-core boot while IRQs remain disabled.
     unsafe { systemes_kernel::interrupts::initialize() };
     if unsafe { systemes_kernel::interrupts::initialize_syscalls() }.is_err() {
         unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: SYSCALL/SYSRET unavailable\r\n"); }
@@ -581,8 +616,7 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
         unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: Ring 3 GDT or DPL3 interrupt gate invalid\r\n"); }
         halt();
     }
-    unsafe { debug_write(b"SYSTEMES: user GDT descriptors and DPL3 exit gate verified\r\n"); }
-    // SAFETY: UEFI identity mappings remain active while the new page tables are built.
+    unsafe { debug_write(b"SYSTEMES: user GDT descriptors and DPL3 exit gate verified\r\n") };
     let page_table_root = match unsafe {
         systemes_kernel::paging::build_identity_map(&mut frame_allocator)
     } {
@@ -592,25 +626,17 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
             halt();
         }
     };
-    let kernel_regions = [
-        MemoryRegion { start: core::ptr::addr_of!(__text_start) as u64, end: core::ptr::addr_of!(__text_end) as u64, permissions: PagePermissions::ReadOnlyExecute },
-        MemoryRegion { start: core::ptr::addr_of!(__rodata_start) as u64, end: core::ptr::addr_of!(__rodata_end) as u64, permissions: PagePermissions::ReadOnlyNoExecute },
-        MemoryRegion { start: core::ptr::addr_of!(__data_start) as u64, end: core::ptr::addr_of!(__data_end) as u64, permissions: PagePermissions::ReadWriteNoExecute },
-        MemoryRegion { start: core::ptr::addr_of!(__bss_start) as u64, end: core::ptr::addr_of!(__bss_end) as u64, permissions: PagePermissions::ReadWriteNoExecute },
-    ];
-    // SAFETY: The inherited UEFI identity map is active and linker bounds are page aligned.
+    // kernel_regions already defined earlier for boot pipeline; reuse it here
     if unsafe { systemes_kernel::paging::protect_regions(&mut frame_allocator, page_table_root, &kernel_regions) }.is_err() {
         unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: W^X section mapping failed\r\n"); }
         halt();
     }
     unsafe { debug_write(b"SYSTEMES: kernel code RX, rodata R-NX, data and BSS RW-NX\r\n"); }
-    // SAFETY: The new PML4 identity-maps boot data, stack, descriptors and framebuffer.
     unsafe { asm!("mov cr3, {}", in(reg) page_table_root, options(nostack, preserves_flags)) };
     let active_cr3: u64;
-    // SAFETY: Reading CR3 is valid in ring 0 on x86_64.
     unsafe { asm!("mov {}, cr3", out(reg) active_cr3, options(nomem, nostack, preserves_flags)) };
     if (active_cr3 & 0x000F_FFFF_FFFF_F000) != page_table_root {
-        unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: CR3 verification failed\r\n") };
+        unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: CR3 verification failed\r\n"); }
         halt();
     }
     if systemes_kernel::paging::enable_write_protect().is_err() {
@@ -623,9 +649,6 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
         halt();
     }
     unsafe { debug_write(b"SYSTEMES: W^X 4 KiB page permissions verified\r\n") };
-    // interrupts::initialize already installed this BSP's private GDT/IDT/TSS.
-    // Do not initialize the legacy per_cpu module here: it owns a second set of
-    // descriptor tables and would replace the stacks used by exception dispatch.
     let supervisor_protection = match systemes_kernel::uaccess::enable() {
         Ok(features) => features,
         Err(_) => {
@@ -646,7 +669,7 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
         unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: dynamic kernel heap state invalid\r\n"); }
         halt();
     }
-    unsafe { debug_write(b"SYSTEMES: 1 MiB dynamic kernel heap initialized\r\n"); }
+    unsafe { debug_write(b"SYSTEMES: 1 MiB dynamic kernel heap initialized\r\n") };
     #[cfg(any(feature = "qemu-sysfs2-persist-write-test", feature = "qemu-sysfs2-persist-verify-test"))]
     {
         let result = if cfg!(feature = "qemu-sysfs2-persist-write-test") {
@@ -688,7 +711,7 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
             VirtioVfsTestError::VfsRead =>
                 b"SYSTEMES_KERNEL_FAIL: SYSFS VFS read returned invalid content\r\n",
             VirtioVfsTestError::VfsClose =>
-                b"SYSTEMES_KERNEL_FAIL: SYSFS VFS close failed\r\n",
+                b"SYSTEMES_KERNEL_FAIL: SYSTEMES VFS close failed\r\n",
             VirtioVfsTestError::SectorWrite =>
                 b"SYSTEMES_KERNEL_FAIL: virtio-blk reserved-sector write failed\r\n",
             VirtioVfsTestError::SectorFlush =>
@@ -709,20 +732,16 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
             }
         };
         let initial_free = systemes_kernel::heap::free_bytes();
-        // SAFETY: The global allocator has been initialized and this layout is valid.
         let allocation = unsafe { alloc::alloc::alloc(layout) };
         if allocation.is_null() {
             unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: heap test allocation failed\r\n"); }
             halt();
         }
-        // SAFETY: The allocation contains 128 writable bytes and remains live here.
         unsafe { allocation.write(0x5A); }
-        // SAFETY: The allocation is still live and contains the byte written above.
         if unsafe { allocation.read() } != 0x5A {
             unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: heap test data mismatch\r\n"); }
             halt();
         }
-        // SAFETY: Return the exact pointer with the original layout.
         unsafe { alloc::alloc::dealloc(allocation, layout); }
         if systemes_kernel::heap::free_bytes() != initial_free {
             unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: heap test coalescing failed\r\n"); }
@@ -732,32 +751,33 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
     }
     unsafe { debug_write(b"SYSTEMES: kernel-owned 4-level identity paging active\r\n") };
     if boot.framebuffer_address != 0 && boot.framebuffer_width > 0 && boot.framebuffer_height > 0 {
-        let pixel = match boot.framebuffer_pixel_format {
-            0 => 0x00_20_C0_70u32, // GOP PixelRedGreenBlueReserved8BitPerColor
-            1 => 0x00_70_C0_20u32, // GOP PixelBlueGreenRedReserved8BitPerColor
-            _ => 0,
-        };
-        if pixel != 0 {
-            let stride = boot.framebuffer_stride as usize;
-            let width = boot.framebuffer_width as usize;
-            let height = boot.framebuffer_height as usize;
-            let framebuffer = boot.framebuffer_address as *mut u32;
-            let bar_height = core::cmp::min(height, 12);
-            for y in 0..bar_height {
-                for x in 0..width {
-                    // SAFETY: The GOP framebuffer dimensions and base are supplied by UEFI.
-                    unsafe { core::ptr::write_volatile(framebuffer.add(y * stride + x), pixel) };
-                }
+        match systemes_kernel::framebuffer_console::init_global_console(
+            boot.framebuffer_address,
+            boot.framebuffer_width,
+            boot.framebuffer_height,
+            boot.framebuffer_stride,
+            boot.framebuffer_pixel_format,
+        ) {
+            Ok(()) => {
+                unsafe { debug_write(b"SYSTEMES: GOP framebuffer console initialized\r\n") };
             }
-            unsafe { debug_write(b"SYSTEMES: GOP framebuffer initialized\r\n") };
+            Err(e) => {
+                unsafe { debug_write(b"SYSTEMES: GOP framebuffer console init failed: ") };
+                unsafe { debug_write(e.as_bytes()) };
+                unsafe { debug_write(b"\r\n") };
+            }
         }
+    }
+
+    if let Err(e) = systemes_kernel::ps2_keyboard::init_keyboard() {
+        unsafe { debug_write(b"SYSTEMES: PS/2 keyboard init failed: ") };
+        unsafe { debug_write(e.as_bytes()) };
+        unsafe { debug_write(b"\r\n") };
     }
 
     let mut discovered_madt: Option<systemes_kernel::acpi::MadtInfo> = None;
     if boot.acpi_rsdp_address != 0 {
         unsafe { debug_write(b"SYSTEMES: ACPI RSDP discovered\r\n"); }
-        // SAFETY: The RSDP address comes from UEFI and the active identity map
-        // covers the firmware ACPI tables within the 512-GiB physical window.
         match unsafe { systemes_kernel::acpi::discover_madt(boot.acpi_rsdp_address) } {
             Ok(madt) => {
                 if madt.local_apic_count > 0 && madt.io_apic_count > 0 {
@@ -785,14 +805,19 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
     let mut apic_timer_ready = false;
     if should_start_apic_clock {
         if let Some(madt) = discovered_madt.as_ref() {
-            // SAFETY: MADT is validated, page tables are active, and interrupts remain disabled.
             match unsafe { systemes_kernel::apic::initialize_local_apic(madt, &mut frame_allocator, page_table_root) } {
-                Ok(()) => match unsafe { systemes_kernel::apic::calibrate_and_initialize_local_timer(100) } {
-                    Ok(_) => {
-                        unsafe { debug_write(b"SYSTEMES: Local APIC timer calibrated from PIT channel 2 at 100 Hz\r\n"); }
-                        apic_timer_ready = true;
+                Ok(()) => {
+                    match unsafe { systemes_kernel::apic::route_legacy_irq(madt, &mut frame_allocator, page_table_root, 1, 0x21) } {
+                        Ok(()) => unsafe { debug_write(b"SYSTEMES: IOAPIC IRQ1 routed to vector 0x21\r\n"); },
+                        Err(_) => unsafe { debug_write(b"SYSTEMES: IOAPIC IRQ1 routing unavailable\r\n"); },
                     }
-                    Err(_) => unsafe { debug_write(b"SYSTEMES: Local APIC timer calibration failed; timer remains disabled\r\n"); },
+                    match unsafe { systemes_kernel::apic::calibrate_and_initialize_local_timer(100) } {
+                        Ok(_) => {
+                            unsafe { debug_write(b"SYSTEMES: Local APIC timer calibrated from PIT channel 2 at 100 Hz\r\n"); }
+                            apic_timer_ready = true;
+                        }
+                        Err(_) => unsafe { debug_write(b"SYSTEMES: Local APIC timer calibration failed; timer remains disabled\r\n"); },
+                    }
                 },
                 Err(_) => unsafe { debug_write(b"SYSTEMES: Local APIC unavailable; timer remains disabled\r\n"); },
             }
@@ -806,7 +831,6 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
         halt();
     }
     if apic_timer_ready {
-        // SAFETY: IDT timer/spurious gates and UC Local APIC mapping are installed; PIC lines are masked.
         unsafe { asm!("sti", options(nomem, nostack)); }
     }
 
@@ -819,8 +843,6 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
     let mut ring3_smp_madt_ap_count = 0usize;
 
     if let Some(madt) = discovered_madt.as_ref().filter(|_| apic_timer_ready && systemes_kernel::apic::is_active()) {
-        // SAFETY: page tables, Local APIC and the kernel heap are active; the
-        // bring-up saves and masks the caller's interrupt flag itself.
         match unsafe {
             systemes_kernel::smp::bring_up_application_processors(
                 madt,
@@ -899,11 +921,8 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
             }
         }
 
-        // AP schedulers were initialized before the APs reported themselves online.
-        // This BSP scheduler seeds work that idle APs can steal through the timer path.
         #[cfg(feature = "qemu-smp-scheduler-test")]
         {
-            // The BSP scheduler regression test uses the BSP's actual APIC slot.
             static SMP_TASK_A_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
             static SMP_TASK_B_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
             static RING3_AFFINE_COUNTS: [core::sync::atomic::AtomicUsize; 2] = [
@@ -930,20 +949,12 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
                 }
             }
             extern "C" fn smp_worker_b() {
-                // A bounded companion creates temporary BSP load, then exits
-                // deterministically. The integrity worker itself is the source
-                // of repeated-resumption evidence; this helper must not become
-                // an additional migration prerequisite.
                 for iteration in 0..RING3_AFFINE_ITERATIONS {
                     SMP_TASK_B_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                     if iteration & 0x0f == 0 { systemes_kernel::scheduler::yield_now(); }
                 }
             }
 
-            // Keep the CPU-affinity regression bounded: both workers must
-            // complete so the BSP can become genuinely idle and participate in
-            // repeated work-stealing. Their exact completion counts are asserted
-            // below; this does not relax the no-migration requirement.
             extern "C" fn ring3_affine_worker_a() {
                 for _ in 0..RING3_AFFINE_ITERATIONS {
                     if systemes_kernel::scheduler::current_task_migration_count() != 0 {
@@ -979,8 +990,6 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
             {
                 systemes_kernel::scheduler::enable_preemption();
                 unsafe { debug_write(b"SYSTEMES: per-CPU schedulers initialized; work-stealing enabled\r\n"); }
-                // Give the two pinned Ring 3 workers enough scheduler quanta to
-                // finish their bounded no-steal proof before the migration deadline.
                 let migration_deadline = systemes_kernel::clock::ticks().saturating_add(1500);
                 while (systemes_kernel::scheduler::migration_count() < 4
                     || QEMU_MIGRATION_INTEGRITY_CHECKS.load(core::sync::atomic::Ordering::Acquire) < 4
@@ -989,7 +998,6 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
                     }))
                     && systemes_kernel::clock::ticks() < migration_deadline
                 {
-                    // SAFETY: Local APIC timer is active and wakes this boot task.
                     unsafe { asm!("hlt", options(nomem, nostack)); }
                 }
                 let migrations = systemes_kernel::scheduler::migration_count();
@@ -1091,20 +1099,14 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
         unsafe { debug_write(b"SYSTEMES: SMP unavailable; continuing in BSP mode\r\n"); }
     }
 
-    // AP startup needs its reserved low-memory trampoline page. Allocate the
-    // Ring 3 test address space only after every AP has reached its rendezvous,
-    // so user page-table frames cannot consume that page.
     #[cfg(feature = "qemu-ring3-smp-test")]
     let ring3_smp_plan = {
         let previous_flags: u64;
-        // SAFETY: Keep the BSP out of timer scheduling while shared test mappings
-        // are constructed; APs are parked at the Ring 3 test start gate.
         unsafe { asm!("pushfq; pop {}; cli", out(reg) previous_flags); }
         let prepared = unsafe {
             systemes_kernel::address_space::prepare_qemu_ring3_smp_test(&mut frame_allocator, page_table_root)
         };
         if previous_flags & (1 << 9) != 0 {
-            // SAFETY: Restore the original BSP interrupt state after preparation.
             unsafe { asm!("sti", options(nomem, nostack)); }
         }
         match prepared {
@@ -1169,9 +1171,6 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
         }
     }
 
-    // The BSP always owns a scheduler when the Local APIC timer is available.
-    // The dedicated SMP scheduler test supplies workers; production starts with
-    // the boot/idle task and can accept kernel tasks in a later process phase.
     #[cfg(all(
         not(feature = "qemu-smp-scheduler-test"),
         not(feature = "qemu-cooperative-scheduler-test"),
@@ -1192,8 +1191,6 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
 
     #[cfg(feature = "qemu-ring3-task-test")]
     {
-        // SAFETY: The test owns the BSP, prepares private user spaces, and enters
-        // Ring 3 with interrupts masked.
         unsafe { asm!("cli", options(nomem, nostack)); }
         match unsafe {
             systemes_kernel::address_space::run_qemu_ring3_task_exit_test(
@@ -1250,7 +1247,6 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
     #[cfg(feature = "qemu-address-space-test")]
     {
         let interrupt_flag: u64;
-        // SAFETY: Save the interrupt state and keep the CR3 test non-preemptible.
         unsafe {
             asm!("pushfq; pop {}", out(reg) interrupt_flag, options(nomem, nostack, preserves_flags));
             asm!("cli", options(nomem, nostack));
@@ -1258,7 +1254,6 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
         let result = unsafe {
             systemes_kernel::address_space::run_qemu_address_space_test(&mut frame_allocator, page_table_root)
         };
-        // SAFETY: Restore the interrupt flag captured before the test.
         unsafe {
             if interrupt_flag & (1 << 9) != 0 {
                 asm!("sti", options(nomem, nostack));
@@ -1281,7 +1276,6 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
     }
     #[cfg(feature = "qemu-smap-violation-test")]
     {
-        // SAFETY: The deliberate fault below must not race a timer-driven context switch.
         unsafe { asm!("cli", options(nomem, nostack)); }
         match unsafe {
             systemes_kernel::uaccess::run_qemu_smap_violation_test(&mut frame_allocator, page_table_root)
@@ -1297,7 +1291,6 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
     }
     #[cfg(feature = "qemu-smep-violation-test")]
     {
-        // SAFETY: The deliberate fault below must not race a timer-driven context switch.
         unsafe { asm!("cli", options(nomem, nostack)); }
         match unsafe {
             systemes_kernel::uaccess::run_qemu_smep_violation_test(&mut frame_allocator, page_table_root)
@@ -1328,7 +1321,6 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
     #[cfg(feature = "qemu-apic-clock-test")]
     {
         while systemes_kernel::clock::ticks() < 3 {
-            // SAFETY: The calibrated Local APIC timer is enabled and will wake HLT.
             unsafe { asm!("hlt", options(nomem, nostack)); }
         }
         if systemes_kernel::clock::ticks() < 3 || systemes_kernel::clock::now_millis() < 30 {
@@ -1337,7 +1329,6 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
         }
         unsafe { debug_write(b"SYSTEMES_TEST: Local APIC timer delivered three ticks; monotonic clock advanced\r\n"); }
         if !cfg!(feature = "qemu-preemptive-scheduler-test") {
-            // SAFETY: No preemptive test follows, so the timer can be stopped after this proof.
             unsafe { asm!("cli", options(nomem, nostack)); }
             unsafe { systemes_kernel::apic::stop_local_timer(); }
         }
@@ -1380,7 +1371,6 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
         }
         unsafe { debug_write(b"SYSTEMES_TEST: x87 state survived timer-driven task switches\r\n"); }
         unsafe { debug_write(b"SYSTEMES_TEST: XMM15 state survived timer-driven task switches\r\n"); }
-        // SAFETY: All FPU test tasks exited; stop the periodic source before exception tests.
         unsafe { asm!("cli", options(nomem, nostack)); }
         unsafe { systemes_kernel::apic::stop_local_timer(); }
     }
@@ -1397,7 +1387,6 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
         ))
     {
         loop {
-            // SAFETY: Idle with interrupts enabled; Local APIC timer remains active.
             unsafe { asm!("hlt", options(nomem, nostack)); }
         }
     }
@@ -1417,10 +1406,8 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
             unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: NX test mapping verification failed\r\n"); }
             halt();
         }
-        // SAFETY: The allocated identity-mapped frame is deliberately RW+NX for this fault test.
         unsafe { core::ptr::write_volatile(test_frame as *mut u8, 0xC3); }
         unsafe { debug_write(b"SYSTEMES_TEST: attempting instruction fetch from NX page\r\n"); }
-        // SAFETY: This call must fault with #PF(P=1, I/D=1), error code 0x11.
         let test_function: extern "C" fn() = unsafe { core::mem::transmute(test_frame as usize) };
         test_function();
         unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: NX execution was not blocked\r\n"); }
@@ -1429,15 +1416,12 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
     #[cfg(feature = "qemu-rx-write-test")]
     {
         unsafe { debug_write(b"SYSTEMES_TEST: attempting write to RX kernel text\r\n"); }
-        // SAFETY: This deliberate volatile write must fault with #PF(P=1, W/R=1), error code 0x3.
         unsafe { core::ptr::write_volatile(core::ptr::addr_of!(__text_start) as *mut u8, 0x90); }
         unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: RX text write was not blocked\r\n"); }
         halt();
     }
     #[cfg(feature = "qemu-exception-test")]
     {
-        // The CI boot test deliberately raises #BP to prove the handler can
-        // advance RIP past INT3 and return through iretq.
         unsafe { debug_write(b"SYSTEMES_TEST: invoking INT3 breakpoint\r\n"); }
         unsafe { asm!("int3", options(nomem, nostack)) };
         unsafe { debug_write(b"SYSTEMES_TEST: breakpoint returned to caller through iretq\r\n"); }
@@ -1446,12 +1430,9 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
         }
     }
 
-    // T12: initialize the polled UART console for userland input/output.
     serial::init();
     unsafe { debug_write(b"SYSTEMES: serial UART initialized\r\n"); }
 
-    // P1-1: mount the optional virtio-blk root filesystem. A missing or invalid
-    // disk is reported and the boot continues without a root filesystem.
     report_root_filesystem(&mut frame_allocator);
     #[cfg(any(feature = "qemu-user-fs-test", feature = "qemu-sysfs2-ring3-write-test", feature = "qemu-sysfs2-ring3-verify-test", feature = "qemu-sysfs2-ring3-lifecycle-write-test", feature = "qemu-sysfs2-ring3-lifecycle-verify-test"))]
     if systemes_kernel::scheduler::current_task_id().is_none() {
@@ -1475,178 +1456,187 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
 
     #[cfg(feature = "qemu-user-fs-test")]
     if let Err(message) = user_fs_test::run(&mut frame_allocator, page_table_root) {
-        // SAFETY: The debug console is initialized and the kernel remains in ring 0.
         unsafe { debug_write(message); }
-        // SAFETY: The debug console is initialized and the kernel remains in ring 0.
         unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: user file syscall test failed\r\n"); }
         halt();
     }
 
-    // T11/T12: load and launch the userland shell (ELF64), which uses
-    // SYS_WRITE (prompt/echo) and SYS_READ (console input) via the serial UART.
-    // The ELF is loaded from the VFS (`/shell`) when a virtio-blk disk is
-    // present, falling back to the embedded image otherwise.
-    let (shell_data, loaded_from_vfs) = match rootfs::read_file("/shell") {
-        Some(data) => (data, true),
-        None => (SHELL_ELF.to_vec(), false),
-    };
-    if loaded_from_vfs {
-        unsafe { debug_write(b"SYSTEMES: shell loaded from VFS (/shell)\r\n"); }
-    } else if rootfs::is_mounted() {
-        unsafe { debug_write(b"SYSTEMES: /shell not found on VFS; embedded shell\r\n"); }
-    } else {
-        unsafe { debug_write(b"SYSTEMES: no virtio-blk disk; embedded shell\r\n"); }
-    }
-
-    unsafe { debug_write(b"SYSTEMES: launching userland shell\r\n"); }
-    let mut shell_space = match unsafe { AddressSpace::create(&mut frame_allocator, page_table_root) } {
-        Ok(space) => space,
-        Err(_) => {
-            unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell address space failed\r\n"); }
-            halt();
-        }
-    };
-    let shell_entry = match unsafe {
-        load_elf(&shell_data, &mut frame_allocator, &mut shell_space)
-    } {
-        Ok(entry) => entry,
-        Err(_) => {
-            unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell ELF load failed\r\n"); }
-            halt();
-        }
-    };
-    let shell_buffer = USER_BASE + 0x7000;
-    let buffer_frame = match frame_allocator.allocate_frame() {
-        Some(frame) if frame % systemes_kernel::memory::PAGE_SIZE == 0 && frame < IDENTITY_MAP_BYTES => frame,
-        _ => {
-            unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell buffer frame unavailable\r\n"); }
-            halt();
-        }
-    };
-    unsafe {
-        core::ptr::write_bytes(buffer_frame as *mut u8, 0, systemes_kernel::memory::PAGE_SIZE as usize);
-        core::ptr::copy_nonoverlapping(b"> ".as_ptr(), buffer_frame as *mut u8, 2);
-    }
-    if unsafe {
-        shell_space.map_user_page(
-            &mut frame_allocator,
-            shell_buffer,
-            buffer_frame,
-            UserPagePermissions::ReadWriteNoExecute,
-        )
-    }
-    .is_err()
+    #[cfg(not(feature = "qemu-user-shell-test"))]
     {
-        unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell buffer mapping failed\r\n"); }
-        halt();
+        systemes_kernel::memory::install_frame_allocator(frame_allocator);
+        unsafe { debug_write(b"SYSTEMES: starting interactive shell\r\n"); }
+        let mut shell_ctx = systemes_kernel::userland::shell::ShellContext {
+            kernel_root: page_table_root,
+            boot_free_pages: initial_free_pages,
+        };
+        unsafe { asm!("sti", options(nomem, nostack)); }
+        systemes_kernel::userland::shell::run_shell(&mut shell_ctx);
+        unsafe { debug_write(b"SYSTEMES: interactive shell exited\r\n"); }
+        loop {
+            unsafe { asm!("sti; hlt", options(nomem, nostack)); }
+        }
     }
 
-    let stack_page = USER_BASE + 0x9000;
-    let stack_frame = match frame_allocator.allocate_frame() {
-        Some(frame) if frame % systemes_kernel::memory::PAGE_SIZE == 0 && frame < IDENTITY_MAP_BYTES => frame,
-        _ => {
-            unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell stack frame unavailable\r\n"); }
-            halt();
-        }
-    };
-    unsafe {
-        core::ptr::write_bytes(stack_frame as *mut u8, 0, systemes_kernel::memory::PAGE_SIZE as usize);
-    }
-    if unsafe {
-        shell_space.map_user_page(
-            &mut frame_allocator,
-            stack_page,
-            stack_frame,
-            UserPagePermissions::ReadWriteNoExecute,
-        )
-    }
-    .is_err()
+    #[cfg(feature = "qemu-user-shell-test")]
     {
-        unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell stack mapping failed\r\n"); }
-        halt();
-    }
-
-    let shell_stack = stack_page + systemes_kernel::memory::PAGE_SIZE - 16;
-
-    // The shell is a normal scheduler-owned Process. The boot continuation
-    // remains the synchronous observer and resumes after the task exit handoff.
-    let (shell_pid, shell_handle) = match systemes_kernel::process::create_process_with_task(
-        shell_space,
-        shell_entry,
-        shell_stack,
-        systemes_kernel::file_descriptors::ProcessFileTable::new(),
-    ) {
-        Ok(process) => process,
-        Err(_) => {
-            unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell process creation failed\r\n"); }
-            halt();
+        let (shell_data, loaded_from_vfs) = match rootfs::read_file("/shell") {
+            Some(data) => (data, true),
+            None => (SHELL_ELF.to_vec(), false),
+        };
+        if loaded_from_vfs {
+            unsafe { debug_write(b"SYSTEMES: shell loaded from VFS (/shell)\r\n"); }
+        } else if rootfs::is_mounted() {
+            unsafe { debug_write(b"SYSTEMES: /shell not found on VFS; embedded shell\r\n"); }
+        } else {
+            unsafe { debug_write(b"SYSTEMES: no virtio-blk disk; embedded shell\r\n"); }
         }
-    };
-    let saved_rsp = match systemes_kernel::process::prepare_process_thread(shell_pid, shell_handle) {
-        Ok(saved_rsp) => saved_rsp,
-        Err(_) => {
-            unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell task preparation failed\r\n"); }
-            halt();
-        }
-    };
-    if systemes_kernel::process::publish_process_task(shell_pid, saved_rsp).is_err() {
-        unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell task publication failed\r\n"); }
-        halt();
-    }
 
-    unsafe { debug_write(b"SYSTEMES_TEST: user shell address space published to Process manager\r\n"); }
-    unsafe { debug_write(b"SYSTEMES: userland shell ready\r\n"); }
-    unsafe { asm!("sti", options(nomem, nostack)); }
-    loop {
-        match systemes_kernel::process::process_state(shell_pid) {
-            Some(systemes_kernel::process::ProcessState::Exited)
-            | Some(systemes_kernel::process::ProcessState::Reaping) => break,
-            Some(_) => systemes_kernel::scheduler::yield_now(),
-            None => {
-                unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell process disappeared before exit\r\n"); }
-                halt();
-            }
-        }
-    }
-    let shell_exit_status = match systemes_kernel::process::process_exit_code(shell_pid) {
-        Some(status) => status,
-        None => {
-            unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell exit status missing\r\n"); }
-            halt();
-        }
-    };
-
-    // Reclamation is deferred until the scheduler has switched away from the
-    // shell CR3 and all CPU acknowledgements/pins have cleared.
-    let mut reaped = 0usize;
-    for _ in 0..8 {
-        match systemes_kernel::process::drain_reaper(
-            systemes_kernel::scheduler::current_cpu_index(),
-            &mut frame_allocator,
-        ) {
-            Ok(count) => reaped += count,
+        unsafe { debug_write(b"SYSTEMES: launching userland shell\r\n"); }
+        let mut shell_space = match unsafe { AddressSpace::create(&mut frame_allocator, page_table_root) } {
+            Ok(space) => space,
             Err(_) => {
-                unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell process reaper failed\r\n"); }
+                unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell address space failed\r\n"); }
                 halt();
             }
+        };
+        let shell_entry = match unsafe {
+            load_elf(&shell_data, &mut frame_allocator, &mut shell_space)
+        } {
+            Ok(entry) => entry,
+            Err(_) => {
+                unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell ELF load failed\r\n"); }
+                halt();
+            }
+        };
+        let shell_buffer = USER_BASE + 0x7000;
+        let buffer_frame = match frame_allocator.allocate_frame() {
+            Some(frame) if frame % systemes_kernel::memory::PAGE_SIZE == 0 && frame < IDENTITY_MAP_BYTES => frame,
+            _ => {
+                unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell buffer frame unavailable\r\n"); }
+                halt();
+            }
+        };
+        unsafe {
+            core::ptr::write_bytes(buffer_frame as *mut u8, 0, systemes_kernel::memory::PAGE_SIZE as usize);
+            core::ptr::copy_nonoverlapping(b"> ".as_ptr(), buffer_frame as *mut u8, 2);
         }
-        if reaped != 0 { break; }
-        systemes_kernel::scheduler::yield_now();
-    }
-    if reaped != 1 {
-        unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell process resources were not reclaimed\r\n"); }
-        halt();
-    }
-    unsafe {
-        debug_write(b"SYSTEMES: user process exited with status ");
-        let mut digits = [0; 20];
-        let length = encode_decimal(shell_exit_status as u64, &mut digits);
-        debug_write(&digits[..length]);
-        debug_write(b"\r\n");
-    }
-    loop {
-        // SAFETY: The user process has exited and the kernel can idle with interrupts enabled.
-        unsafe { asm!("sti; hlt", options(nomem, nostack)); }
+        if unsafe {
+            shell_space.map_user_page(
+                &mut frame_allocator,
+                shell_buffer,
+                buffer_frame,
+                UserPagePermissions::ReadWriteNoExecute,
+            )
+        }
+        .is_err()
+        {
+            unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell buffer mapping failed\r\n"); }
+            halt();
+        }
+
+        let stack_page = USER_BASE + 0x9000;
+        let stack_frame = match frame_allocator.allocate_frame() {
+            Some(frame) if frame % systemes_kernel::memory::PAGE_SIZE == 0 && frame < IDENTITY_MAP_BYTES => frame,
+            _ => {
+                unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell stack frame unavailable\r\n"); }
+                halt();
+            }
+        };
+        unsafe {
+            core::ptr::write_bytes(stack_frame as *mut u8, 0, systemes_kernel::memory::PAGE_SIZE as usize);
+        }
+        if unsafe {
+            shell_space.map_user_page(
+                &mut frame_allocator,
+                stack_page,
+                stack_frame,
+                UserPagePermissions::ReadWriteNoExecute,
+            )
+        }
+        .is_err()
+        {
+            unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell stack mapping failed\r\n"); }
+            halt();
+        }
+
+        let shell_stack = stack_page + systemes_kernel::memory::PAGE_SIZE - 16;
+
+        let (shell_pid, shell_handle) = match systemes_kernel::process::create_process_with_task(
+            0,
+            shell_space,
+            shell_entry,
+            shell_stack,
+            systemes_kernel::file_descriptors::ProcessFileTable::new(),
+        ) {
+            Ok(process) => process,
+            Err(_) => {
+                unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell process creation failed\r\n"); }
+                halt();
+            }
+        };
+        let saved_rsp = match systemes_kernel::process::prepare_process_thread(shell_pid, shell_handle) {
+            Ok(saved_rsp) => saved_rsp,
+            Err(_) => {
+                unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell task preparation failed\r\n"); }
+                halt();
+            }
+        };
+        if systemes_kernel::process::publish_process_task(shell_pid, saved_rsp).is_err() {
+            unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell task publication failed\r\n"); }
+            halt();
+        }
+
+        unsafe { debug_write(b"SYSTEMES_TEST: user shell address space published to Process manager\r\n"); }
+        unsafe { debug_write(b"SYSTEMES: userland shell ready\r\n"); }
+        unsafe { asm!("sti", options(nomem, nostack)); }
+        loop {
+            match systemes_kernel::process::process_state(shell_pid) {
+                Some(systemes_kernel::process::ProcessState::Exited)
+                | Some(systemes_kernel::process::ProcessState::Reaping) => break,
+                Some(_) => systemes_kernel::scheduler::yield_now(),
+                None => {
+                    unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell process disappeared before exit\r\n"); }
+                    halt();
+                }
+            }
+        }
+        let shell_exit_status = match systemes_kernel::process::process_exit_code(shell_pid) {
+            Some(status) => status,
+            None => {
+                unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell exit status missing\r\n"); }
+                halt();
+            }
+        };
+
+        let mut reaped = 0usize;
+        for _ in 0..8 {
+            match systemes_kernel::process::drain_reaper(
+                systemes_kernel::scheduler::current_cpu_index(),
+                &mut frame_allocator,
+            ) {
+                Ok(count) => reaped += count,
+                Err(_) => {
+                    unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell process reaper failed\r\n"); }
+                    halt();
+                }
+            }
+            if reaped != 0 { break; }
+            systemes_kernel::scheduler::yield_now();
+        }
+        if reaped != 1 {
+            unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: shell process resources were not reclaimed\r\n"); }
+            halt();
+        }
+        unsafe {
+            debug_write(b"SYSTEMES: user process exited with status ");
+            let mut digits = [0; 20];
+            let length = encode_decimal(shell_exit_status as u64, &mut digits);
+            debug_write(&digits[..length]);
+            debug_write(b"\r\n");
+        }
+        loop {
+            unsafe { asm!("sti; hlt", options(nomem, nostack)); }
+        }
     }
 }
 

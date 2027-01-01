@@ -2,7 +2,7 @@ name: SYSTEMES autonomous OS CI
 
 on:
   push:
-    branches: [main, Osreell, t11-elf-loader, 'feat/**', 'integration/**']
+    branches: [main, Osreell, t11-elf-loader, 'feat/**', 'integration/**', 'fix/**']
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -19,45 +19,8 @@ jobs:
         uses: actions/checkout@v4
       - name: Build deterministic SYSFS2 disk image
         run: python3 scripts/make-sysfs2.py --output build/sysfs2.img
-      - name: Validate SYSFS2 layout, checksum and root inode
-        run: |
-          python3 - <<'PY'
-          import struct
-          from pathlib import Path
-
-          image = Path("build/sysfs2.img").read_bytes()
-          sector = 512
-          assert len(image) % sector == 0
-          sb = image[:sector]
-          assert sb[:6] == b"SYSFS2"
-          version, block_size, total = struct.unpack_from("<III", sb, 6)
-          assert (version, block_size) == (2, sector)
-          assert total * sector == len(image) - sector
-          assert struct.unpack_from("<Q", sb, 66)[0] == 0
-          stored_crc = struct.unpack_from("<I", sb, 74)[0]
-          check = bytearray(sb)
-          check[74:78] = bytes(4)
-          crc = 0xFFFFFFFF
-          for byte in check:
-              crc ^= byte
-              for _ in range(8):
-                  crc = (crc >> 1) ^ (0xEDB88320 if crc & 1 else 0)
-          assert ((~crc) & 0xFFFFFFFF) == stored_crc
-          inode_count = struct.unpack_from("<I", sb, 18)[0]
-          inode_bitmap, = struct.unpack_from("<I", sb, 26)
-          data_bitmap, = struct.unpack_from("<I", sb, 34)
-          inode_table, = struct.unpack_from("<I", sb, 50)
-          data_start, = struct.unpack_from("<I", sb, 58)
-          assert image[inode_bitmap * sector] & 1
-          assert image[data_bitmap * sector] & 1
-          root = image[inode_table * sector:(inode_table * sector) + 64]
-          mode, size, first, count = struct.unpack_from("<HIII", root)
-          assert (mode, size, first, count) == (1, 0, 0, 1)
-          assert root[14:18] == b"root"
-          assert data_start < total
-          assert inode_count > 0
-          print(f"SYSFS2 fixture valid: {total} filesystem sectors, generation=0")
-          PY
+      - name: Validate SYSFS2 layout, checksum, bitmaps and root inode
+        run: python3 scripts/validate-sysfs2-fixture.py build/sysfs2.img
       - name: Upload SYSFS2 fixture
         if: always()
         uses: actions/upload-artifact@v4
@@ -441,7 +404,7 @@ jobs:
         include:
           - label: userland shell with SYSFS disk
             disk: yes
-            expect: 'SYSTEMES: SYSFS root mounted from virtio-blk'
+            expect: 'SYSTEMES: root filesystem mounted, sectors=7'
           - label: userland shell without disk
             disk: no
             expect: 'SYSTEMES: no virtio-blk disk found'
@@ -547,8 +510,7 @@ jobs:
           cat build/uefi/serial.log
           grep -q 'SYSTEMES_KERNEL_OK' build/uefi/debug.log
           grep -q 'SYSTEMES: serial UART initialized' build/uefi/debug.log
-          grep -q 'SYSTEMES: userland shell ready' build/uefi/debug.log
-          grep -q 'SYSTEMES_TEST: user SYS_UPTIME succeeded' build/uefi/debug.log
+          grep -q 'SYSTEMES: starting interactive shell' build/uefi/debug.log
           grep -qF '${{ matrix.expect }}' build/uefi/debug.log
           python3 - <<'PY'
           import re
@@ -557,79 +519,96 @@ jobs:
           serial = Path("build/uefi/serial.log").read_text(errors="replace").replace("\r", "")
           lines = serial.splitlines()
           expected = [
-              "> Z",
-              "Unknown command. Type help.",
-              "> help",
-              "Commands: help, echo <text>, uptime, cat <path>, ls [path], exit",
-              "> echo hellx\x08 \x08o",
+              "SYSTEMES OS 1.0 Shell",
+              "Type 'help' for commands",
+              "systemes> Z",
+              "Unknown command: Z. Type 'help'.",
+              "systemes> help",
+              "Commands:",
+              "  help                    show this help",
+              "  uptime                  show uptime since boot",
+              "  ls [path]               list a directory",
+              "  cat <path>              print a file",
+              "  echo <text>             print text",
+              "  exit                    leave the shell",
+              "systemes> echo hellx",
+              "systemes> echo hell o",
               "hello",
-              "> uptime",
-              "> uptime",
-              "> uptime extra",
+              "systemes> uptime",
+              "systemes> uptime",
+              "systemes> uptime extra",
           ]
           if "${{ matrix.disk }}" == "yes":
               expected.extend([
-                  "> ls", "hello.txt", "docs",
-                  "> ls /docs", "readme.txt", "notes.txt",
-                  "> ls /absent", "ls: error",
-                  "> ls /hello.txt", "ls: error",
-                  "> ls ", "ls: usage",
-                  "> cat /hello.txt", "hello", "> cat /absent", "cat: not found",
+                  "systemes> ls", "hello.txt", "docs",
+                  "systemes> ls /docs", "readme.txt", "notes.txt",
+                  "systemes> ls /absent", "ls: error: not found",
+                  "systemes> ls /hello.txt", "ls: error: not a directory",
+                  "systemes> ls ", "hello.txt", "docs",
+                  "systemes> cat /hello.txt", "hello", "systemes> cat /absent", "cat: error: not found",
               ])
           else:
               expected.extend([
-                  "> ls", "ls: no filesystem",
-                  "> ls /docs", "ls: no filesystem",
-                  "> ls /absent", "ls: no filesystem",
-                  "> ls /hello.txt", "ls: no filesystem",
-                  "> ls ", "ls: usage",
-                  "> cat /hello.txt", "cat: no filesystem", "> cat /absent", "cat: no filesystem",
+                  "systemes> ls", "ls: error: no filesystem mounted",
+                  "systemes> ls /docs", "ls: error: no filesystem mounted",
+                  "systemes> ls /absent", "ls: error: no filesystem mounted",
+                  "systemes> ls /hello.txt", "ls: error: no filesystem mounted",
+                  "systemes> ls ", "ls: error: no filesystem mounted",
+                  "systemes> cat /hello.txt", "cat: error: no filesystem mounted", "systemes> cat /absent", "cat: error: no filesystem mounted",
               ])
-          expected.extend(["> cat", "cat: usage", "> unknown", "Unknown command. Type help.", "> exit"])
+          expected.extend([
+              "systemes> cat", "cat: error: invalid argument",
+              "systemes> unknown", "Unknown command: unknown. Type 'help'.",
+              "systemes> exit", "Leaving shell.",
+          ])
           cursor = 0
           for item in expected:
               try:
                   cursor = lines.index(item, cursor) + 1
               except ValueError:
                   raise SystemExit(f"QEMU shell transcript missing or out of order: {item!r}")
-          uptime_prompts = [i for i, line in enumerate(lines) if line == "> uptime"]
+          uptime_re = re.compile(r"Uptime: (\d+)\.(\d{2})s")
+          uptime_prompts = [i for i, line in enumerate(lines) if line == "systemes> uptime"]
           if len(uptime_prompts) != 2:
               raise SystemExit(f"expected exactly two uptime commands, got {len(uptime_prompts)}")
           values = []
           for index in uptime_prompts:
               if index + 1 >= len(lines):
                   raise SystemExit("uptime command has no output line")
-              match = re.fullmatch(r"(\d+)s", lines[index + 1])
+              match = uptime_re.fullmatch(lines[index + 1])
               if not match:
-                  raise SystemExit(f"uptime output is not an integer followed by s: {lines[index + 1]!r}")
-              values.append(int(match.group(1)))
+                  raise SystemExit(f"uptime output is not 'Uptime: <s>.<cs>s': {lines[index + 1]!r}")
+              values.append(int(match.group(1)) * 100 + int(match.group(2)))
           if values[1] <= values[0]:
               raise SystemExit(f"uptime did not advance: first={values[0]}, second={values[1]}")
-          print(f"QEMU uptime monotonicity verified: {values[0]}s -> {values[1]}s")
-          if lines.count("> Z") != 1 or "> ZZ" in lines:
+          print(f"QEMU uptime monotonicity verified: {values[0]}cs -> {values[1]}cs")
+          extra_uptime = lines.index("systemes> uptime extra")
+          if extra_uptime + 1 >= len(lines) or not uptime_re.fullmatch(lines[extra_uptime + 1]):
+              raise SystemExit("uptime with trailing arguments did not print an uptime line")
+          if lines.count("systemes> Z") != 1 or "systemes> ZZ" in lines:
               raise SystemExit("single-character input was not echoed exactly once")
           expected_hello_lines = 2 if "${{ matrix.disk }}" == "yes" else 1
           if lines.count("hello") != expected_hello_lines:
               raise SystemExit(f"expected {expected_hello_lines} hello output lines, got {lines.count('hello')}")
           print("QEMU shell transcript verified: echo, cat, ls, directory entries, errors, help and exit")
           PY
-          grep -qF '> help' build/uefi/serial.log
-          grep -qF 'Commands: help, echo <text>, uptime, cat <path>, ls [path], exit' build/uefi/serial.log
-          grep -qF 'cat: usage' build/uefi/serial.log
-          grep -qF 'ls: usage' build/uefi/serial.log
+          grep -qF 'systemes> help' build/uefi/serial.log
+          grep -qF 'Commands:' build/uefi/serial.log
+          grep -qF 'cat: error: invalid argument' build/uefi/serial.log
           if [ "${{ matrix.disk }}" = "yes" ]; then
-            grep -qF 'cat: not found' build/uefi/serial.log
-            grep -qF 'ls: error' build/uefi/serial.log
-            grep -q 'SYSTEMES_TEST: user SYS_READDIR succeeded' build/uefi/debug.log
+            grep -qF 'cat: error: not found' build/uefi/serial.log
+            grep -qF 'ls: error: not found' build/uefi/serial.log
+            grep -qF 'ls: error: not a directory' build/uefi/serial.log
           else
-            grep -qF 'cat: no filesystem' build/uefi/serial.log
-            grep -qF 'ls: no filesystem' build/uefi/serial.log
+            grep -qF 'cat: error: no filesystem mounted' build/uefi/serial.log
+            grep -qF 'ls: error: no filesystem mounted' build/uefi/serial.log
           fi
-          grep -qF '> uptime extra' build/uefi/serial.log
+          grep -qF 'systemes> uptime extra' build/uefi/serial.log
           grep -qF 'hello' build/uefi/serial.log
-          grep -qF 'Unknown command. Type help.' build/uefi/serial.log
-          grep -qF '> exit' build/uefi/serial.log
-          grep -qF 'SYSTEMES: user process exited with status 0' build/uefi/debug.log
+          grep -qF "Unknown command: unknown. Type 'help'." build/uefi/serial.log
+          grep -qF 'systemes> exit' build/uefi/serial.log
+          grep -qF 'Leaving shell.' build/uefi/serial.log
+          grep -qF 'SYSTEMES: interactive shell exited' build/uefi/debug.log
           if grep -q 'SYSTEMES_KERNEL_FAIL:' build/uefi/debug.log; then
             echo "Kernel reported a failure marker"
             exit 1

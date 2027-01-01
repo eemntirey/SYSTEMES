@@ -1,0 +1,44 @@
+[package]
+name = "systemes-userland"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "systemes_userland"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hello"
+path = "src/bin/hello.rs"
+
+[[bin]]
+name = "sysinfo"
+path = "src/bin/sysinfo.rs"
+
+[[bin]]
+name = "fs_test"
+path = "src/bin/fs_test.rs"
+
+[[bin]]
+name = "proc_test"
+path = "src/bin/proc_test.rs"
+
+[[bin]]
+name = "fork_test"
+path = "src/bin/fork_test.rs"
+
+[[bin]]
+name = "thread_test"
+path = "src/bin/thread_test.rs"
+
+[[bin]]
+name = "thread_join_test"
+path = "src/bin/thread_join_test.rs"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = false
+codegen-units = 1
+strip = "symbols"

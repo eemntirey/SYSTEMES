@@ -11,10 +11,12 @@ kernel/target/
 *.img
 *.tgz
 **/bin/
+!userland/src/bin/
 **/obj/
 
 # Cache and temp
 .cache/
+__pycache__/
 *.log
 npm-debug.log*
 yarn-debug.log*

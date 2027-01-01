@@ -30,7 +30,7 @@ objcopy -O binary "$KERNEL_ELF" "$OUT/KERNEL.BIN"
 test -s "$OUT/KERNEL.BIN"
 kernel_end=$(nm -n "$KERNEL_ELF" | awk '$3 == "__kernel_image_end" { print "0x" $1 }')
 test -n "$kernel_end"
-kernel_image_bytes=$((kernel_end - 0x00200000))
+kernel_image_bytes=$((kernel_end - 0x02000000))
 test "$kernel_image_bytes" -ge "$(stat -c %s "$OUT/KERNEL.BIN")"
 
 gcc -g -O0 -DKERNEL_IMAGE_BYTES=$kernel_image_bytes \

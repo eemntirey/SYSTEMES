@@ -8,6 +8,30 @@ pub const UEFI_MEMORY_DESCRIPTOR_MIN_SIZE: usize = 40;
 pub const UEFI_MEMORY_CONVENTIONAL: u32 = 7;
 pub const MAX_MEMORY_RANGES: usize = 128;
 
+use crate::sync::SpinLock;
+
+/// Globally installed physical frame allocator, made available to the syscall
+/// dispatcher (for example `SYS_EXEC`) which does not receive an allocator
+/// argument from the architecture entry point.
+static FRAME_ALLOCATOR: SpinLock<Option<PhysicalFrameAllocator>> = SpinLock::new(None);
+
+/// Publish the boot frame allocator so later kernel code (syscalls) can
+/// allocate frames without a threaded handle. Called once during `_start`.
+pub fn install_frame_allocator(allocator: PhysicalFrameAllocator) {
+    let mut guard = FRAME_ALLOCATOR.lock();
+    *guard = Some(allocator);
+}
+
+/// Invoke `f` with exclusive access to the installed frame allocator.
+/// Panics if the allocator has not been installed yet.
+pub fn with_frame_allocator<R>(f: impl FnOnce(&mut PhysicalFrameAllocator) -> R) -> R {
+    let mut guard = FRAME_ALLOCATOR.lock();
+    let allocator = guard
+        .as_mut()
+        .expect("physical frame allocator not installed");
+    f(allocator)
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct MemoryRange {
     start: u64,

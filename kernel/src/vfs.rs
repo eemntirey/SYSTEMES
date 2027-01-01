@@ -1,5 +1,8 @@
-//! VFS over mounted SYSFS1 (read-only) and SYSFS2 (journal-backed writable) filesystems.
+//! VFS over mounted SYSFS1 (read-only), SYSFS2 (journal-backed writable) and
+//! read-only FAT32 filesystems.
 
+#[cfg(feature = "fat32")]
+use crate::fat32::root::{Fat32Entry, Fat32Root};
 use crate::simple_fs::{Inode, SimpleFs, SimpleFsError};
 use crate::simple_fs2::{SimpleFs2Mut, Sysfs2Error};
 use crate::sysfs2_disk::SectorDevice;
@@ -35,11 +38,25 @@ struct OpenFile {
     handle: FileHandle,
     inode_index: u32,
     offset: usize,
+    /// FAT32 handle state; `None` for SYSFS1/SYSFS2 handles.
+    fat32: Option<Fat32OpenState>,
+}
+
+/// Per-handle state for an open FAT32 file or directory.
+#[derive(Clone, Copy)]
+struct Fat32OpenState {
+    first_cluster: u32,
+    size: u64,
+    is_directory: bool,
+    /// Number of directory names already consumed by `read_dir`.
+    dir_pos: usize,
 }
 
 pub struct Vfs<'a> {
     fs: Option<SimpleFs<'a>>,
     sysfs2: Option<Vec<u8>>,
+    #[cfg(feature = "fat32")]
+    fat32: Option<Fat32Root>,
     root_inode: Option<Inode>,
     handles: [Option<OpenFile>; MAX_OPEN_FILES],
     next_handle: u32,
@@ -50,6 +67,8 @@ impl<'a> Vfs<'a> {
         Self {
             fs: None,
             sysfs2: None,
+            #[cfg(feature = "fat32")]
+            fat32: None,
             root_inode: None,
             handles: [None; MAX_OPEN_FILES],
             next_handle: 1,
@@ -68,6 +87,10 @@ impl<'a> Vfs<'a> {
         }
         self.fs = Some(fs);
         self.sysfs2 = None;
+        #[cfg(feature = "fat32")]
+        {
+            self.fat32 = None;
+        }
         self.root_inode = Some(root);
         Ok(())
     }
@@ -83,15 +106,63 @@ impl<'a> Vfs<'a> {
         self.fs = None;
         self.root_inode = None;
         self.sysfs2 = Some(image);
+        #[cfg(feature = "fat32")]
+        {
+            self.fat32 = None;
+        }
         Ok(())
     }
 
-    pub fn open(&mut self, path: &str) -> Result<FileHandle, VfsError> {
-        let inode_index = if let Some(fs) = self.fs.as_ref() {
-            fs.resolve_path(path).map_err(map_fs_error)?.0
+    /// Mount a validated, read-only FAT32 volume. Phase E scope: opening,
+    /// reading and directory listing are served; persistent mutations remain
+    /// unavailable until the FAT write path ships (Phase F).
+    #[cfg(feature = "fat32")]
+    pub fn mount_fat32(&mut self, root: Fat32Root) -> Result<(), VfsError> {
+        if self.handles.iter().any(Option::is_some) { return Err(VfsError::Busy); }
+        self.fs = None;
+        self.sysfs2 = None;
+        self.root_inode = None;
+        self.fat32 = Some(root);
+        Ok(())
+    }
+
+    #[cfg(feature = "fat32")]
+    fn resolve_open_fat32(
+        &self,
+        path: &str,
+    ) -> Result<Option<(u32, Fat32OpenState)>, VfsError> {
+        let Some(root) = self.fat32.as_ref() else { return Ok(None); };
+        let entry = root.resolve(path)?;
+        Ok(Some((
+            0u32,
+            Fat32OpenState {
+                first_cluster: entry.first_cluster,
+                size: entry.size,
+                is_directory: entry.is_directory,
+                dir_pos: 0,
+            },
+        )))
+    }
+
+    fn resolve_open_legacy(&mut self, path: &str) -> Result<(u32, Option<Fat32OpenState>), VfsError> {
+        if let Some(fs) = self.fs.as_ref() {
+            Ok((fs.resolve_path(path).map_err(map_fs_error)?.0, None))
         } else if let Some(image) = self.sysfs2.as_mut() {
-            resolve_sysfs2_path(image, path)?
-        } else { return Err(VfsError::NotMounted); };
+            Ok((resolve_sysfs2_path(image, path)?, None))
+        } else {
+            Err(VfsError::NotMounted)
+        }
+    }
+
+    pub fn open(&mut self, path: &str) -> Result<FileHandle, VfsError> {
+        #[cfg(feature = "fat32")]
+        let resolved = self.resolve_open_fat32(path)?;
+        #[cfg(not(feature = "fat32"))]
+        let resolved = None;
+        let (inode_index, fat32) = match resolved {
+            Some((idx, state)) => (idx, Some(state)),
+            None => self.resolve_open_legacy(path)?,
+        };
         let slot = self
             .handles
             .iter()
@@ -102,6 +173,7 @@ impl<'a> Vfs<'a> {
             handle,
             inode_index,
             offset: 0,
+            fat32,
         });
         Ok(handle)
     }
@@ -113,16 +185,21 @@ impl<'a> Vfs<'a> {
             .position(|open| open.is_some_and(|open| open.handle == handle))
             .ok_or(VfsError::BadHandle)?;
         let open = self.handles[slot].ok_or(VfsError::BadHandle)?;
-        let count = if let Some(fs) = self.fs.as_ref() {
-            let inode = fs.inode(open.inode_index).map_err(map_fs_error)?;
-            if inode.is_directory() { return Err(VfsError::IsDirectory); }
-            fs.read_file_at(&inode, open.offset, buf).map_err(map_fs_error)?
-        } else if let Some(image) = self.sysfs2.as_mut() {
-            let fs = SimpleFs2Mut::parse(image).map_err(map_sysfs2_error)?;
-            let inode = fs.inode(open.inode_index).map_err(map_sysfs2_error)?;
-            if inode.is_directory() { return Err(VfsError::IsDirectory); }
-            fs.read_file_at(&inode, open.offset, buf).map_err(map_sysfs2_error)?
-        } else { return Err(VfsError::NotMounted); };
+        let count = match self.read_fat32(open, buf)? {
+            Some(count) => count,
+            None => {
+                if let Some(fs) = self.fs.as_ref() {
+                    let inode = fs.inode(open.inode_index).map_err(map_fs_error)?;
+                    if inode.is_directory() { return Err(VfsError::IsDirectory); }
+                    fs.read_file_at(&inode, open.offset, buf).map_err(map_fs_error)?
+                } else if let Some(image) = self.sysfs2.as_mut() {
+                    let fs = SimpleFs2Mut::parse(image).map_err(map_sysfs2_error)?;
+                    let inode = fs.inode(open.inode_index).map_err(map_sysfs2_error)?;
+                    if inode.is_directory() { return Err(VfsError::IsDirectory); }
+                    fs.read_file_at(&inode, open.offset, buf).map_err(map_sysfs2_error)?
+                } else { return Err(VfsError::NotMounted); }
+            }
+        };
         let updated_offset = open.offset.checked_add(count).ok_or(VfsError::IoError)?;
         let open = self.handles[slot].as_mut().ok_or(VfsError::BadHandle)?;
         open.offset = updated_offset;
@@ -138,7 +215,80 @@ impl<'a> Vfs<'a> {
             .position(|open| open.is_some_and(|open| open.handle == handle))
             .ok_or(VfsError::BadHandle)?;
         let open = self.handles[slot].ok_or(VfsError::BadHandle)?;
-        let (written, entry_offset) = if let Some(fs) = self.fs.as_ref() {
+        let (written, entry_offset) = match self.read_dir_fat32(open, buf)? {
+            Some(result) => result,
+            None => self.read_dir_legacy(open, buf)?,
+        };
+
+        let open = self.handles[slot].as_mut().ok_or(VfsError::BadHandle)?;
+        open.offset = entry_offset;
+        #[cfg(feature = "fat32")]
+        if let Some(fat_state) = open.fat32.as_mut() {
+            fat_state.dir_pos = entry_offset;
+        }
+        Ok(written)
+    }
+
+    #[cfg(feature = "fat32")]
+    fn read_fat32(&self, open: OpenFile, buf: &mut [u8]) -> Result<Option<usize>, VfsError> {
+        let Some(fat_state) = open.fat32 else { return Ok(None); };
+        let root = self.fat32.as_ref().ok_or(VfsError::NotMounted)?;
+        if fat_state.is_directory { return Err(VfsError::IsDirectory); }
+        let entry = Fat32Entry {
+            first_cluster: fat_state.first_cluster,
+            size: fat_state.size,
+            is_directory: false,
+        };
+        Ok(Some(root.read_file_at(&entry, open.offset as u64, buf)?))
+    }
+
+    #[cfg(not(feature = "fat32"))]
+    fn read_fat32(&self, _open: OpenFile, _buf: &mut [u8]) -> Result<Option<usize>, VfsError> {
+        Ok(None)
+    }
+
+    #[cfg(feature = "fat32")]
+    fn read_dir_fat32(
+        &self,
+        open: OpenFile,
+        buf: &mut [u8],
+    ) -> Result<Option<(usize, usize)>, VfsError> {
+        let Some(fat_state) = open.fat32 else { return Ok(None); };
+        let root = self.fat32.as_ref().ok_or(VfsError::NotMounted)?;
+        if !fat_state.is_directory { return Err(VfsError::NotADirectory); }
+        let dir = Fat32Entry {
+            first_cluster: fat_state.first_cluster,
+            size: 0,
+            is_directory: true,
+        };
+        let names = root.list_dir_names(&dir)?;
+        let mut written = 0usize;
+        let mut pos = fat_state.dir_pos;
+        for name in names.iter().skip(pos) {
+            let needed = name.len().checked_add(1).ok_or(VfsError::IoError)?;
+            if needed > buf.len().saturating_sub(written) {
+                if written == 0 { return Err(VfsError::BufferTooSmall); }
+                break;
+            }
+            buf[written..written + name.len()].copy_from_slice(name.as_bytes());
+            buf[written + name.len()] = b'\n';
+            written += needed;
+            pos += 1;
+        }
+        Ok(Some((written, pos)))
+    }
+
+    #[cfg(not(feature = "fat32"))]
+    fn read_dir_fat32(
+        &self,
+        _open: OpenFile,
+        _buf: &mut [u8],
+    ) -> Result<Option<(usize, usize)>, VfsError> {
+        Ok(None)
+    }
+
+    fn read_dir_legacy(&mut self, open: OpenFile, buf: &mut [u8]) -> Result<(usize, usize), VfsError> {
+        if let Some(fs) = self.fs.as_ref() {
             let directory = fs.inode(open.inode_index).map_err(map_fs_error)?;
             if !directory.is_directory() { return Err(VfsError::NotADirectory); }
             let mut written = 0usize;
@@ -157,15 +307,13 @@ impl<'a> Vfs<'a> {
                 written += needed;
                 entry_offset += 1;
             }
-            (written, entry_offset)
+            Ok((written, entry_offset))
         } else if let Some(image) = self.sysfs2.as_mut() {
             let fs = SimpleFs2Mut::parse(image).map_err(map_sysfs2_error)?;
-            fs.read_dir_at(open.inode_index, open.offset, buf).map_err(map_sysfs2_error)?
-        } else { return Err(VfsError::NotMounted); };
-
-        let open = self.handles[slot].as_mut().ok_or(VfsError::BadHandle)?;
-        open.offset = entry_offset;
-        Ok(written)
+            Ok(fs.read_dir_at(open.inode_index, open.offset, buf).map_err(map_sysfs2_error)?)
+        } else {
+            Err(VfsError::NotMounted)
+        }
     }
 
     /// Create an empty SYSFS2 file and persist its namespace/allocation changes.
