@@ -349,13 +349,24 @@ pub fn run(
     systemes_kernel::process::publish_process_task(pid, saved_rsp)
         .map_err(|_| b"SYSTEMES_KERNEL_FAIL: SYSFS2 Ring 3 task publication failed\r\n" as &'static [u8])?;
 
+    unsafe { debug_write(b"SYSTEMES_TRACE: SYSFS2 Ring 3 task published\r\n"); }
     unsafe { debug_write(b"SYSTEMES_TEST: entering SYSFS2 Ring 3 syscall process\r\n"); }
     unsafe { asm!("sti", options(nomem, nostack)); }
+    let mut first_yield = true;
     loop {
         match systemes_kernel::process::process_state(pid) {
             Some(systemes_kernel::process::ProcessState::Exited)
             | Some(systemes_kernel::process::ProcessState::Reaping) => break,
-            Some(_) => systemes_kernel::scheduler::yield_now(),
+            Some(_) => {
+                if first_yield {
+                    unsafe { debug_write(b"SYSTEMES_TRACE: SYSFS2 BSP yield begin\r\n"); }
+                }
+                systemes_kernel::scheduler::yield_now();
+                if first_yield {
+                    unsafe { debug_write(b"SYSTEMES_TRACE: SYSFS2 BSP yield returned\r\n"); }
+                    first_yield = false;
+                }
+            }
             None => return Err(b"SYSTEMES_KERNEL_FAIL: SYSFS2 Ring 3 process disappeared\r\n"),
         }
     }
