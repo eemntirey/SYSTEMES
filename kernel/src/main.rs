@@ -596,6 +596,7 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
         unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: SYSCALL/SYSRET MSR configuration invalid\r\n"); }
         halt();
     }
+    unsafe { debug_write(b"SYSTEMES: SYSCALL/SYSRET configured with a dedicated kernel stack\r\n"); }
     if !systemes_kernel::interrupts::verify_task_register() {
         unsafe { debug_write(b"SYSTEMES_KERNEL_FAIL: TR did not load TSS selector 0x18\r\n"); }
         halt();
