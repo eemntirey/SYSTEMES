@@ -1,14 +1,15 @@
 //! FAT32 filesystem implementation for SYSTEMES OS.
 //!
-//! This module implements a read/write FAT32 filesystem according to
-//! WP2.2-A specification (Revision 8).
+//! This module implements a read-only FAT32 filesystem according to
+//! WP2.2-A specification (Revision 8). Write support is deferred to a
+//! later phase.
 //!
 //! Key features:
 //! - BPB parsing and validation (§2.1)
 //! - FAT table operations with two-copy ordering (§5.4)
 //! - Directory operations with 8.3 and LFN support (§4)
-//! - File operations with proper write ordering (§5.3)
-//! - Cluster allocation with zero-fill before FAT marking (§5.2)
+//! - File read operations (§5.3)
+//! - Cluster chain traversal (§5.2)
 //! - Volume clean/unclean state via ClnShutBit (§5.5)
 //! - FSInfo advisory invalidation (§5.6)
 

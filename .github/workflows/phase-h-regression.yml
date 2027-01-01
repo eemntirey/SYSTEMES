@@ -82,21 +82,70 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 ovmf python3
 
-      - name: Prepare test disk (SYSFS2 with all ELFs)
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-none
+
+      - name: Build regression test kernel (with fat32 feature)
         run: |
+          cargo rustc --manifest-path kernel/Cargo.toml --release --target x86_64-unknown-none \
+            --features "fat32" --bin systemes-kernel \
+            -- -C relocation-model=static -C link-arg=-Tlinker.ld
           mkdir -p build/uefi
-          cp build/artifacts/esp.img build/uefi/
-          cp build/artifacts/systemes-os-1.0.iso build/uefi/
-          cp build/artifacts/KERNEL.BIN build/uefi/
-          cp build/artifacts/BOOTX64.EFI build/uefi/
+          objcopy -O binary kernel/target/x86_64-unknown-none/release/systemes-kernel build/uefi/KERNEL.BIN
+          test -s build/uefi/KERNEL.BIN
+          kernel_end=$(nm -n kernel/target/x86_64-unknown-none/release/systemes-kernel | awk '$3 == "__kernel_image_end" { print "0x" $1 }')
+          test -n "$kernel_end"
+          kernel_image_bytes=$((kernel_end - 0x02000000))
+          test "$kernel_image_bytes" -ge "$(stat -c %s build/uefi/KERNEL.BIN)"
+          echo "KERNEL_IMAGE_BYTES=$kernel_image_bytes" >> "$GITHUB_ENV"
+
+      - name: Build GNU-EFI loader for regression test
+        run: |
+          gcc -g -O0 -DKERNEL_IMAGE_BYTES=$KERNEL_IMAGE_BYTES -I/usr/include/efi -I/usr/include/efi/x86_64 \
+            -DEFI_FUNCTION_WRAPPER -fpic -ffreestanding -fno-stack-protector -fno-stack-check \
+            -fshort-wchar -mno-red-zone -maccumulate-outgoing-args \
+            -c boot/uefi-loader/main.c -o build/uefi/loader.o
+          ld -nostdlib -znocombreloc -T /usr/lib/elf_x86_64_efi.lds -shared -Bsymbolic \
+            /usr/lib/crt0-efi-x86_64.o build/uefi/loader.o -L/usr/lib -lefi -lgnuefi \
+            -o build/uefi/loader.so
+          objcopy -j .text -j .sdata -j .data -j .rodata -j .dynamic -j .dynsym \
+            -j .rel -j .rela -j .reloc -O efi-app-x86_64 \
+            build/uefi/loader.so build/uefi/BOOTX64.EFI
+          test -s build/uefi/BOOTX64.EFI
+
+      - name: Create UEFI ISO for regression test
+        run: |
+          truncate -s 16M build/uefi/esp.img
+          mkfs.vfat build/uefi/esp.img
+          mmd -i build/uefi/esp.img ::/EFI ::/EFI/BOOT
+          mcopy -i build/uefi/esp.img build/uefi/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
+          mcopy -i build/uefi/esp.img build/uefi/KERNEL.BIN ::/EFI/BOOT/KERNEL.BIN
+          mkdir -p build/uefi/iso-root/EFI/BOOT
+          cp build/uefi/BOOTX64.EFI build/uefi/iso-root/EFI/BOOT/BOOTX64.EFI
+          cp build/uefi/KERNEL.BIN build/uefi/iso-root/EFI/BOOT/KERNEL.BIN
+          cp build/uefi/esp.img build/uefi/iso-root/esp.img
+          xorriso -as mkisofs -R -J -V SYSTEMES-REGRESSION \
+            -o build/uefi/systemes-regression.iso -e esp.img -no-emul-boot build/uefi/iso-root
+          test -s build/uefi/systemes-regression.iso
+
+      - name: Prepare FAT32 test disk with all 5 ELFs
+        run: |
+          mkdir -p build/uefi build/userland
           cp build/artifacts/*.elf build/userland/
-          
-          # Build fresh SYSFS2 test disk with all 5 programs
-          python3 scripts/regression_test.py --skip-build --disk build/uefi/regression-sysfs2.img 2>&1 | head -20 || true
+          python3 -c "
+import sys
+sys.path.insert(0, 'scripts')
+from make_esp import build_fat32_test_disk
+from pathlib import Path
+build_fat32_test_disk(Path('build/uefi/regression-fat32.img'))
+print('FAT32 test disk built successfully')
+"
 
       - name: Run Phase H Regression Test Suite
         run: |
-          python3 scripts/regression_test.py --skip-build --disk build/uefi/regression-sysfs2.img
+          python3 scripts/regression_test.py --skip-build --disk build/uefi/regression-fat32.img
 
       - name: Upload regression test logs
         if: always()

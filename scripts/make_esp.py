@@ -188,6 +188,21 @@ def build_esp(files: dict[str, bytes], total_sectors: int = 81920) -> bytes:
     return builder.finalize()
 
 
+def build_fat32_test_disk(path: Path, program_names: tuple[str, ...] = ("hello", "sysinfo", "fs_test", "proc_test", "fork_test")) -> None:
+    """Build a FAT32 test disk with specified userland programs."""
+    USERLAND_DIR = Path(__file__).resolve().parent.parent / "build" / "userland"
+    files: dict[str, bytes] = {}
+    for name in program_names:
+        source = USERLAND_DIR / f"{name}.elf"
+        if not source.exists():
+            raise FileNotFoundError(f"missing userland ELF: {source} (run scripts/build-userland.py)")
+        files[f"bin/{name}.elf"] = source.read_bytes()
+    image = build_esp(files, total_sectors=81920)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(image)
+    print(f"FAT32 test disk created: {path} ({len(image)} bytes)")
+
+
 if __name__ == "__main__":
     import sys
 

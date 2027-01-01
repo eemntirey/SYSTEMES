@@ -20,7 +20,7 @@ use crate::{
 };
 
 /// Upper bound on the boot-time SYSFS image so a bad disk cannot exhaust the heap.
-pub const MAX_ROOT_IMAGE_BYTES: usize = 64 * 1024;
+pub const MAX_ROOT_IMAGE_BYTES: usize = 256 * 1024;
 const SECTOR_BYTES: usize = 512;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

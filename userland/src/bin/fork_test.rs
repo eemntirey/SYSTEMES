@@ -251,8 +251,10 @@ pub extern "C" fn _start() -> ! {
     let faulty = fork();
     if faulty == 0 {
         print("fork_test: faulting_child\r\n");
-        // Touch an unmapped user address: Ring 3 page fault, terminal exit.
-        unsafe { core::ptr::write_volatile((systemes_userland::USER_BASE + 0x6000_0000) as *mut u8, 1); }
+        // Touch an unmapped user address just below USER_BASE: Ring 3 page fault, terminal exit.
+        const PAGE_SIZE: u64 = 4096;
+        let fault_addr = (systemes_userland::USER_BASE - PAGE_SIZE) as *mut u8;
+        unsafe { core::ptr::write_volatile(fault_addr, 1); }
         exit(0); // unreachable
     } else if faulty > 0 {
         let mut status = 0u64;

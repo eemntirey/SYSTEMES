@@ -101,16 +101,22 @@ def make_image(
     image = bytearray(total_blocks * SECTOR_SIZE)
     superblock = memoryview(image)[:SECTOR_SIZE]
     superblock[0:6] = b"SYSFS2"
+    # Version (2) at offset 6, sector size (512) at offset 10
+    struct.pack_into("<II", superblock, 6, 2, SECTOR_SIZE)
+    # Superblock fields starting at offset 14 (matching SimpleFs2Mut::parse)
+    # root_inode is 0 (root directory is inode 0)
     fields = (
-        2, SECTOR_SIZE, total_blocks, inode_count, 0,
+        total_blocks, inode_count, 0,  # root_inode = 0
         inode_bitmap_start, inode_bitmap_blocks,
         data_bitmap_start, data_bitmap_blocks,
         journal_start, JOURNAL_BLOCKS,
         inode_table_start, inode_table_blocks,
         data_start, data_blocks,
     )
-    struct.pack_into("<15I", superblock, 6, *fields)
+    struct.pack_into("<13I", superblock, 14, *fields)
+    # Generation at offset 66 (u64)
     struct.pack_into("<Q", superblock, 66, 0)
+    # Checksum at offset 74
     struct.pack_into("<I", superblock, SUPERBLOCK_CRC_OFFSET, 0)
     struct.pack_into(
         "<I", superblock, SUPERBLOCK_CRC_OFFSET,
@@ -181,8 +187,7 @@ def make_image(
         bitmap_sector(data_blocks, allocated_blocks)
     )
 
-    # One sector is kept outside the filesystem as a guard for raw-I/O tests.
-    return bytes(image) + bytes(SECTOR_SIZE)
+    return bytes(image)
 
 
 def main() -> None:
