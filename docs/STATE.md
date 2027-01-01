@@ -281,3 +281,12 @@ Le scénario `qemu-ring3-task-test` réserve maintenant la page trampoline SMP a
 
 **Statut WP1.1 :** preuve du travail AP et du protocole distant IPI/ACK acquise sous QEMU/OVMF.  
 **Suite :** WP1.2 doit renforcer la preuve de migration répétée d'une tâche noyau en vérifiant explicitement registres, pile et comportement des traductions mémoire après migration.
+
+
+## Addendum — état au 1er janvier 2027
+
+La référence documentaire active de cette branche est `fix/wp1-3b-join-validation` à `83aeef2ba94636191736767b1b1cb4995b6a600b` (non fusionnée dans `main`). Le run CI [53127309901](https://github.com/eemntirey/SYSTEMES/actions/runs/53127309901) termine avec **15/16 jobs réussis**. Le job SYSFS2 Ring 3 CREATE/WRITE échoue par timeout QEMU (code 124 au lieu de 33), après le marqueur d'entrée dans le processus syscall. La trace ne démontre pas encore la cause racine.
+
+Les résultats historiques 32/32 E2E, 244/284 tests hôte et les validations FAT32 rapportés dans le corps ci-dessous appartiennent à un arbre/commit antérieur. Ils ne doivent pas être présentés comme preuve du HEAD `83aeef2b`. Les tests WP1.3b-FIX rapportés à 256/296 tests hôte et les tests QEMU mono-CPU restent des preuves de portée limitée ; la concurrence réelle de threads Ring 3 sur plusieurs CPU n'est pas validée.
+
+**Statut actuel :** Phase WP1.3b-FIX PARTIAL ; fusion interdite jusqu'à résolution du blocage SYSFS2, CI complète verte sur le SHA candidat, et preuve SMP conforme au contrat. La branche de diagnostic associée est `debug/sysfs2-ring3-create-stall` / PR #133 ; son objectif est d'identifier le point de blocage, pas de déclarer le correctif terminé.

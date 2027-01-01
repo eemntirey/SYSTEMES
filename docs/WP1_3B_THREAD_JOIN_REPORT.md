@@ -158,3 +158,9 @@ stack double-map, scheduler slot leak) are documented in
 ### Amended verdict
 
 **PARTIAL** — SYS_JOIN implementation conserved; validation defects fixed; merge still requires SMP concurrency evidence and CI on a fresh rebuild. WP1.4 stays blocked.
+
+## Addendum de suivi — 1er janvier 2027
+
+La validation WP1.3b-FIX reste **PARTIAL**. Même si les tests hôte et le scénario QEMU mono-CPU décrits dans le rapport précédent ont réussi sur leur arbre de test, le run CI plus récent [53127309901](https://github.com/eemntirey/SYSTEMES/actions/runs/53127309901), SHA `83aeef2ba94636191736767b1b1cb4995b6a600b`, échoue sur le test de persistance SYSFS2 Ring 3 CREATE/WRITE après timeout QEMU (124 au lieu de 33). Les derniers marqueurs montrent l'entrée dans le processus syscall, mais ne révèlent pas la cause racine.
+
+La preuve SMP actuelle se limite au démarrage de l'AP ; les threads Ring 3 restent BSP-affines. Cela ne démontre pas une exécution concurrente de `SYS_JOIN` sur plusieurs CPU. La fusion reste bloquée jusqu'à résolution du timeout, CI complète verte sur le SHA candidat et preuve SMP conforme.

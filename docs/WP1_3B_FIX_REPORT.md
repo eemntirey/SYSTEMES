@@ -167,3 +167,10 @@ restent CPU-affines au BSP. `SYS_JOIN` concurrent sur deux CPU n'est donc
   explicitement limitée (AP en ligne, threads BSP-affines).
 - Un commit ne signifie pas prêt à fusionner : verdict **PARTIAL**, WP1.4 reste
   bloqué.
+
+
+## Addendum CI — 1er janvier 2027
+
+Le SHA `83aeef2ba94636191736767b1b1cb4995b6a600b` a un run CI ultérieur [53127309901](https://github.com/eemntirey/SYSTEMES/actions/runs/53127309901) avec **15 jobs success et 1 failure**. L'échec est le job SYSFS2 QEMU two-boot persistence : le test Ring 3 CREATE/WRITE expire après 240 s, avec code QEMU 124 au lieu du code attendu 33. La trace atteint `SYSTEMES_TEST: entering SYSFS2 Ring 3 syscall process`, sans marqueur de progression ultérieur.
+
+Les résultats locaux et mono-CPU indiqués dans la section 4 restent des résultats historiques de leur exécution ; ils ne remplacent pas cette preuve CI plus récente. Le statut reste **PARTIAL / NOT READY TO MERGE**. La concurrence des threads Ring 3 SMP n'est pas prouvée. La cause racine du timeout SYSFS2 n'est pas encore établie ; PR #133 est une instrumentation diagnostique, pas un correctif.

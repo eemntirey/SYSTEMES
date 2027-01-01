@@ -73,3 +73,16 @@ SYSTEMES doit rester gratuit à utiliser, sans activation payante, abonnement ou
 
 - [Feuille de route du noyau et de l'ISO bootable](docs/BOOTABLE_KERNEL_ISO_ROADMAP.md)
 - [Programme d'accélération](https://github.com/eemntirey/SYSTEMES/issues/45)
+
+
+## État vérifié au 1er janvier 2027
+
+**Base documentaire de cet addendum :** branche de travail `fix/wp1-3b-join-validation`, HEAD `83aeef2ba94636191736767b1b1cb4995b6a600b`. Cet état n'est pas intégré à `main`.
+
+Le dernier workflow GitHub Actions observé est le run [53127309901](https://github.com/eemntirey/SYSTEMES/actions/runs/53127309901), sur le même SHA. Résultat : **15 jobs réussis, 1 job échoué sur 16**. Les validations UEFI/OVMF, boot shell de production (avec et sans disque), tests SMP 1/2/4 CPU, tâches Ring 3 et tests matériels NX/RX/SMEP/SMAP/IST listés dans ce run ont réussi.
+
+Le job échoué est `SYSFS2 QEMU two-boot persistence and redo recovery`. Son étape `Run Ring 3 CREATE/WRITE persistence across two independent QEMU boots` expire après 240 secondes : QEMU retourne 124 au lieu du code attendu 33. Les derniers marqueurs atteints sont `SYSTEMES_TEST: Ring 3 SYSFS2 persistence phase write started` puis `SYSTEMES_TEST: entering SYSFS2 Ring 3 syscall process`. Aucun marqueur de retour de syscall ou de fin de programme n'est observé dans cette trace.
+
+**Verdict :** WP1.3b-FIX reste PARTIAL et la branche n'est pas prête à fusionner. La validation mono-CPU du join ne démontre pas la concurrence Ring 3 SMP. La persistance SYSFS2 Ring 3 a en outre une régression/blocage observé dans le run ci-dessus. La cause racine de ce blocage n'est pas encore prouvée. La PR #133 ajoute de l'instrumentation diagnostique ; elle ne constitue pas un correctif fonctionnel.
+
+Ne pas confondre les preuves historiques de tests locaux/e2e réussis mentionnées plus bas avec le dernier état CI. Les deux informations sont conservées avec leur SHA et leur portée.

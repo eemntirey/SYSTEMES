@@ -102,3 +102,16 @@ Les validations QEMU et matériel physique sont deux niveaux distincts. Ne pas d
 - Aucun Kilo Code Review.
 - Aucune fusion avant CI entièrement verte.
 - Si un agent ne dispose pas d'un terminal, il doit indiquer les commandes de vérification à exécuter par l'utilisateur et ne pas prétendre les avoir lancées.
+
+
+## Priorité active — état vérifié au 1er janvier 2027
+
+La priorité immédiate n'est plus de commencer WP2.2 FAT32-RW sur cette branche : le travail actif est la stabilisation WP1.3b-FIX et la résolution du blocage SYSFS2 Ring 3.
+
+1. Diagnostiquer le timeout du run CI [53127309901](https://github.com/eemntirey/SYSTEMES/actions/runs/53127309901), job `SYSFS2 QEMU two-boot persistence and redo recovery`. Les derniers marqueurs atteints sont l'entrée dans le processus syscall Ring 3 ; aucune cause racine n'est établie.
+2. Exploiter la PR #133 d'instrumentation diagnostique sans la traiter comme un correctif.
+3. Corriger la cause racine, puis relancer le workflow complet sur un nouveau SHA.
+4. Revalider les tests `thread_test.elf` et `thread_join_test.elf`, le nettoyage/reaping, et la concurrence SMP Ring 3 réelle. Un AP simplement démarré puis parqué ne prouve pas la concurrence des threads Ring 3.
+5. N'autoriser la fusion que si tous les jobs obligatoires sont verts sur le SHA exact et si les preuves couvrent les scénarios du contrat.
+
+WP2.2 FAT32-RW reste une capacité à traiter ultérieurement ; ne pas la présenter comme priorité active avant la clôture de ces blocages.

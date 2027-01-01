@@ -142,3 +142,16 @@ ISO image: build/uefi/systemes-os-1.0.iso (62998528 bytes)
 ...
 REGRESSION TEST SUITE: ALL TESTS PASSED
 ```
+
+## Addendum de vérité — 1er janvier 2027
+
+Cet état remplace les annonces de clôture E2E ci-dessus lorsqu'elles sont interprétées comme l'état du HEAD actuel. Les chiffres historiques restent valables uniquement pour l'arbre et le SHA sur lesquels ils ont été mesurés.
+
+- Branche suivie : `fix/wp1-3b-join-validation`, SHA `83aeef2ba94636191736767b1b1cb4995b6a600b`.
+- CI la plus récente observée : [run 53127309901](https://github.com/eemntirey/SYSTEMES/actions/runs/53127309901), **15/16 jobs success**.
+- Échec : `SYSFS2 QEMU two-boot persistence and redo recovery`; l'étape Ring 3 CREATE/WRITE expire (QEMU status 124, attendu 33).
+- Dernière progression visible : noyau initialisé, SYSFS2 monté, test Ring 3 démarré, processus syscall entré. Le test n'atteint pas la fin attendue.
+- WP1.3b-FIX : **PARTIAL**, pas de fusion. Les tests de join mono-CPU et tests hôte antérieurs ne prouvent pas la concurrence SMP Ring 3.
+- PR #133 / branche `debug/sysfs2-ring3-create-stall` : instrumentation de diagnostic uniquement ; cause racine non encore démontrée.
+
+Aucune validation matérielle physique n'est revendiquée. Ne pas annoncer SYSTEMES OS 1.0 comme livré.
