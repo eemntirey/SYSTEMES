@@ -211,15 +211,15 @@ def main() -> None:
     disk = make_image(args.inodes, args.data_blocks, additions)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_bytes(disk)
-    filesystem_bytes = len(disk) - SECTOR_SIZE
-    if filesystem_bytes > 64 * 1024:
+    payload_bytes = len(disk) - SECTOR_SIZE
+    if payload_bytes > 64 * 1024:
         raise SystemExit(
-            f"SYSFS2 image is too large ({filesystem_bytes} bytes > 65536 bytes)"
+            f"SYSFS2 image is too large ({payload_bytes} bytes > 65536 bytes)"
         )
     print(
         f"SYSFS2 disk created: {args.output} "
-        f"({len(disk)} bytes; filesystem={filesystem_bytes} bytes; "
-        f"guard={SECTOR_SIZE} bytes; files={len(additions)})"
+        f"({len(disk)} bytes; payload={payload_bytes} bytes; "
+        f"superblock={SECTOR_SIZE} bytes; files={len(additions)})"
     )
 
 
