@@ -135,13 +135,13 @@ jobs:
           mkdir -p build/uefi build/userland
           cp build/artifacts/*.elf build/userland/
           python3 -c "
-import sys
-sys.path.insert(0, 'scripts')
-from make_esp import build_fat32_test_disk
-from pathlib import Path
-build_fat32_test_disk(Path('build/uefi/regression-fat32.img'))
-print('FAT32 test disk built successfully')
-"
+          import sys
+          sys.path.insert(0, 'scripts')
+          from make_esp import build_fat32_test_disk
+          from pathlib import Path
+          build_fat32_test_disk(Path('build/uefi/regression-fat32.img'))
+          print('FAT32 test disk built successfully')
+          "
 
       - name: Run Phase H Regression Test Suite
         run: |
