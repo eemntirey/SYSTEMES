@@ -669,7 +669,7 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
         halt();
     }
     unsafe { debug_write(b"SYSTEMES: 1 MiB dynamic kernel heap initialized\r\n") };
-    #[cfg(feature = "qemu-sysfs2-persist-write-test")]
+    #[cfg(any(feature = "qemu-sysfs2-persist-write-test", feature = "qemu-sysfs2-persist-verify-test"))]
     {
         let result = if cfg!(feature = "qemu-sysfs2-persist-write-test") {
             sysfs2_persist_qemu::write_phase(&mut frame_allocator)
