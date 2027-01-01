@@ -433,6 +433,11 @@ jobs:
           timeout 180s qemu-system-x86_64 "${QEMU_ARGS[@]}"
           qemu_status=$?
           set -e
+          echo "QEMU exit status: $qemu_status"
+          echo "--- QEMU debug console ---"
+          cat build/uefi/debug.log || true
+          echo "--- QEMU serial console ---"
+          cat build/uefi/serial.log || true
           
           if [[ "${{ matrix.feature }}" == "qemu-smp-scheduler-test" ]]; then
             if [ "$qemu_status" -eq 35 ]; then
