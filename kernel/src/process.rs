@@ -1195,7 +1195,7 @@ pub fn prepare_process_thread(
 /// activates the matching process thread, then performs the CPL3 IRETQ entry.
 extern "C" fn process_thread_entry() {
     #[cfg(not(test))]
-    unsafe { debug_write(b"SYSTEMES_TRACE: Ring3 process_thread_entry begin\\r\\n"); }
+    unsafe { debug_write(b"SYSTEMES_TRACE: Ring3 process_thread_entry begin\r\n"); }
     let Some(handle) = scheduler::current_ring3_task_handle() else {
         halt_invalid_process_thread();
     };
@@ -1210,7 +1210,7 @@ extern "C" fn process_thread_entry() {
         halt_invalid_process_thread();
     }
     #[cfg(not(test))]
-    unsafe { debug_write(b"SYSTEMES_TRACE: Ring3 process_thread_entry activated\\r\\n"); }
+    unsafe { debug_write(b"SYSTEMES_TRACE: Ring3 process_thread_entry activated\r\n"); }
 
     // Normal processes pass an exclusive, 16-byte-aligned stack top; `fork`
     // captures the exact user RSP at syscall time (8 mod 16 under the SysV
@@ -1222,7 +1222,7 @@ extern "C" fn process_thread_entry() {
     // A thread started via `SYS_CLONE` must observe RAX == 0 (like a forked child).
     unsafe { core::arch::asm!("xor rax, rax", options(nostack)); }
     #[cfg(not(test))]
-    unsafe { debug_write(b"SYSTEMES_TRACE: Ring3 entering CPL3\\r\\n"); }
+    unsafe { debug_write(b"SYSTEMES_TRACE: Ring3 entering CPL3\r\n"); }
     unsafe { crate::interrupts::enter_user_mode(thread.user_entry, user_rsp); }
     // Scheduler-owned Ring 3 exits use the non-returning task-exit handoff.
     // Reaching this point indicates an invalid/legacy return path; never return
