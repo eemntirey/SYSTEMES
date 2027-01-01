@@ -133,7 +133,7 @@ jobs:
       - name: Prepare FAT32 test disk with all 5 ELFs
         run: |
           mkdir -p build/uefi build/userland
-          cp build/artifacts/*.elf build/userland/
+          cp build/artifacts/userland/*.elf build/userland/
           python3 -c "
           import sys
           sys.path.insert(0, 'scripts')
@@ -407,6 +407,8 @@ jobs:
           test -n "$variables"
           cp "$variables" build/uefi/OVMF_VARS.fd
           
+          ISO_NAME="systemes-${{ matrix.feature }}.iso"
+          test -s "build/uefi/${ISO_NAME}"
           QEMU_ARGS=(
             -cpu max -machine q35 -smp ${{ matrix.cpus }} -m 512M
             -drive if=pflash,format=raw,unit=0,readonly=on,file="$firmware"
