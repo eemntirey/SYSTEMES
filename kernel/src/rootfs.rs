@@ -241,7 +241,11 @@ fn valid_image_size(image_size: usize) -> bool {
 /// Run a journal-backed SYSFS2 block operation while retaining exclusive
 /// ownership of the mounted virtio device and its reserved DMA frame.
 pub(crate) fn with_sysfs2_disk<R>(f: impl FnOnce(&mut dyn SectorDevice, u64) -> R) -> Option<R> {
+    #[cfg(not(test))]
+    unsafe { crate::console::debug_write(b"SYSTEMES_TRACE: SYSFS2 ROOT_DISK lock begin\r\n"); }
     let mut disk = ROOT_DISK.lock();
+    #[cfg(not(test))]
+    unsafe { crate::console::debug_write(b"SYSTEMES_TRACE: SYSFS2 ROOT_DISK lock acquired\r\n"); }
     let disk = disk.as_mut()?;
     let start_lba = disk.start_lba;
     let mut adapter = RootDiskSectorDevice { disk };
@@ -250,9 +254,23 @@ pub(crate) fn with_sysfs2_disk<R>(f: impl FnOnce(&mut dyn SectorDevice, u64) -> 
 
 /// Create a file through the mounted SYSFS2 VFS and commit it to the block device.
 pub(crate) fn create_sysfs2_file(path: &str) -> Result<(), VfsError> {
-    match with_root(|vfs| with_sysfs2_disk(|device, start_lba| {
-        vfs.create_file_persistent(path, device, start_lba)
-    })) {
+    #[cfg(not(test))]
+    unsafe { crate::console::debug_write(b"SYSTEMES_TRACE: SYSFS2 ROOT lock begin\r\n"); }
+    let result = with_root(|vfs| {
+        #[cfg(not(test))]
+        unsafe { crate::console::debug_write(b"SYSTEMES_TRACE: SYSFS2 ROOT lock acquired\r\n"); }
+        with_sysfs2_disk(|device, start_lba| {
+            #[cfg(not(test))]
+            unsafe { crate::console::debug_write(b"SYSTEMES_TRACE: SYSFS2 persistent create begin\r\n"); }
+            let result = vfs.create_file_persistent(path, device, start_lba);
+            #[cfg(not(test))]
+            unsafe { crate::console::debug_write(b"SYSTEMES_TRACE: SYSFS2 persistent create return\r\n"); }
+            result
+        })
+    });
+    #[cfg(not(test))]
+    unsafe { crate::console::debug_write(b"SYSTEMES_TRACE: SYSFS2 ROOT operation return\r\n"); }
+    match result {
         Some(Some(result)) => result,
         _ => Err(VfsError::NotMounted),
     }

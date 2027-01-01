@@ -236,11 +236,25 @@ fn create_user_file(user_path: u64, path_len: u64) -> u64 {
         Err(error) => return error,
     };
 
+    #[cfg(not(test))]
+    unsafe { debug_write(b"SYSTEMES_TRACE: SYS_CREATE path validated\r\n"); }
+
     // Keep the process alive across the persistent VFS and block-device operation.
+    #[cfg(not(test))]
+    unsafe { debug_write(b"SYSTEMES_TRACE: SYS_CREATE pin begin\r\n"); }
     let Some((_pid, _process_pin)) = crate::process::pin_current_ring3_process() else {
+        #[cfg(not(test))]
+        unsafe { debug_write(b"SYSTEMES_TRACE: SYS_CREATE pin failed\r\n"); }
         return ERROR_BAD_FD;
     };
-    match crate::rootfs::create_sysfs2_file(path) {
+    #[cfg(not(test))]
+    unsafe { debug_write(b"SYSTEMES_TRACE: SYS_CREATE pin complete\r\n"); }
+    #[cfg(not(test))]
+    unsafe { debug_write(b"SYSTEMES_TRACE: SYS_CREATE persistence begin\r\n"); }
+    let result = crate::rootfs::create_sysfs2_file(path);
+    #[cfg(not(test))]
+    unsafe { debug_write(b"SYSTEMES_TRACE: SYS_CREATE persistence complete\r\n"); }
+    match result {
         Ok(()) => 0,
         Err(error) => map_vfs_error(error),
     }
@@ -1143,7 +1157,14 @@ pub(crate) extern "C" fn systemes_syscall_dispatch(frame: *mut SyscallFrame) -> 
             unsafe { debug_write(b"SYSTEMES_TRACE: SYS_OPEN return\r\n"); }
             result
         },
-        SYS_CREATE => create_user_file(frame.rdi, frame.rsi),
+        SYS_CREATE => {
+            #[cfg(not(test))]
+            unsafe { debug_write(b"SYSTEMES_TRACE: SYS_CREATE dispatch enter\r\n"); }
+            let result = create_user_file(frame.rdi, frame.rsi);
+            #[cfg(not(test))]
+            unsafe { debug_write(b"SYSTEMES_TRACE: SYS_CREATE dispatch return\r\n"); }
+            result
+        },
         SYS_MKDIR => create_user_dir(frame.rdi, frame.rsi),
         SYS_UNLINK => unlink_user_file(frame.rdi, frame.rsi),
         SYS_RMDIR => remove_user_directory(frame.rdi, frame.rsi),
