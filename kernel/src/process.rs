@@ -1926,6 +1926,11 @@ mod tests {
 
     fn prepare_scheduler() {
         scheduler::initialize_for_process_test();
+        // Process tests reuse PID slots; clear CPU-local ownership left by the
+        // preceding serialized test before allocating the next test process.
+        for current_pid in CURRENT_PID.iter() {
+            current_pid.store(0, Ordering::Release);
+        }
         NEXT_CONTEXT_ID.store(1, Ordering::Release);
         PROCESS_TABLE.lock().reset_for_test();
         reset_reaper_for_test();
