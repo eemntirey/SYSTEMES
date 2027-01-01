@@ -219,3 +219,8 @@ Tant qu'aucune tâche Ring 3 ordonnançable n'est créée, le chemin production 
 Le niveau 2 est sensiblement plus large qu'un ajout de `TaskState::Exited` : il faut une continuation persistante, une pile de terminaison distincte, des métadonnées Ring 3 par tâche, une propriété privée d'espace de pages et un protocole de réclamation SMP. Le premier périmètre scheduler 4d peut être isolé et additif, mais ne doit pas être présenté comme une implémentation complète de la terminaison Ring 3.
 
 **Point d'arrêt :** cette PR ne modifie que cette documentation. Aucun code d'ordonnanceur ne sera commencé avant accord explicite après revue de la conception.
+
+
+## Addendum — conception réalisée ultérieurement
+
+Le statut « phase de conception uniquement » décrit correctement cette PR au moment de sa création, mais ne décrit plus le dépôt actuel. Les mécanismes de terminaison Ring 3, propriété `Process`, réservation/publication de tâches, reaping différé et réclamation des ressources ont été implémentés dans les livraisons P0 ultérieures. WP1.3a ajoute `SYS_CLONE` (20), WP1.3b ajoute `SYS_JOIN` (21), et WP1.3b-FIX durcit leur cycle de vie. Limite actuelle : les threads Ring 3 restent CPU-affines dans les preuves disponibles, et le dernier CI 53127309901 échoue sur le test SYSFS2 Ring 3 CREATE/WRITE. Conserver ce document comme conception historique ; consulter `docs/STATE.md` et les rapports WP1.3a/WP1.3b pour l'état réalisé.

@@ -24,3 +24,8 @@ Les niveaux sont cumulatifs : une capacité n'est déclarée QEMU-validée que s
 - TSS/IST : TR=0x18, RSP0 et routage IST1/2/3 vérifiés ; IST2/IST3 testés par interruptions logicielles, pas par NMI/Machine Check électriques ni Double Fault réel.
 - SMP : trampoline INIT/SIPI dans une page basse réservée avant la carte d'identité ; les AP entrent en mode long, valident les compteurs croisés puis s'arrêtent interruptions masquées. GDT/IDT/TSS restent des tables uniques et l'ordonnanceur reste mono-cœur (P1-6b). Le noyau et son point d'entrée doivent rester sous 4 Gio pour le tronçon 32 bits.
 - Aucun de ces jalons n'est validé sur matériel physique.
+
+
+## Addendum — niveau de preuve au 1er janvier 2027
+
+Le tableau ci-dessus est un historique de jalons jusqu'aux commits cités ; il ne décrit plus l'état complet du noyau. Sur `fix/wp1-3b-join-validation` / `83aeef2b`, le run CI [53127309901](https://github.com/eemntirey/SYSTEMES/actions/runs/53127309901) réussit les jobs UEFI/OVMF, boot de production, Ring 3 task termination, SMP 1/2/4 CPU et tests de protections, mais échoue le job SYSFS2 two-boot persistence au test Ring 3 CREATE/WRITE (timeout 124 au lieu de 33). Les threads Ring 3 restent CPU-affines ; le démarrage d'AP et les preuves IPI/ACK ne prouvent pas une traduction Ring 3 active sur AP ni une concurrence `SYS_JOIN` SMP. Les syscalls 0–21 sont présents dans le code, mais leur preuve doit être évaluée individuellement. Aucun démarrage matériel physique n'est revendiqué. Ce fichier ne doit pas être utilisé comme matrice de statut actuelle sans recertification de chaque ligne.

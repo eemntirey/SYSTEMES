@@ -223,3 +223,8 @@ Chaque WP possède sa propre PR, ses preuves CI/QEMU et son rapport court. Une d
 ### État d'audit #103
 
 La fusion de PR #103 ne clôt pas entièrement B12 ni P03 : ils restent `PARTIAL` jusqu'à preuve d'invalidation d'une traduction Ring 3 réellement active sur un AP. Distinguer le succès IPI/ACK déjà acquis de la preuve WP1.1b encore attendue.
+
+
+## Addendum de priorité — 1er janvier 2027
+
+Ce prompt v2.1 est un instantané de consignes et d'état antérieur ; il ne doit plus être collé comme s'il décrivait le dépôt courant. Ses affirmations « 9 syscalls (0–8) », « VFS/SYSFS exclusivement RO », « FAT32 RW absent » et ses états des PR anciennes sont dépassés. Sur la branche de travail `fix/wp1-3b-join-validation` / `83aeef2b`, le code contient les syscalls 0–21, un VFS SYSFS2 RW, un backend FAT32 RO derrière feature, un shell userland et une initialisation PS/2. Cette branche n'est pas `main` et n'est pas fusionnée. Son dernier run CI 53127309901 est 15/16 : timeout du test SYSFS2 Ring 3 CREATE/WRITE ; WP1.3b-FIX reste PARTIAL et la concurrence Ring 3 SMP n'est pas prouvée. Pour une mission nouvelle, inspecter le HEAD réel et lire `docs/AUDIT_DOCUMENTATION_2027-01-01.md` avant d'utiliser les objectifs/états de ce prompt historique.

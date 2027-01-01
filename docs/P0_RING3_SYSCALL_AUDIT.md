@@ -85,3 +85,8 @@ Points prouvés sous QEMU/OVMF en 1, 2 et 4 CPU :
 **Limites maintenues :** une seule tâche Ring 3 à la fois par CPU (la continuation noyau reste CPU-local via `gs_saved_kernel_rsp`), aucun reaper/IPI TLB-shootdown de production, tables de fichiers globales, pas de processus multiples. Le chemin CPL0 reste fatal. Voir [STATE.md](STATE.md) section 10. Ces résultats ne sont pas une validation matérielle.
 
 La PR #96 (`7874617a`) ajoute ensuite la réservation, la préparation et la publication sûres des tâches Ring 3 dans le scheduler, sans modifier les chemins CPL0/CR3/TSS/GS/SYSCALL. Le jalon P0 livré est clos (STATE.md section 11) ; P0 complet reste ouvert jusqu'à la fin des PR B (suite), C, D et E.
+
+
+## Addendum — état après P0, au 1er janvier 2027
+
+Les limites de la section historique qui mentionnent tables de fichiers globales et absence de processus multiples ne décrivent plus le code de la branche WP1.3b-FIX. `Process` possède une table `ProcessFileTable` par processus, les espaces d'adressage et les handles de tâche sont détenus par le processus, et le dispatcher utilise la table du processus courant. Les jalons de terminaison/reaping et les protections P0 ont été étendus après les commits audités en novembre. La concurrence Ring 3 SMP demeure toutefois non prouvée ; le dernier run 53127309901 a 15/16 jobs et échoue sur le test SYSFS2 Ring 3 CREATE/WRITE. Ce rapport reste un audit historique de P0, pas un audit de l'implémentation WP1.3b actuelle.
