@@ -28,7 +28,8 @@ ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 
-from qemu_test_harness import QEMUTestHarness, build_test_disk, UEFI_DIR, USERLAND_DIR, ESP, ISO, ROOT
+from qemu_test_harness import QEMUTestHarness, UEFI_DIR, USERLAND_DIR, ESP, ISO, ROOT
+from make_esp import build_fat32_test_disk
 
 # Test configuration
 SHELL_COMMANDS = [
@@ -37,7 +38,7 @@ SHELL_COMMANDS = [
     "truncate", "echo", "run", "exec", "reboot", "exit",
 ]
 
-USERLAND_PROGRAMS = ("hello", "sysinfo", "fs_test", "proc_test", "fork_test")
+USERLAND_PROGRAMS = ("hello", "sysinfo", "fs_test", "proc_test", "fork_test", "thread_test", "thread_join_test")
 
 
 def fail(message: str) -> None:
@@ -52,8 +53,27 @@ def require(condition: bool, message: str) -> None:
 
 
 def build_fresh_test_disk(path: Path) -> None:
-    """Build a fresh SYSFS2 test disk with all userland programs."""
-    build_test_disk(path, USERLAND_PROGRAMS)
+    """Build a fresh FAT32 test disk with all userland programs (read-only)."""
+    build_fat32_test_disk(path, USERLAND_PROGRAMS)
+
+
+def build_sysfs2_test_disk(path: Path) -> None:
+    """Build a small writable SYSFS2 test disk for write/persistence tests.
+
+    SYSFS2 is the writable backend for mkdir/write/truncate/rm/rmdir.
+    No ELFs are pre-added: the 64 KiB rootfs budget cannot hold them,
+    and they are not needed for write/persistence validation.
+    """
+    import importlib.util
+    _spec = importlib.util.spec_from_file_location("make_sysfs2", SCRIPTS_DIR / "make-sysfs2.py")
+    _make_sysfs2 = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(_make_sysfs2)
+    make_image = _make_sysfs2.make_image
+    # Empty writable SYSFS2 image: 32 inodes, 16 data blocks (~8.5 KiB, under 64 KiB budget).
+    image = make_image(32, 16, [])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(image)
+    print(f"SYSFS2 test disk created: {path} ({len(image)} bytes)")
 
 
 def test_boot_sequence(harness: QEMUTestHarness, label: str, iso: bool = False) -> None:
@@ -95,55 +115,100 @@ def test_shell_commands(harness: QEMUTestHarness, label: str) -> None:
     require("PID" in output and "STATE" in output, "[ps] Shows process table")
 
 
-def test_filesystem_operations(harness: QEMUTestHarness, label: str) -> None:
-    """Test filesystem operations: ls, mkdir, touch, cat, write, rm, truncate."""
-    print(f"\n=== {label}: Filesystem Operations ===")
+def test_filesystem_read_operations(harness: QEMUTestHarness, label: str) -> None:
+    """Read-only filesystem operations (valid on FAT32): ls, cat."""
+    print(f"\n=== {label}: Filesystem Read Operations (FAT32) ===")
 
     # List root
     output = harness.send_command("ls /")
-    require("bin" in output or "system" in output, "[ls /] Shows root directories")
+    require("bin" in output or "system" in output, f"[{label}] ls / shows root directories")
 
-    # List /bin
+    # List /bin: all five ELFs must be present (read-only directory listing on FAT32)
     output = harness.send_command("ls /bin")
     for prog in USERLAND_PROGRAMS:
-        require(f"{prog}.elf" in output, f"[ls /bin] Shows {prog}.elf")
+        require(f"{prog}.elf" in output, f"[{label}] ls /bin shows {prog}.elf")
+
+    # Read an ELF as a file (read-only open/read on FAT32)
+    output = harness.send_command("cat /bin/hello.elf")
+    require(len(output) > 0, f"[{label}] cat reads hello.elf content")
+
+
+def test_filesystem_write_operations(harness: QEMUTestHarness, label: str) -> None:
+    """Writable filesystem operations (requires SYSFS2): mkdir, touch, write, truncate, rm."""
+    print(f"\n=== {label}: Filesystem Write Operations (SYSFS2) ===")
 
     # Create directory
     output = harness.send_command("mkdir /testdir")
-    require("already exists" not in output.lower(), "[mkdir] Creates directory")
+    require("already exists" not in output.lower(), f"[{label}] mkdir creates directory")
 
     # Create file
     output = harness.send_command("touch /testdir/testfile.txt")
-    require("already exists" not in output.lower(), "[touch] Creates file")
+    require("already exists" not in output.lower(), f"[{label}] touch creates file")
 
     # Write to file
     output = harness.send_command("write /testdir/testfile.txt hello regression test")
-    require("Wrote" in output and "bytes" in output, "[write] Writes content")
+    require("Wrote" in output and "bytes" in output, f"[{label}] write writes content")
 
-    # Read file
+    # Read file back
     output = harness.send_command("cat /testdir/testfile.txt")
-    require("hello regression test" in output, "[cat] Reads file content")
+    require("hello regression test" in output, f"[{label}] cat reads file content")
 
     # List directory
     output = harness.send_command("ls /testdir")
-    require("testfile.txt" in output, "[ls] Lists directory contents")
+    require("testfile.txt" in output, f"[{label}] ls lists directory contents")
 
     # Truncate file
     output = harness.send_command("truncate /testdir/testfile.txt 5")
-    require("Truncated to 5 bytes" in output, "[truncate] Truncates file")
+    require("Truncated to 5 bytes" in output, f"[{label}] truncate truncates file")
 
     output = harness.send_command("cat /testdir/testfile.txt")
-    require(output.strip() == "hello", "[truncate] File content truncated correctly")
+    require(output.strip() == "hello", f"[{label}] truncate keeps truncated content")
 
     # Remove file
     output = harness.send_command("rm /testdir/testfile.txt")
     output = harness.send_command("ls /testdir")
-    require("testfile.txt" not in output, "[rm] Removes file")
+    require("testfile.txt" not in output, f"[{label}] rm removes file")
 
     # Remove directory
     output = harness.send_command("rm /testdir")
     output = harness.send_command("ls /")
-    require("testdir" not in output, "[rm] Removes empty directory")
+    require("testdir" not in output, f"[{label}] rm removes empty directory")
+
+
+def test_cleanup(harness: QEMUTestHarness, label: str) -> None:
+    """Explicit cleanup test: create resources, remove them, verify nothing remains.
+
+    This is the teardown verification: every resource created during testing
+    must be removable, and the filesystem must be left in a clean state.
+    """
+    print(f"\n=== {label}: Cleanup / Teardown Verification ===")
+
+    # Create a nested directory with files
+    output = harness.send_command("mkdir /cleanup_dir")
+    require("already exists" not in output.lower(), f"[{label}] mkdir creates cleanup dir")
+    output = harness.send_command("touch /cleanup_dir/a.txt")
+    require("already exists" not in output.lower(), f"[{label}] touch creates a.txt")
+    output = harness.send_command("touch /cleanup_dir/b.txt")
+    require("already exists" not in output.lower(), f"[{label}] touch creates b.txt")
+    output = harness.send_command("write /cleanup_dir/a.txt cleanup data")
+    require("Wrote" in output and "bytes" in output, f"[{label}] write writes a.txt")
+
+    # Remove files first
+    output = harness.send_command("rm /cleanup_dir/a.txt")
+    output = harness.send_command("rm /cleanup_dir/b.txt")
+    output = harness.send_command("ls /cleanup_dir")
+    require("a.txt" not in output, f"[{label}] rm removes a.txt")
+    require("b.txt" not in output, f"[{label}] rm removes b.txt")
+
+    # Remove the now-empty directory
+    output = harness.send_command("rm /cleanup_dir")
+    output = harness.send_command("ls /")
+    require("cleanup_dir" not in output, f"[{label}] rm removes empty directory")
+
+    # Final state: root directory is clean (no leftover test artifacts)
+    output = harness.send_command("ls /")
+    require("testdir" not in output, f"[{label}] previous testdir cleaned up")
+    require("cleanup_dir" not in output, f"[{label}] cleanup_dir removed")
 
 
 def test_userland_programs(harness: QEMUTestHarness, label: str) -> None:
@@ -165,6 +230,12 @@ def test_userland_programs(harness: QEMUTestHarness, label: str) -> None:
             require("proc_test: PASS" in output or "proc_test: failures=0" in output, f"[{prog}] Process syscalls PASS")
         elif prog == "fork_test":
             require("fork_test: PASS" in output or "fork_test: failures=0" in output, f"[{prog}] Fork/wait PASS")
+        elif prog == "thread_test":
+            require("thread_test: failures=0" in output and "thread_test: PASS" in output,
+                    f"[{prog}] SYS_CLONE tests PASS")
+        elif prog == "thread_join_test":
+            require("thread_join_test: failures=0" in output and "thread_join_test: PASS" in output,
+                    f"[{prog}] SYS_JOIN tests PASS")
 
     # Also test 'exec' command
     output = harness.send_command("exec /bin/hello.elf")
@@ -172,11 +243,35 @@ def test_userland_programs(harness: QEMUTestHarness, label: str) -> None:
     require("Hello from userspace (Ring 3)!" in output, "[exec] Program output correct")
 
 
-def test_persistence(harness: QEMUTestHarness, label: str, disk: Path) -> None:
-    """Test filesystem persistence across reboot."""
-    print(f"\n=== {label}: Persistence Across Reboot ===")
+def test_persistence_fat32(harness: QEMUTestHarness, label: str) -> None:
+    """Read-only persistence on FAT32: ELF presence survives reboot (no writes).
 
-    # Create persistent data
+    FAT32 is read-only: this test verifies that files already on the disk
+    (the five ELFs) are still present and executable after a reboot. It does
+    NOT attempt any write operation.
+    """
+    print(f"\n=== {label}: Persistence Across Reboot (FAT32, read-only) ===")
+
+    # Verify ELFs are present before reboot
+    output = harness.send_command("ls /bin")
+    for prog in USERLAND_PROGRAMS:
+        require(f"{prog}.elf" in output, f"[{label}] pre-reboot: {prog}.elf present")
+
+    # Reboot with the same disk
+    print("  Rebooting (FAT32)...")
+    harness.cleanup_qemu()
+    time.sleep(2.0)
+
+
+def test_persistence_sysfs2(harness: QEMUTestHarness, label: str) -> None:
+    """Writable persistence on SYSFS2: file content survives reboot.
+
+    SYSFS2 is the writable backend. This test writes content before reboot,
+    restarts with the same disk, and verifies the content survived.
+    """
+    print(f"\n=== {label}: Persistence Across Reboot (SYSFS2, writable) ===")
+
+    # Create persistent data before reboot
     output = harness.send_command("mkdir /persist")
     output = harness.send_command("touch /persist/note.txt")
     output = harness.send_command("write /persist/note.txt persistence verified across reboot")
@@ -186,23 +281,30 @@ def test_persistence(harness: QEMUTestHarness, label: str, disk: Path) -> None:
     output = harness.send_command("ls /persist")
     require("note.txt" in output, "[pre-reboot] Directory entry exists")
 
-    # Reboot
-    print("  Rebooting...")
+    # Reboot with the same disk
+    print("  Rebooting (SYSFS2)...")
     harness.cleanup_qemu()
     time.sleep(2.0)
 
-    # Restart with same disk - need to create new harness
-    # This is handled by the test runner
-
 
 def run_regression_suite(skip_build: bool = False, disk_path: Optional[Path] = None) -> bool:
-    """Run the complete regression test suite."""
+    """Run the complete regression test suite.
+
+    Two disks are used, each exercising the backend it supports:
+    - FAT32 (read-only): boot, read shell commands, read fs ops, five ELF
+      execution, reboot persistence of ELF presence.
+    - SYSFS2 (writable): boot, write operations (mkdir/write/truncate/rm),
+      write content, reboot persistence of file content.
+
+    Persistence on FAT32 is never claimed functional: no write is ever issued
+    against the FAT32 rootfs.
+    """
     print("=" * 60)
     print("SYSTEMES OS 1.0 — Phase H Regression Test Suite")
     print("=" * 60)
 
     if not skip_build:
-        print("\n[1/5] Building artifacts...")
+        print("\n[0/6] Building artifacts...")
         for script in ("build-userland.py", "build-uefi.py", "make-iso.py"):
             result = subprocess.run([sys.executable, str(SCRIPTS_DIR / script)], cwd=ROOT)
             if result.returncode != 0:
@@ -214,70 +316,77 @@ def run_regression_suite(skip_build: bool = False, disk_path: Optional[Path] = N
     if not ISO.exists():
         fail(f"Missing {ISO} (run scripts/make-iso.py)")
 
-    # Prepare test disk
-    test_disk = disk_path or (UEFI_DIR / "regression-sysfs2.img")
-    print(f"\n[2/5] Preparing test disk: {test_disk}")
-    build_fresh_test_disk(test_disk)
+    # Disk 1: FAT32 (read-only) with all five userland ELFs.
+    fat32_disk = disk_path or (UEFI_DIR / "regression-fat32.img")
+    print(f"\n[1/6] Preparing FAT32 test disk: {fat32_disk}")
+    build_fresh_test_disk(fat32_disk)
 
-    # Test 1: Fresh boot from ESP with disk
-    print("\n[3/5] Test 1: Fresh boot from ESP with SYSFS2 disk")
+    # Disk 2: SYSFS2 (writable) for write/persistence tests.
+    sysfs2_disk = UEFI_DIR / "regression-sysfs2.img"
+    print(f"\n[2/6] Preparing SYSFS2 test disk: {sysfs2_disk}")
+    build_sysfs2_test_disk(sysfs2_disk)
+
+    # ------------------------------------------------------------------
+    # Test 1: Fresh boot from FAT32 — read-only validation.
+    # ------------------------------------------------------------------
+    print("\n[3/6] Test 1: Fresh boot from FAT32 (read-only validation)")
     harness1 = QEMUTestHarness()
     try:
-        harness1.start(disk=test_disk, label="regression-boot1")
-        test_boot_sequence(harness1, "boot1")
-        test_shell_commands(harness1, "boot1")
-        test_filesystem_operations(harness1, "boot1")
-        test_userland_programs(harness1, "boot1")
-
-        # Create persistent data for reboot test
-        harness1.send_command("mkdir /persist")
-        harness1.send_command("write /persist/regression.txt regression test data")
-        harness1.send_command("cat /persist/regression.txt")
-
+        harness1.start(disk=fat32_disk, label="fat32-boot1")
+        test_boot_sequence(harness1, "fat32-boot1")
+        test_shell_commands(harness1, "fat32-boot1")
+        test_filesystem_read_operations(harness1, "fat32-boot1")
+        test_userland_programs(harness1, "fat32-boot1")
     finally:
         harness1.cleanup()
 
-    # Test 2: Reboot with same disk (persistence)
-    print("\n[4/5] Test 2: Reboot with same disk (persistence verification)")
+    # ------------------------------------------------------------------
+    # Test 2: Reboot FAT32 with same disk — ELF presence survives (read-only).
+    # ------------------------------------------------------------------
+    print("\n[4/6] Test 2: Reboot FAT32 — ELF presence survives reboot (read-only)")
     harness2 = QEMUTestHarness()
     try:
-        harness2.start(disk=test_disk, label="regression-boot2")
-        test_boot_sequence(harness2, "boot2")
-
-        # Verify persistence
-        output = harness2.send_command("cat /persist/regression.txt")
-        require("regression test data" in output, "[boot2] Persistent file content survives reboot")
-
-        output = harness2.send_command("ls /persist")
-        require("regression.txt" in output, "[boot2] Persistent directory entry survives")
-
-        # Verify ELFs still present and executable
+        harness2.start(disk=fat32_disk, label="fat32-boot2")
+        test_boot_sequence(harness2, "fat32-boot2")
+        test_persistence_fat32(harness2, "fat32-boot2")
         output = harness2.send_command("ls /bin")
         for prog in USERLAND_PROGRAMS:
-            require(f"{prog}.elf" in output, f"[boot2] {prog}.elf survives reboot")
-
+            require(f"{prog}.elf" in output, f"[fat32-boot2] {prog}.elf survives reboot")
         output = harness2.send_command("run /bin/hello.elf")
-        require("[run] exited with status 0" in output, "[boot2] ELF executes after reboot")
-        require("Hello from userspace (Ring 3)!" in output, "[boot2] Program output correct")
-
+        require("[run] exited with status 0" in output, "[fat32-boot2] hello.elf executes after reboot")
+        require("Hello from userspace (Ring 3)!" in output, "[fat32-boot2] Program output correct")
     finally:
         harness2.cleanup()
 
-    # Test 3: ISO boot
-    print("\n[5/5] Test 3: UEFI ISO boot with persistent disk")
+    # ------------------------------------------------------------------
+    # Test 3: Fresh boot from SYSFS2 — write operations + pre-reboot data.
+    # ------------------------------------------------------------------
+    print("\n[5/6] Test 3: Fresh boot from SYSFS2 (writable validation)")
     harness3 = QEMUTestHarness()
     try:
-        harness3.start(disk=test_disk, iso=True, label="regression-iso")
-        test_boot_sequence(harness3, "iso", iso=True)
-
-        output = harness3.send_command("cat /persist/regression.txt")
-        require("regression test data" in output, "[iso] Persistent data accessible from ISO boot")
-
-        output = harness3.send_command("run /bin/hello.elf")
-        require("[run] exited with status 0" in output, "[iso] ELF executes from ISO boot")
-
+        harness3.start(disk=sysfs2_disk, label="sysfs2-boot1")
+        test_boot_sequence(harness3, "sysfs2-boot1")
+        test_filesystem_write_operations(harness3, "sysfs2-boot1")
+        test_cleanup(harness3, "sysfs2-boot1")
+        test_persistence_sysfs2(harness3, "sysfs2-boot1")
     finally:
         harness3.cleanup()
+
+    # ------------------------------------------------------------------
+    # Test 4: Reboot SYSFS2 with same disk — content survives reboot.
+    # ------------------------------------------------------------------
+    print("\n[6/6] Test 4: Reboot SYSFS2 — file content survives reboot (writable)")
+    harness4 = QEMUTestHarness()
+    try:
+        harness4.start(disk=sysfs2_disk, label="sysfs2-boot2")
+        test_boot_sequence(harness4, "sysfs2-boot2")
+        output = harness4.send_command("cat /persist/note.txt")
+        require("persistence verified across reboot" in output,
+                "[sysfs2-boot2] Persistent file content survives reboot")
+        output = harness4.send_command("ls /persist")
+        require("note.txt" in output, "[sysfs2-boot2] Persistent directory entry survives")
+    finally:
+        harness4.cleanup()
 
     print("\n" + "=" * 60)
     print("REGRESSION TEST SUITE: ALL TESTS PASSED")

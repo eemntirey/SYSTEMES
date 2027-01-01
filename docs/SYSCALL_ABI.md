@@ -137,6 +137,8 @@ Sémantique :
 - `EDEADLK` : double join détecté (le statut a déjà été consommé).
 - Pas de `WNOHANG` ni de timeout : un thread qui ne termine jamais garde l'attendant en attente (documenté).
 
+Le code de sortie *du processus* (tel que rapporté par le parent via `waitpid` et par le shell `[run] exited with status`) est celui du **thread initial** (TID 1), même si un clone termine plus tard avec un code différent. C'est ce que `sysfs`/shell affichent et `waitpid` retient.
+
 ### `SYS_EXEC` (numéro 14)
 
 `SYS_EXEC` remplace l'image du processus courant par un ELF64 chargé depuis le VFS. Le PID, la table de descripteurs, la réservation scheduler et l'adresse-space du noyau sont préservés ; seule l'adresse-space utilisateur, le point d'entrée et la pile utilisateur changent. En cas de succès le contrôle ne revient pas à l'image appelante : le chemin de retour `SYSCALL`/`SYSRET` reprend au point d'entrée de l'ELF sur sa nouvelle pile. En cas d'échec (fichier introuvable, ELF mal formé, manque de mémoire, ...), le processus courant continue et un `errno` négatif est retourné dans `RAX`. L'ELF chargé ne doit jamais combiner les permissions d'écriture et d'exécution sur une même page (W^X).

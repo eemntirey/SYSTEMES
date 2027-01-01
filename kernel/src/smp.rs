@@ -67,7 +67,7 @@ pub enum SmpBringUpError {
     NoApplicationProcessors,
     NoLowMemoryPage,
     TrampolineTooLarge,
-    Crash3Beyond4GiB,
+    Cr3Beyond4GiB,
     KernelEntryBeyond4GiB,
     LapicBaseBeyond4GiB,
     ApicIdOutOfRange,
@@ -479,7 +479,7 @@ unsafe fn bring_up_application_processors_inner(
     payload[..source.len()].copy_from_slice(source);
 
     if page_table_root > u32::MAX as u64 {
-        return Err(SmpBringUpError::Crash3Beyond4GiB);
+        return Err(SmpBringUpError::Cr3Beyond4GiB);
     }
     let kernel_entry = systemes_ap_entry as *const () as usize as u64;
     if kernel_entry > u32::MAX as u64 {

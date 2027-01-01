@@ -3,6 +3,10 @@
 
 //! Phase WP1.3b thread validation: SYS_JOIN (syscall 21) allows a thread to wait
 //! for another thread's termination and retrieve its exit code.
+//!
+//! All threads are created before any join, so the process does not transition
+//! to Exited prematurely when a non-parent thread exits while the parent is
+//! still running.
 
 use core::panic::PanicInfo;
 
@@ -81,7 +85,9 @@ pub extern "C" fn _start() -> ! {
         print("thread_join_test: PASS reject_nonexistent_tid\r\n");
     }
 
-    // --- Test 4: Create two threads with kernel-allocated stacks ---
+    // --- Test 4: Create three threads with kernel-allocated stacks ---
+    // All threads are created before any join, so the process stays Running
+    // while the parent joins each one individually.
     let tid1 = clone(thread1_entry as u64, 0);
     if tid1 <= 0 {
         failures += 1;
@@ -100,6 +106,16 @@ pub extern "C" fn _start() -> ! {
     }
     print("thread_join_test: tid2=");
     print_u64(tid2 as u64);
+    print("\r\n");
+
+    let tid3 = clone(thread3_entry as u64, 0);
+    if tid3 <= 0 {
+        failures += 1;
+        print("thread_join_test: FAIL clone_thread3\r\n");
+        exit(1);
+    }
+    print("thread_join_test: tid3=");
+    print_u64(tid3 as u64);
     print("\r\n");
 
     // --- Test 5: Join thread1 and retrieve exit code ---
@@ -136,64 +152,48 @@ pub extern "C" fn _start() -> ! {
         print("thread_join_test: PASS join_thread2 status=43\r\n");
     }
 
-    // --- Test 7: Double join on thread1 should fail with EDEADLK ---
+    // --- Test 7: Join thread3 and retrieve exit code ---
     let mut status3: u32 = 0;
-    let join3 = join(tid1 as u64, &mut status3 as *mut u32);
-    if join3 != EDEADLK {
+    let join3 = join(tid3 as u64, &mut status3 as *mut u32);
+    if join3 != 0 {
+        failures += 1;
+        print("thread_join_test: FAIL join_thread3 (got ");
+        print_u64(join3 as u64);
+        print(")\r\n");
+    } else if status3 != 44 {
+        failures += 1;
+        print("thread_join_test: FAIL join_thread3_status (got ");
+        print_u64(status3 as u64);
+        print(" expected 44)\r\n");
+    } else {
+        print("thread_join_test: PASS join_thread3 status=44\r\n");
+    }
+
+    // --- Test 8: Double join on thread1 should fail with EDEADLK ---
+    let mut status4: u32 = 0;
+    let join4 = join(tid1 as u64, &mut status4 as *mut u32);
+    if join4 != EDEADLK {
         failures += 1;
         print("thread_join_test: FAIL double_join_thread1 (got ");
-        print_u64(join3 as u64);
+        print_u64(join4 as u64);
         print(" expected EDEADLK)\r\n");
     } else {
         print("thread_join_test: PASS double_join_thread1 rejected\r\n");
     }
 
-    // --- Test 8: Create third thread, it exits independently ---
-    let tid3 = clone(thread3_entry as u64, 0);
-    if tid3 <= 0 {
-        failures += 1;
-        print("thread_join_test: FAIL clone_thread3\r\n");
-        exit(1);
-    }
-    print("thread_join_test: tid3=");
-    print_u64(tid3 as u64);
-    print("\r\n");
-
-    // Wait for thread3 to set its exit code flag
-    let mut waited = 0u64;
-    loop {
-        if unsafe { THREAD3_EXIT_CODE != 0 } {
-            break;
-        }
-        waited += 1;
-        if waited % 50000 == 0 {
-            let _ = yield_();
-        }
-        if waited > 5_000_000 {
-            failures += 1;
-            print("thread_join_test: FAIL timeout_waiting_thread3\r\n");
-            exit(1);
-        }
-    }
-
-    // --- Test 9: Join already-terminated thread3 and retrieve exit code ---
+    // --- Test 9: Double join on thread2 should fail with EDEADLK ---
     let mut status5: u32 = 0;
-    let join5 = join(tid3 as u64, &mut status5 as *mut u32);
-    if join5 != 0 {
+    let join5 = join(tid2 as u64, &mut status5 as *mut u32);
+    if join5 != EDEADLK {
         failures += 1;
-        print("thread_join_test: FAIL join_terminated_thread (got ");
+        print("thread_join_test: FAIL double_join_thread2 (got ");
         print_u64(join5 as u64);
-        print(")\r\n");
-    } else if status5 != 44 {
-        failures += 1;
-        print("thread_join_test: FAIL join_terminated_thread_status (got ");
-        print_u64(status5 as u64);
-        print(" expected 44)\r\n");
+        print(" expected EDEADLK)\r\n");
     } else {
-        print("thread_join_test: PASS join_terminated_thread status=44\r\n");
+        print("thread_join_test: PASS double_join_thread2 rejected\r\n");
     }
 
-    // --- Test 10: Double join on already-joined thread3 should fail ---
+    // --- Test 10: Double join on thread3 should fail with EDEADLK ---
     let mut status6: u32 = 0;
     let join6 = join(tid3 as u64, &mut status6 as *mut u32);
     if join6 != EDEADLK {
@@ -205,11 +205,42 @@ pub extern "C" fn _start() -> ! {
         print("thread_join_test: PASS double_join_thread3 rejected\r\n");
     }
 
-    // --- Test 11: Parent continues after all joins ---
+    // --- Test 11: Join with null status pointer (ignore exit code) ---
+    // Create a fourth thread that exits independently, then join with null status.
+    let tid4 = clone(thread1_entry as u64, 0);
+    if tid4 <= 0 {
+        failures += 1;
+        print("thread_join_test: FAIL clone_thread4\r\n");
+        exit(1);
+    }
+    print("thread_join_test: tid4=");
+    print_u64(tid4 as u64);
+    print("\r\n");
+
+    let join7 = join(tid4 as u64, core::ptr::null_mut());
+    if join7 != 0 {
+        failures += 1;
+        print("thread_join_test: FAIL join_null_status (got ");
+        print_u64(join7 as u64);
+        print(")\r\n");
+    } else {
+        print("thread_join_test: PASS join_null_status\r\n");
+    }
+
+    // --- Test 12: Parent continues after all joins ---
     print("thread_join_test: parent_continuing_after_joins\r\n");
 
-    // --- Test 12: Verify TIDs are distinct ---
-    if tid1 == tid2 || tid1 == tid3 || tid2 == tid3 {
+    // --- Test 13: Verify TIDs are distinct ---
+    let tids = [tid1, tid2, tid3, tid4];
+    let mut distinct = true;
+    for i in 0..tids.len() {
+        for j in (i + 1)..tids.len() {
+            if tids[i] == tids[j] {
+                distinct = false;
+            }
+        }
+    }
+    if !distinct {
         failures += 1;
         print("thread_join_test: FAIL tids_not_distinct\r\n");
     } else {

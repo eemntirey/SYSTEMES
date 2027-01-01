@@ -14,6 +14,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 #[cfg(any(feature = "qemu-ring3-smp-test", feature = "qemu-ring3-task-test"))]
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
+use crate::rootfs;
 
 const PRESENT: u64 = 1;
 const WRITABLE: u64 = 1 << 1;
@@ -73,6 +74,10 @@ pub enum AddressSpaceError {
     Ring3TaskResumedInUserMode,
     Ring3TaskObserverMissing,
     TlbShootdownTimeout,
+    /// Page-table allocation is not possible in host (`cfg(test)`) builds: there
+    /// is no identity-mapped address space to walk. Fail cleanly instead of
+    /// dereferencing test addresses.
+    UnsupportedOnHost,
 }
 
 #[cfg(feature = "qemu-ring3-test")]
@@ -288,42 +293,53 @@ impl AddressSpace {
         allocator: &mut PhysicalFrameAllocator,
         virtual_address: u64,
     ) -> Result<u64, AddressSpaceError> {
-        let stack_top = user_stack_page_top(virtual_address)?;
-        let frame = allocator
-            .allocate_frame()
-            .ok_or(AddressSpaceError::OutOfFrames)?;
-        if frame % PAGE_SIZE != 0 || frame >= IDENTITY_MAP_BYTES {
-            allocator
-                .free_frame(frame)
-                .map_err(|_| AddressSpaceError::FrameReleaseFailed)?;
-            return Err(if frame % PAGE_SIZE != 0 {
-                AddressSpaceError::InvalidFrameAlignment
-            } else {
-                AddressSpaceError::FrameOutsideIdentityWindow
-            });
+        #[cfg(test)]
+        {
+            // Host tests run at CPL3: the identity map does not exist, so no
+            // page table can be allocated or walked. Fail cleanly.
+            let _ = allocator;
+            let _ = user_stack_page_top(virtual_address)?;
+            return Err(AddressSpaceError::UnsupportedOnHost);
         }
+        #[cfg(not(test))]
+        {
+            let stack_top = user_stack_page_top(virtual_address)?;
+            let frame = allocator
+                .allocate_frame()
+                .ok_or(AddressSpaceError::OutOfFrames)?;
+            if frame % PAGE_SIZE != 0 || frame >= IDENTITY_MAP_BYTES {
+                allocator
+                    .free_frame(frame)
+                    .map_err(|_| AddressSpaceError::FrameReleaseFailed)?;
+                return Err(if frame % PAGE_SIZE != 0 {
+                    AddressSpaceError::InvalidFrameAlignment
+                } else {
+                    AddressSpaceError::FrameOutsideIdentityWindow
+                });
+            }
 
-        // SAFETY: The allocator returned a fresh frame inside the identity map.
-        unsafe { core::ptr::write_bytes(frame as *mut u8, 0, PAGE_SIZE as usize) };
-        // SAFETY: The caller guarantees a valid allocator and unused user mapping.
-        match unsafe {
-            self.map_user_page(
-                allocator,
-                virtual_address,
-                frame,
-                UserPagePermissions::ReadWriteNoExecute,
-            )
-        } {
-        Ok(()) => Ok(stack_top),
-        Err(error) => {
-            // map_user_page commits the user frame to `mappings` only after the
-            // PTE write succeeds, so on any error the allocator still owns it.
-            allocator
-                .free_frame(frame)
-                .map_err(|_| AddressSpaceError::FrameReleaseFailed)?;
-            Err(error)
+            // SAFETY: The allocator returned a fresh frame inside the identity map.
+            unsafe { core::ptr::write_bytes(frame as *mut u8, 0, PAGE_SIZE as usize) };
+            // SAFETY: The caller guarantees a valid allocator and unused user mapping.
+            match unsafe {
+                self.map_user_page(
+                    allocator,
+                    virtual_address,
+                    frame,
+                    UserPagePermissions::ReadWriteNoExecute,
+                )
+            } {
+                Ok(()) => Ok(stack_top),
+                Err(error) => {
+                    // map_user_page commits the user frame to `mappings` only after
+                    // the PTE write succeeds, so on any error the allocator still owns it.
+                    allocator
+                        .free_frame(frame)
+                        .map_err(|_| AddressSpaceError::FrameReleaseFailed)?;
+                    Err(error)
+                }
+            }
         }
-    }
     }
 
     fn record_owned_frame(&mut self, frame: u64) -> Result<(), AddressSpaceError> {
@@ -739,7 +755,8 @@ impl AddressSpace {
         self,
         allocator: &mut PhysicalFrameAllocator,
     ) -> Result<(), AddressSpaceError> {
-        if cr3_root(unsafe { read_cr3() }) == self.root {
+        let active_root = if cfg!(test) { 0 } else { cr3_root(unsafe { read_cr3() }) };
+        if active_root == self.root {
             return Err(AddressSpaceError::ActiveAddressSpace);
         }
         // Reclaim every user mapping frame first, then the page-table frames.

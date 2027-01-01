@@ -25,6 +25,19 @@ Ordre de travail :
 
 SMP complet reste différé jusqu'à validation des étapes A à F. Pour chaque PR : vérifier le HEAD exact, tous les check-runs et la CI complète.
 
+## Priorité immédiate — WP1.3b-FIX (avant WP1.4)
+
+Le contre-audit de WP1.3b a trouvé que le harnais QEMU déclarait PASS alors que `thread_join_test.elf` sortait avec le statut 43. Deux défauts racines, tous deux corrigés dans la branche `fix/wp1-3b-join-validation` :
+
+- **Noyau** : le code de sortie du processus retenu (et rapporté à `waitpid`/au shell) provenait du thread sortant en dernier, pas du thread initial (TID 1). Désormais : code de sortie du processus = code de sortie du thread initial.
+- **Observabilité** : le harnais acceptait un marqueur PASS du programme sans preuve de statut. Désormais : `run`/`exec` sans ligne `[run] exited with status` = échec ; tout statut non nul = échec ; `scripts/test_harness_status.py` verrouille le cas « statut 43 malgré marqueur PASS ».
+
+Tests hôte désormais exécutables : `cargo test --lib` (256 passés, 0 échoué) et `cargo test --lib --all-features` (296 passés, 0 échoué) ; règle adoptée : un test compilé n'est pas un test exécuté, et un test exécuté n'est pas nécessairement réussi.
+
+Défauts supplémentaires corrigés lors de l'exécution réelle des tests QEMU : `user_rsp` absent de `Ring3CpuState` (reprise de thread avec la pile d'un autre), course timer/publication de tâche, double mappage de pile explicite `SYS_CLONE`, fuite de slots scheduler et d'états de join au reap, trampoline SMP non réservé sur le build de production. Détail et preuves : `docs/WP1_3B_FIX_REPORT.md`.
+
+Limites restantes avant fusion : concurrence SMP réelle des threads Ring 3 non prouvée (avec `-smp 2`, l'AP 1 démarre mais les AP sont parkés et les threads restent BSP-affines) et CI complète sur rebuild frais — WP1.4 reste **bloquée** jusqu'à ce que ces preuves soient complètes.
+
 ## Prochaine priorité immédiate — WP 2.2 FAT32 lecture/écriture
 
 La consolidation du socle noyau (WP1.5b SYSFS2) est close sur `main` à `c0399263`. Le VFS inscriptible, le journal redo, la persistance deux boots et le backend virtio-blk sont livrés. Le prochain Work Package fonctionnel est :

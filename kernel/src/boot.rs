@@ -695,7 +695,7 @@ fn smp_failure_name(error: crate::smp::SmpBringUpError) -> &'static [u8] {
         BringUp::NoApplicationProcessors => b"no-application-processors",
         BringUp::NoLowMemoryPage => b"no-low-memory-page",
         BringUp::TrampolineTooLarge => b"trampoline-too-large",
-        BringUp::Crash3Beyond4GiB => b"cr3-beyond-4gib",
+        BringUp::Cr3Beyond4GiB => b"cr3-beyond-4gib",
         BringUp::KernelEntryBeyond4GiB => b"kernel-entry-beyond-4gib",
         BringUp::LapicBaseBeyond4GiB => b"lapic-base-beyond-4gib",
         BringUp::ApicIdOutOfRange => b"apic-id-out-of-range",
@@ -727,48 +727,79 @@ pub fn run_boot_pipeline(
             crate::BootInfoError::InvalidFramebuffer => b"invalid framebuffer geometry",
             crate::BootInfoError::InvalidMemoryMapDescriptor => b"invalid memory map descriptor",
         };
-        halt_with_message(msg);
+        if !handle_boot_failure(BootStage::UefiHandoff, SubsystemCriticality::Critical, msg) {
+            halt_with_message(msg);
+        }
     }
     unsafe { debug_write(b"SYSTEMES: UEFI memory map accepted\r\n") };
 
     // Stage 1: Memory Initialization
     let map_size = match usize::try_from(boot.memory_map_size) {
         Ok(s) => s,
-        Err(_) => halt_with_message(b"memory map size overflow"),
+        Err(_) => {
+            if !handle_boot_failure(BootStage::MemoryInit, SubsystemCriticality::Critical, b"memory map size overflow") {
+                halt_with_message(b"memory map size overflow");
+            }
+            // Unreachable, but needed for type inference
+            loop { unsafe { asm!("hlt", options(nomem, nostack)) }; }
+        }
     };
     let descriptor_size = match usize::try_from(boot.memory_map_descriptor_size) {
         Ok(s) => s,
-        Err(_) => halt_with_message(b"descriptor size overflow"),
+        Err(_) => {
+            if !handle_boot_failure(BootStage::MemoryInit, SubsystemCriticality::Critical, b"descriptor size overflow") {
+                halt_with_message(b"descriptor size overflow");
+            }
+            // Unreachable, but needed for type inference
+            loop { unsafe { asm!("hlt", options(nomem, nostack)) }; }
+        }
     };
     let memory_map = unsafe { core::slice::from_raw_parts(boot.memory_map_address as *const u8, map_size) };
     let mut frame_allocator = match init_frame_allocator(memory_map, descriptor_size) {
         Ok(a) => a,
-        Err(e) => halt_with_message(e.as_bytes()),
+        Err(e) => {
+            if !handle_boot_failure(BootStage::MemoryInit, SubsystemCriticality::Critical, e.as_bytes()) {
+                halt_with_message(e.as_bytes());
+            }
+            loop { unsafe { asm!("hlt", options(nomem, nostack)) }; }
+        }
     };
     let initial_free_pages = frame_allocator.free_pages();
     if let Err(e) = verify_frame_allocator(&mut frame_allocator, initial_free_pages) {
-        halt_with_message(e.as_bytes());
+        if !handle_boot_failure(BootStage::MemoryInit, SubsystemCriticality::Critical, e.as_bytes()) {
+            halt_with_message(e.as_bytes());
+        }
+        loop { unsafe { asm!("hlt", options(nomem, nostack)) }; }
     }
     unsafe { debug_write(b"SYSTEMES: physical frame allocator initialized\r\n") };
 
-    // Reserve SMP trampoline if needed
-    #[cfg(any(feature = "qemu-smp-test", feature = "qemu-ring3-task-test"))]
+    // Reserve SMP trampoline page before paging/AP bring-up on every build:
+    // AP bring-up needs this low-memory page regardless of test features.
     if let Err(e) = reserve_smp_trampoline(&mut frame_allocator) {
-        halt_with_message(e.as_bytes());
+        if !handle_boot_failure(BootStage::MemoryInit, SubsystemCriticality::Critical, e.as_bytes()) {
+            halt_with_message(e.as_bytes());
+        }
     } else {
         unsafe { debug_write(b"SYSTEMES: SMP trampoline frame reserved below 1 MiB\r\n") };
     }
 
     // Stage 2: CPU NX
     if let Err(e) = enable_cpu_nx() {
-        halt_with_message(e.as_bytes());
+        if !handle_boot_failure(BootStage::Paging, SubsystemCriticality::Critical, e.as_bytes()) {
+            halt_with_message(e.as_bytes());
+        }
     }
     unsafe { debug_write(b"SYSTEMES: CPU NX capability detected and EFER.NXE enabled\r\n") };
 
     // Stage 3: GDT/IDT/TSS/Syscall
     let bsp_cpu_index = match init_gdt_idt_tss() {
         Ok(idx) => idx,
-        Err(e) => halt_with_message(e.as_bytes()),
+        Err(e) => {
+            if !handle_boot_failure(BootStage::GdtIdtTss, SubsystemCriticality::Critical, e.as_bytes()) {
+                halt_with_message(e.as_bytes());
+            }
+            loop { unsafe { asm!("hlt", options(nomem, nostack)) }; }
+        }
     };
     unsafe { debug_write(b"SYSTEMES: GDT initialized\r\n") };
     unsafe { debug_write(b"SYSTEMES: IDT initialized for CPU exceptions 0..31\r\n") };
@@ -778,7 +809,12 @@ pub fn run_boot_pipeline(
     // Stage 4: Paging + Kernel W^X
     let page_table_root = match init_paging(&mut frame_allocator, bsp_cpu_index, kernel_regions) {
         Ok(root) => root,
-        Err(e) => halt_with_message(e.as_bytes()),
+        Err(e) => {
+            if !handle_boot_failure(BootStage::Paging, SubsystemCriticality::Critical, e.as_bytes()) {
+                halt_with_message(e.as_bytes());
+            }
+            loop { unsafe { asm!("hlt", options(nomem, nostack)) }; }
+        }
     };
     let kernel_root = page_table_root;
     unsafe { debug_write(b"SYSTEMES: kernel code RX, rodata R-NX, data and BSS RW-NX\r\n") };
@@ -789,7 +825,12 @@ pub fn run_boot_pipeline(
     // Stage 5: Supervisor Protection (SMEP/SMAP)
     let supervisor_protection = match init_supervisor_protection() {
         Ok(f) => f,
-        Err(e) => halt_with_message(e.as_bytes()),
+        Err(e) => {
+            if !handle_boot_failure(BootStage::KernelProtection, SubsystemCriticality::Critical, e.as_bytes()) {
+                halt_with_message(e.as_bytes());
+            }
+            loop { unsafe { asm!("hlt", options(nomem, nostack)) }; }
+        }
     };
     unsafe { debug_write(b"SYSTEMES: supervisor access protection smep=") };
     unsafe { debug_write(if supervisor_protection.smep { b"1" } else { b"0" }) };
@@ -799,7 +840,9 @@ pub fn run_boot_pipeline(
 
     // Stage 6: Kernel Heap
     if let Err(e) = init_kernel_heap() {
-        halt_with_message(e.as_bytes());
+        if !handle_boot_failure(BootStage::KernelHeap, SubsystemCriticality::Critical, e.as_bytes()) {
+            halt_with_message(e.as_bytes());
+        }
     }
     unsafe { debug_write(b"SYSTEMES: 1 MiB dynamic kernel heap initialized\r\n") };
 
@@ -898,6 +941,9 @@ pub fn run_boot_pipeline(
     {
         // Production: launch interactive shell
         ctx.advance_stage(BootStage::InteractiveShell);
+        // E2E contract: the validation harnesses wait for this marker before
+        // driving the shell over the serial console.
+        unsafe { debug_write(b"SYSTEMES: starting interactive shell\r\n") };
         let mut shell_ctx = crate::userland::shell::ShellContext {
             kernel_root: page_table_root,
             boot_free_pages: initial_free_pages,

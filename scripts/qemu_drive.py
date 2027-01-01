@@ -33,7 +33,7 @@ def find_firmware() -> tuple[Path, Path]:
 def run_qemu(esp: Path, disk: Path | None, commands: list[bytes], boot_delay: float,
              timeout: float, debug_log: Path, firmware: tuple[Path, Path],
              port: int = 4555, iso: Path | None = None,
-             wait_prompt: bool = False) -> tuple[int, bytes]:
+             wait_prompt: bool = False, extra_args: list[str] | None = None) -> tuple[int, bytes]:
     code, vars_src = firmware
     out_dir = debug_log.parent
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -59,11 +59,12 @@ def run_qemu(esp: Path, disk: Path | None, commands: list[bytes], boot_delay: fl
         "-serial", f"tcp:127.0.0.1:{port},server,nowait", "-monitor", "none",
         "-debugcon", f"file:{rel(debug_log)}", "-global", "isa-debugcon.iobase=0xe9",
         "-display", "none", "-no-reboot", "-no-shutdown",
+        *(extra_args or []),
     ]
     if disk is not None:
         cmd += [
             "-drive", f"if=none,id=virtio-disk,file={rel(disk)},format=raw",
-            "-device", "virtio-blk-pci,drive=virtio-disk,disable-modern=on",
+            "-device", "virtio-blk-pci,drive=virtio-disk",
         ]
     qemu_log = open(debug_log.parent / "qemu-host.log", "wb")
     proc = subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=qemu_log,

@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -69,6 +70,39 @@ BOOT_MARKERS = {
 }
 
 SHELL_PROMPT = b"systemes>"
+
+EXIT_STATUS_PATTERN = re.compile(r"(?:\[run\]|\[exec\]) exited with status (-?\d+)")
+
+
+def is_program_command(command: str) -> bool:
+    """True when the shell command launches a Ring 3 program (reports a status)."""
+    stripped = command.strip()
+    return stripped.startswith("run ") or stripped.startswith("exec ")
+
+
+def command_exit_statuses(output: str) -> List[int]:
+    """Parse every program exit status line emitted by the kernel shell."""
+    return [int(match.group(1)) for match in EXIT_STATUS_PATTERN.finditer(output)]
+
+
+def verify_command_exit_status(command: str, output: str) -> Tuple[bool, str]:
+    """Evaluate whether a shell command is evidence of a clean (status 0) run.
+
+    Program launches (`run`/`exec`) MUST report an exit status and it must be 0.
+    A missing status line is a failure: absence of evidence is not success.
+    Non-program shell commands have no exit-status line and are not judged here.
+    """
+    statuses = command_exit_statuses(output)
+    if not statuses:
+        if is_program_command(command):
+            return False, f"FAIL: no exit status reported for command: {command}"
+        return True, f"PASS: shell command without program exit status: {command}"
+    nonzero = [status for status in statuses if status != 0]
+    if nonzero:
+        return False, (
+            f"FAIL: command '{command}' exited with status {nonzero[-1]} (expected 0)"
+        )
+    return True, f"PASS: command '{command}' exited with status 0"
 
 
 @dataclass
@@ -164,11 +198,23 @@ class QEMUTestHarness:
 
     def _create_temp_firmware(self, code: bytes, vars_: bytes) -> Tuple[Path, Path]:
         """Create temporary firmware files for QEMU."""
-        code_path = Path(tempfile.mktemp(prefix="OVMF_CODE_", suffix=".fd"))
-        vars_path = Path(tempfile.mktemp(prefix="OVMF_VARS_", suffix=".fd"))
-        code_path.write_bytes(code)
-        vars_path.write_bytes(vars_)
-        return code_path, vars_path
+        # Use NamedTemporaryFile with delete=False for explicit cleanup control
+        code_fd, code_path_str = tempfile.mkstemp(prefix="OVMF_CODE_", suffix=".fd")
+        vars_fd, vars_path_str = tempfile.mkstemp(prefix="OVMF_VARS_", suffix=".fd")
+        try:
+            with os.fdopen(code_fd, 'wb') as f:
+                f.write(code)
+            with os.fdopen(vars_fd, 'wb') as f:
+                f.write(vars_)
+        except Exception:
+            # Cleanup on failure
+            for p in (code_path_str, vars_path_str):
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+            raise
+        return Path(code_path_str), Path(vars_path_str)
 
     def start(
         self,
@@ -449,6 +495,19 @@ class QEMUTestHarness:
             serial_output=serial,
         )
 
+    def check_command_exit_status(self, command: str, output: str) -> bool:
+        """
+        Verify that a program command exited with status 0.
+
+        Parses the '[run] exited with status N' / '[exec] exited with status N'
+        line emitted by the kernel shell. For `run`/`exec` a missing status line
+        is a failure (no evidence of success); any non-zero status is a failure.
+        Plain shell commands do not emit a status line and are not judged here.
+        """
+        ok, message = verify_command_exit_status(command, output)
+        print(message)
+        return ok
+
     def reboot(self, disk: Optional[Path] = None, iso: bool = False) -> None:
         """Reboot QEMU by terminating and restarting."""
         self.cleanup_qemu()
@@ -528,6 +587,8 @@ def run_qemu_test(
         for cmd in commands:
             output = harness.send_command(cmd)
             serial_parts.append(output)
+            if not harness.check_command_exit_status(cmd, output):
+                return False, "".join(serial_parts), harness.get_debug_log()
 
         return True, "".join(serial_parts), harness.get_debug_log()
 
@@ -561,11 +622,17 @@ if __name__ == "__main__":
                 sys.exit(1)
         
         if args.cmd:
+            all_ok = True
             for cmd in args.cmd:
                 output = harness.send_command(cmd)
                 print(f"$ {cmd}")
                 print(output)
-        
+                if not harness.check_command_exit_status(cmd, output):
+                    all_ok = False
+            if not all_ok:
+                print("TEST RESULT: FAIL - one or more commands exited non-zero")
+                sys.exit(1)
+
         print("TEST RESULT: PASS")
     except Exception as e:
         print(f"TEST RESULT: FAIL - {e}")

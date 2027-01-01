@@ -6,6 +6,7 @@
 //! inversion. Reservation and publication are separate steps: a task is never
 //! runnable until its full Ring 3 context has been built.
 
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::{
@@ -388,6 +389,7 @@ fn take_wait_status(parent: u32, pid: i64) -> Option<(u32, u32)> {
 /// waiting for a specific thread (by TID) in the same process to terminate.
 #[derive(Clone, Copy, Debug)]
 struct ThreadJoinEntry {
+    pid: u32,
     target_tid: u32,
     waiter: Ring3TaskHandle,
 }
@@ -395,29 +397,54 @@ struct ThreadJoinEntry {
 static THREAD_JOIN_QUEUE: SpinLock<[Option<ThreadJoinEntry>; MAX_THREADS_PER_PROCESS * MAX_PROCESSES]> =
     SpinLock::new([None; MAX_THREADS_PER_PROCESS * MAX_PROCESSES]);
 
-/// Register the current task as a waiter for `target_tid` in the current process.
-fn register_thread_join_wait(target_tid: u32, waiter: Ring3TaskHandle) -> Result<(), ProcessError> {
+/// Register the current task as a waiter for `target_tid` in `pid`.
+fn register_thread_join_wait(
+    pid: u32,
+    target_tid: u32,
+    waiter: Ring3TaskHandle,
+) -> Result<(), ProcessError> {
     let mut queue = THREAD_JOIN_QUEUE.lock();
     let slot = queue
         .iter_mut()
         .find(|slot| slot.is_none())
         .ok_or(ProcessError::TableFull)?;
-    *slot = Some(ThreadJoinEntry { target_tid, waiter });
+    *slot = Some(ThreadJoinEntry { pid, target_tid, waiter });
     Ok(())
 }
 
-/// Wake every task waiting for `target_tid` in the context of the current process.
+/// Wake every task waiting for `target_tid` in the context of `pid`.
 /// Called when the target thread exits so a blocked `join` can resume and collect
-/// the exit code.
-pub fn wake_thread_join_waiters_for(_pid: u32, target_tid: u32) {
+/// the exit code. Entries belonging to other processes are preserved: TIDs are
+/// per-process, so `(pid, target_tid)` is the identity of a join target.
+pub fn wake_thread_join_waiters_for(pid: u32, target_tid: u32) {
     let mut queue = THREAD_JOIN_QUEUE.lock();
     for entry in queue.iter_mut() {
         if let Some(waiter) = entry.take() {
-            if waiter.target_tid == target_tid {
+            if waiter.pid == pid && waiter.target_tid == target_tid {
                 let _ = scheduler::wake_task(waiter.waiter.task_id());
             } else {
                 *entry = Some(waiter);
             }
+        }
+    }
+}
+
+/// Remove every join waiter and retained join status belonging to `pid`.
+/// Called when the process is reaped so a terminated process can never leave
+/// stale entries behind in the bounded join tables.
+pub fn purge_thread_join_state(pid: u32) {
+    {
+        let mut queue = THREAD_JOIN_QUEUE.lock();
+        for entry in queue.iter_mut() {
+            if entry.is_some_and(|waiter| waiter.pid == pid) {
+                *entry = None;
+            }
+        }
+    }
+    let mut table = THREAD_JOIN_STATUS.lock();
+    for entry in table.iter_mut() {
+        if entry.is_some_and(|status| status.pid == pid) {
+            *entry = None;
         }
     }
 }
@@ -815,7 +842,9 @@ pub fn join_thread(
         if let Some(thandle) = target_handle {
             let queue = THREAD_JOIN_QUEUE.lock();
             if queue.iter().any(|entry| {
-                entry.as_ref().is_some_and(|e| e.target_tid == current_thread.tid && e.waiter == thandle)
+                entry.as_ref().is_some_and(|e| {
+                    e.pid == pid && e.target_tid == current_thread.tid && e.waiter == thandle
+                })
             }) {
                 return Err(ProcessError::Deadlock);
             }
@@ -848,7 +877,7 @@ pub fn join_thread(
     }
 
     // Target thread is still running: register as waiter and block.
-    register_thread_join_wait(target_tid, handle)?;
+    register_thread_join_wait(pid, target_tid, handle)?;
 
     // Re-check after registration in case the thread exited in the meantime.
     if let Some((_, code)) = take_thread_join_status(pid, target_tid) {
@@ -1026,11 +1055,24 @@ pub fn reserve_process_thread(
             let tid = process.next_tid;
             let next_tid = tid.checked_add(1).ok_or(ProcessError::ThreadIdExhausted)?;
             let address_space = process.address_space.as_mut().ok_or(ProcessError::InvalidState)?;
-            // SAFETY: The process owns this address space; allocator frames and
-            // page tables are identity-mapped by the active kernel root.
-            let user_stack = unsafe {
-                address_space.allocate_user_stack_page(allocator, stack_virtual_address)
-            }.map_err(ProcessError::AddressSpace)?;
+            // A caller-supplied stack page (SYS_CLONE with an explicit mapped
+            // stack) already exists in the address space: keep it and only
+            // compute its top. The kernel-allocated path (stack == 0) maps a
+            // fresh page here.
+            let user_stack = if address_space
+                .range_is_free(stack_virtual_address, crate::memory::PAGE_SIZE)
+            {
+                // SAFETY: The process owns this address space; allocator frames and
+                // page tables are identity-mapped by the active kernel root.
+                unsafe {
+                    address_space.allocate_user_stack_page(allocator, stack_virtual_address)
+                }.map_err(ProcessError::AddressSpace)?
+            } else {
+                stack_virtual_address
+                    .checked_add(crate::memory::PAGE_SIZE)
+                    .filter(|top| *top <= crate::address_space::USER_LIMIT)
+                    .ok_or(ProcessError::AddressSpace(AddressSpaceError::InvalidUserAddress))?
+            };
             process.threads[slot] = Some(ProcessThread {
                 tid,
                 state: ThreadState::Prepared,
@@ -1069,20 +1111,30 @@ pub fn publish_process_thread(
     if !allowed {
         return Err(ProcessError::TaskNotReserved);
     }
-    scheduler::publish_ring3_task(handle, saved_rsp).map_err(ProcessError::Scheduler)?;
-    let mut table = PROCESS_TABLE.lock();
-    let process = table.get_mut(pid).ok_or(ProcessError::NotFound)?;
-    let thread = process.threads.iter_mut().flatten()
-        .find(|thread| thread.task == handle)
-        .ok_or(ProcessError::TaskNotReserved)?;
-    if thread.state != ThreadState::Prepared {
-        return Err(ProcessError::InvalidState);
+    // Same publication race as publish_process_task: the scheduler slot must not
+    // become runnable while the process thread record still says Prepared.
+    let flags = irq_save_disable_flags();
+    if let Err(error) = scheduler::publish_ring3_task(handle, saved_rsp) {
+        irq_restore_flags(flags);
+        return Err(ProcessError::Scheduler(error));
     }
-    thread.state = ThreadState::Runnable;
-    if process.state == ProcessState::Prepared {
-        process.state = ProcessState::Runnable;
-    }
-    Ok(())
+    let result = (|| -> Result<(), ProcessError> {
+        let mut table = PROCESS_TABLE.lock();
+        let process = table.get_mut(pid).ok_or(ProcessError::NotFound)?;
+        let thread = process.threads.iter_mut().flatten()
+            .find(|thread| thread.task == handle)
+            .ok_or(ProcessError::TaskNotReserved)?;
+        if thread.state != ThreadState::Prepared {
+            return Err(ProcessError::InvalidState);
+        }
+        thread.state = ThreadState::Runnable;
+        if process.state == ProcessState::Prepared {
+            process.state = ProcessState::Runnable;
+        }
+        Ok(())
+    })();
+    irq_restore_flags(flags);
+    result
 }
 
 /// Mark a specific process thread as executing on its owning CPU.
@@ -1179,6 +1231,39 @@ fn halt_invalid_process_thread() -> ! {
     }
 }
 
+/// Save the interrupt flag and disable interrupts on the current CPU.
+/// Host tests run at CPL3 and must not execute `cli`/`sti`.
+fn irq_save_disable_flags() -> u64 {
+    #[cfg(test)]
+    {
+        0
+    }
+    #[cfg(not(test))]
+    {
+        let flags: u64;
+        // SAFETY: CPL0 kernel code; the caller restores IF via irq_restore_flags.
+        unsafe {
+            core::arch::asm!("pushfq; pop {}", out(reg) flags, options(nomem));
+            core::arch::asm!("cli", options(nomem, nostack));
+        }
+        flags
+    }
+}
+
+fn irq_restore_flags(flags: u64) {
+    #[cfg(not(test))]
+    {
+        if flags & (1 << 9) != 0 {
+            // SAFETY: Restores the interrupt flag captured by irq_save_disable_flags.
+            unsafe { core::arch::asm!("sti", options(nomem, nostack)); }
+        }
+    }
+    #[cfg(test)]
+    {
+        let _ = flags;
+    }
+}
+
 /// Publish only after the caller has built the complete initial interrupt frame
 /// on the reserved task's pinned kernel stack.
 pub fn publish_process_task(pid: u32, saved_rsp: usize) -> Result<(), ProcessError> {
@@ -1203,24 +1288,34 @@ pub fn publish_process_task(pid: u32, saved_rsp: usize) -> Result<(), ProcessErr
         return Err(ProcessError::Scheduler(error));
     }
 
+    // A timer interrupt between making the scheduler task runnable and
+    // publishing Runnable in the process table would let the new task run while
+    // its process record still looks unpublished. Mask interrupts across the
+    // two publications on this CPU; the task is CPU-affine to this CPU.
+    let flags = irq_save_disable_flags();
     if let Err(error) = scheduler::publish_ring3_task(handle, saved_rsp) {
         if let Some(process) = PROCESS_TABLE.lock().get_mut(pid) {
             if process.task == Some(handle) && process.state == ProcessState::Publishing {
                 process.state = ProcessState::Prepared;
             }
         }
+        irq_restore_flags(flags);
         return Err(ProcessError::Scheduler(error));
     }
 
-    if let Some(process) = PROCESS_TABLE.lock().get_mut(pid) {
+    let result = if let Some(process) = PROCESS_TABLE.lock().get_mut(pid) {
         if process.task == Some(handle) && process.state == ProcessState::Publishing {
             process.state = ProcessState::Runnable;
             if let Some(thread) = process.threads.iter_mut().flatten().find(|thread| thread.task == handle) { thread.state = ThreadState::Runnable; }
-            return Ok(());
+            Ok(())
+        } else {
+            Err(ProcessError::InvalidState)
         }
-    }
-
-    Err(ProcessError::InvalidState)
+    } else {
+        Err(ProcessError::InvalidState)
+    };
+    irq_restore_flags(flags);
+    result
 }
 
 /// Cancel a reservation only while its process remains unpublished.
@@ -1335,13 +1430,23 @@ pub fn mark_thread_exited(
     let all_exited = process.threads.iter().flatten().all(|thread| thread.state == ThreadState::Exited);
     if all_exited {
         process.state = ProcessState::Exited;
-        process.exit_code = Some(exit_code);
+        // The process exit code is the initial thread's exit code. Using the
+        // exit code of whichever sibling happened to exit last would leak a
+        // non-zero clone code (e.g. 43) to the parent/shell as the process
+        // status even though the main thread exited cleanly.
+        let process_exit_code = process.threads.iter().flatten()
+            .find(|thread| thread.tid == 1)
+            .and_then(|thread| thread.exit_code)
+            .unwrap_or(exit_code);
+        process.exit_code = Some(process_exit_code);
         // Retain the status for the parent's `waitpid` even after the deferred
         // reaper removes this record. Lock order: PROCESS_TABLE -> WAIT_STATUS.
-        record_wait_status(pid, process.ppid, exit_code);
-    }
-    if CURRENT_PID[cpu_index].load(Ordering::Acquire) == pid {
-        CURRENT_PID[cpu_index].store(0, Ordering::Release);
+        record_wait_status(pid, process.ppid, process_exit_code);
+        // Only clear CURRENT_PID when the process is actually exiting; sibling
+        // threads may still be running on this CPU.
+        if CURRENT_PID[cpu_index].load(Ordering::Acquire) == pid {
+            CURRENT_PID[cpu_index].store(0, Ordering::Release);
+        }
     }
     drop(table);
 
@@ -1363,17 +1468,22 @@ pub fn reap_process(
         if process.state != ProcessState::Exited {
             return Err(ProcessError::InvalidState);
         }
+        let active_root = if cfg!(test) { 0 } else { cr3_root(unsafe { read_cr3() }) };
         if process.pin_count.load(Ordering::Acquire) != 0
             || process.active_cpu_mask.load(Ordering::Acquire) != 0
             || process
                 .address_space_root()
-                .is_some_and(|root| cr3_root(unsafe { read_cr3() }) == root)
+                .is_some_and(|root| active_root == root)
         {
             return Err(ProcessError::ActiveAddressSpace);
         }
         // Close the pin gate while holding the same registry lock used by pin_process.
         process.closing.store(true, Ordering::Release);
-        table.remove(pid).ok_or(ProcessError::NotFound)?
+        let removed = table.remove(pid).ok_or(ProcessError::NotFound)?;
+        drop(table);
+        // The process is gone: release any join state still retained for it.
+        purge_thread_join_state(pid);
+        removed
     };
     let handles = process.file_table.lock().take_all();
     let _ = rootfs::with_root(|vfs| {
@@ -1381,9 +1491,20 @@ pub fn reap_process(
             let _ = vfs.close(handle);
         }
     });
+    let thread_handles: Vec<Ring3TaskHandle> = process
+        .threads
+        .iter()
+        .flatten()
+        .map(|thread| thread.task)
+        .collect();
     let space = process.address_space.take().ok_or(ProcessError::InvalidState)?;
     // SAFETY: The active CR3 was checked above and the caller owns the allocator.
     unsafe { space.destroy(allocator).map_err(ProcessError::AddressSpace)? }
+    // Release every scheduler slot owned by the reaped process so later
+    // processes/threads can reuse them.
+    for handle in thread_handles {
+        let _ = scheduler::release_ring3_task(handle);
+    }
     Ok(())
 }
 
@@ -1592,6 +1713,17 @@ fn destroy_reaped_process(
     // SAFETY: pins and the active CPU mask were checked before destruction, and
     // the shootdown acknowledged every CPU in the snapshot mask.
     unsafe { space.destroy(allocator).map_err(ProcessError::AddressSpace)? }
+    // A reaped process owns no further join state or scheduler task slots.
+    let thread_handles: Vec<Ring3TaskHandle> = process
+        .threads
+        .iter()
+        .flatten()
+        .map(|thread| thread.task)
+        .collect();
+    purge_thread_join_state(pid);
+    for handle in thread_handles {
+        let _ = scheduler::release_ring3_task(handle);
+    }
     Ok(())
 }
 
@@ -2191,20 +2323,32 @@ mod tests {
         scheduler::reset_for_process_test();
     }
 
-    /// Minimal UEFI-style memory map providing a few free frames for tests that
-    /// need to allocate a thread stack page.
-    fn test_allocator() -> crate::memory::PhysicalFrameAllocator {
-        let mut map = [0u8; 40];
-        map[0..4].copy_from_slice(&7u32.to_le_bytes());
-        map[8..16].copy_from_slice(&0x100000u64.to_le_bytes());
-        map[24..32].copy_from_slice(&4u64.to_le_bytes());
-        crate::memory::PhysicalFrameAllocator::from_uefi_memory_map(&map, 40).unwrap()
+    /// Add a second runnable thread to `pid` without touching page tables.
+    /// Host tests cannot allocate user stacks (there is no identity-mapped page
+    /// table root), so the thread record and scheduler reservation are created
+    /// directly while preserving the production thread lifecycle contract.
+    fn add_test_thread(pid: u32) -> (u32, Ring3TaskHandle) {
+        let handle = scheduler::reserve_ring3_task(next_context_ref()).unwrap();
+        let mut table = PROCESS_TABLE.lock();
+        let process = table.get_mut(pid).unwrap();
+        let slot = process.threads.iter().position(Option::is_none).unwrap();
+        let tid = process.next_tid;
+        process.next_tid = tid.checked_add(1).unwrap();
+        process.threads[slot] = Some(ProcessThread {
+            tid,
+            state: ThreadState::Prepared,
+            task: handle,
+            user_entry: 0xD000,
+            user_stack: 0xE000,
+            exit_code: None,
+        });
+        (tid, handle)
     }
 
-    /// Create a process with one thread, then add a second thread to it.
-    fn setup_two_threads() -> (u32, Ring3TaskHandle, Ring3TaskHandle, u32) {
+    /// Create a process with one thread, then add and publish a second thread.
+    fn setup_two_threads_with_parent(ppid: u32) -> (u32, Ring3TaskHandle, Ring3TaskHandle, u32) {
         let (pid, handle1) = create_process_with_task(
-            0,
+            ppid,
             AddressSpace::for_test(0xA000),
             0xB000,
             0xC000,
@@ -2215,13 +2359,15 @@ mod tests {
         publish_process_task(pid, saved_rsp1).unwrap();
         activate_process(0, pid).unwrap();
 
-        let mut allocator = test_allocator();
-        let (tid2, handle2) = reserve_process_thread(pid, 0xD000, 0xE000, &mut allocator)
-            .unwrap();
+        let (tid2, handle2) = add_test_thread(pid);
         let saved_rsp2 = prepare_process_thread(pid, handle2).unwrap();
-        publish_process_task(pid, saved_rsp2).unwrap();
+        publish_process_thread(pid, handle2, saved_rsp2).unwrap();
 
         (pid, handle1, handle2, tid2)
+    }
+
+    fn setup_two_threads() -> (u32, Ring3TaskHandle, Ring3TaskHandle, u32) {
+        setup_two_threads_with_parent(0)
     }
 
     #[test]
@@ -2287,7 +2433,7 @@ mod tests {
         let (pid, handle1, handle2, tid2) = setup_two_threads();
 
         // Thread 1 is registered as waiting for thread 2.
-        register_thread_join_wait(tid2, handle1).unwrap();
+        register_thread_join_wait(pid, tid2, handle1).unwrap();
 
         // Thread 2 attempts to join thread 1: mutual wait cycle detected.
         assert_eq!(join_thread(0, pid, handle2, 1), Err(ProcessError::Deadlock));
@@ -2295,22 +2441,135 @@ mod tests {
     }
 
     #[test]
-    fn join_thread_blocks_until_target_exits_then_collects() {
+    fn join_waiter_is_released_and_status_retained_when_target_exits() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        prepare_scheduler();
+
+        let (pid, handle1, handle2, tid2) = setup_two_threads();
+
+        // Thread 1 blocks waiting for thread 2.
+        register_thread_join_wait(pid, tid2, handle1).unwrap();
+        assert!(THREAD_JOIN_QUEUE.lock().iter().any(Option::is_some));
+
+        // Thread 2 exits with 43: the waiter entry is removed (no leak in the
+        // bounded queue) and the status is retained for exactly one collection.
+        assert_eq!(mark_thread_exited(0, pid, handle2, 43), Ok(false));
+        assert!(THREAD_JOIN_QUEUE.lock().iter().all(Option::is_none));
+        assert_eq!(take_thread_join_status(pid, tid2), Some((tid2, 43)));
+        assert_eq!(take_thread_join_status(pid, tid2), None);
+        scheduler::reset_for_process_test();
+    }
+
+    #[test]
+    fn join_waiter_for_another_process_is_preserved() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        prepare_scheduler();
+
+        let (pid_a, _handle_a1, handle_a2, tid_a2) = setup_two_threads();
+        let (pid_b, handle_b1, handle_b2, tid_b2) = setup_two_threads();
+
+        // Same numeric TID in two processes: waking A's tid must not consume B's waiter.
+        assert_eq!(tid_a2, tid_b2);
+        register_thread_join_wait(pid_b, tid_b2, handle_b1).unwrap();
+
+        assert_eq!(mark_thread_exited(0, pid_a, handle_a2, 7), Ok(false));
+        assert!(THREAD_JOIN_QUEUE.lock().iter().flatten().any(|entry| {
+            entry.pid == pid_b && entry.target_tid == tid_b2 && entry.waiter == handle_b1
+        }));
+
+        // B's waiter is still registered and B's status was not recorded by A.
+        assert_eq!(take_thread_join_status(pid_a, tid_a2), Some((tid_a2, 7)));
+        assert_eq!(take_thread_join_status(pid_b, tid_b2), None);
+
+        // B's exit now wakes its own waiter and records its own status.
+        assert_eq!(mark_thread_exited(0, pid_b, handle_b2, 9), Ok(false));
+        assert!(THREAD_JOIN_QUEUE.lock().iter().all(Option::is_none));
+        assert_eq!(take_thread_join_status(pid_b, tid_b2), Some((tid_b2, 9)));
+        scheduler::reset_for_process_test();
+    }
+
+    #[test]
+    fn reap_purges_thread_join_state_for_the_process() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        prepare_scheduler();
+
+        let (pid, handle1, handle2, tid2) = setup_two_threads();
+
+        // Thread 2 exits with a retained status; thread 1 remains alive.
+        assert_eq!(mark_thread_exited(0, pid, handle2, 44), Ok(false));
+        assert_eq!(take_thread_join_status(pid, tid2), Some((tid2, 44)));
+
+        // Reap the process after the final thread exits. The final thread's own
+        // join status is retained until the process is removed.
+        assert_eq!(mark_thread_exited(0, pid, handle1, 0), Ok(true));
+        record_thread_join_status(pid, tid2, 44);
+        assert!(THREAD_JOIN_STATUS.lock().iter().any(Option::is_some));
+
+        let mut allocator = crate::memory::PhysicalFrameAllocator::empty();
+        assert_eq!(reap_process(pid, &mut allocator), Ok(()));
+        // The removed process leaves no retained join state behind.
+        assert!(THREAD_JOIN_QUEUE.lock().iter().all(Option::is_none));
+        assert!(THREAD_JOIN_STATUS.lock().iter().all(Option::is_none));
+        assert!(PROCESS_TABLE.lock().get(pid).is_none());
+        scheduler::reset_for_process_test();
+    }
+
+    #[test]
+    fn reap_releases_ring3_task_slots_for_reuse() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        prepare_scheduler();
+
+        let (pid, handle1, handle2, _tid2) = setup_two_threads();
+        assert_eq!(handle1.task_id().0, 1);
+        assert_eq!(handle2.task_id().0, 2);
+
+        assert_eq!(mark_thread_exited(0, pid, handle1, 0), Ok(false));
+        assert_eq!(mark_thread_exited(0, pid, handle2, 0), Ok(true));
+        let mut allocator = crate::memory::PhysicalFrameAllocator::empty();
+        assert_eq!(reap_process(pid, &mut allocator), Ok(()));
+
+        // Both terminal task slots are released and the lowest free slot is
+        // immediately reusable by a later process/thread.
+        let reused = scheduler::reserve_ring3_task(next_context_ref()).unwrap();
+        assert_eq!(reused.task_id().0, 1);
+        scheduler::cancel_ring3_reservation(reused).unwrap();
+        scheduler::reset_for_process_test();
+    }
+
+    #[test]
+    fn final_sibling_exit_does_not_mask_initial_threads_exit_code() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        prepare_scheduler();
+
+        // Parent pid 5 so the retained waitpid status is observable.
+        let (pid, handle1, handle2, _tid2) = setup_two_threads_with_parent(5);
+
+        // Initial thread exits with 0 first; sibling remains.
+        assert_eq!(mark_thread_exited(0, pid, handle1, 0), Ok(false));
+        assert_eq!(process_state(pid), Some(ProcessState::Running));
+        // The final sibling exits with 43 — this exact code leaked to the shell
+        // as the process exit code before the fix.
+        assert_eq!(mark_thread_exited(0, pid, handle2, 43), Ok(true));
+        assert_eq!(process_state(pid), Some(ProcessState::Exited));
+        // The process exit code and the retained waitpid status must come from
+        // the initial thread (0), not from the last-exiting sibling (43).
+        assert_eq!(process_exit_code(pid), Some(0));
+        assert_eq!(take_wait_status(5, pid as i64), Some((pid, 0)));
+        scheduler::reset_for_process_test();
+    }
+
+    #[test]
+    fn initial_thread_exits_last_keeps_its_own_exit_code() {
         let _guard = TEST_LOCK.lock().unwrap();
         prepare_scheduler();
 
         let (pid, handle1, handle2, _tid2) = setup_two_threads();
 
-        // Thread 2 calls join on thread 1 which is still running. Thread 2 is
-        // the alternate runnable task, so block_current succeeds.
-        let result = join_thread(0, pid, handle2, 1);
-        // Since there is no concurrent execution in the test harness, thread 1
-        // never exits on its own; the join blocks and yields. We verify the
-        // call does not immediately return an error by checking it blocks.
-        // In a real system, wake_thread_join_waiters_for would resume it.
-        // Here we just confirm the function entered the blocking path without
-        // an upfront error (no NotFound, InvalidState, or Deadlock).
-        assert!(result.is_err() || matches!(result, Ok(_)));
+        // Sibling exits with 43 first; initial thread exits with 0 last.
+        assert_eq!(mark_thread_exited(0, pid, handle2, 43), Ok(false));
+        assert_eq!(mark_thread_exited(0, pid, handle1, 0), Ok(true));
+        assert_eq!(process_state(pid), Some(ProcessState::Exited));
+        assert_eq!(process_exit_code(pid), Some(0));
         scheduler::reset_for_process_test();
     }
 
@@ -2328,9 +2587,11 @@ mod tests {
         assert_eq!(process_thread(pid, 2).unwrap().state, ThreadState::Runnable);
 
         // Thread 2 exits; now all threads exited, process enters Exited.
+        // The process status is the initial thread's status (10), not the
+        // last-exiting sibling's (20).
         assert_eq!(mark_thread_exited(0, pid, handle2, 20), Ok(true));
         assert_eq!(process_state(pid), Some(ProcessState::Exited));
-        assert_eq!(process_exit_code(pid), Some(20));
+        assert_eq!(process_exit_code(pid), Some(10));
         scheduler::reset_for_process_test();
     }
 }
