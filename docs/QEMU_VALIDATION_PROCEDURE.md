@@ -305,3 +305,7 @@ Phase H is complete when:
 ---
 
 *Generated as part of SYSTEMES OS 1.0 Phase H — End-to-End Regression Automation*
+
+## Addendum — résultat CI observé au 1er janvier 2027
+
+La procédure reste la référence pour reproduire les tests QEMU/OVMF, mais l'état de réussite doit être déterminé par le SHA et le run précis. Le run [53127309901](https://github.com/eemntirey/SYSTEMES/actions/runs/53127309901) sur `fix/wp1-3b-join-validation` / `83aeef2b` a 15/16 jobs réussis ; le job `SYSFS2 QEMU two-boot persistence and redo recovery` échoue après timeout de l'étape Ring 3 CREATE/WRITE (QEMU 124 au lieu de 33). Une exécution locale antérieure ou un boot production réussi ne remplace pas ce résultat. La cause racine doit être diagnostiquée avant toute déclaration de validation complète.

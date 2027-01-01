@@ -93,3 +93,8 @@ La version 2 garantit la cohérence des métadonnées après récupération, mai
 - WP1.5b-5 : syscalls Ring 3, validation des buffers utilisateur et scénarios QEMU écriture → reboot → relecture.
 
 Une étape n'est terminée qu'après tests ciblés et CI verte sur le SHA exact. La couche mémoire de WP1.5b-2 ne prétend pas assurer la persistance disque : celle-ci appartient à WP1.5b-4.
+
+
+## Note de portée — 1er janvier 2027
+
+Ce document définit le format et les invariants normatifs de SYSFS2 ; il ne constitue pas une preuve de réussite de chaque scénario d'exécution actuel. Le backend SYSFS2 RW/journalisé reste le format inscriptible principal, mais le dernier run CI 53127309901 sur `fix/wp1-3b-join-validation` échoue sur la persistance Ring 3 CREATE/WRITE par timeout QEMU. Les invariants de format ne sont pas invalidés par cet échec ; la validation d'intégration reste PARTIAL jusqu'à correction et CI complète verte.

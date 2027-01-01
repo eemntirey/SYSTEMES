@@ -311,3 +311,7 @@ Phase H will focus on:
 ```
 
 All commits on branch `feat/phase-f-mem-proc`, clean working tree after each integration.
+
+## Addendum de statut — 1er janvier 2027
+
+Ce rapport documente l'intégration Phase G sur `feat/phase-f-mem-proc` ; il est conservé comme rapport historique de cette phase. Les évolutions ultérieures comprennent `SYS_CLONE` (20), `SYS_JOIN` (21), la validation de l'ABI userland et le travail WP1.3b-FIX. Ne pas lire les assertions de Phase G comme une preuve de validation de ces fonctionnalités ultérieures. La branche de travail actuelle est `fix/wp1-3b-join-validation` / `83aeef2b`, non fusionnée ; WP1.3b reste PARTIAL et le run CI 53127309901 échoue sur le timeout SYSFS2 Ring 3 CREATE/WRITE. La cause racine n'est pas démontrée.

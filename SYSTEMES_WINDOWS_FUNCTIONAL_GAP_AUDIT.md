@@ -249,3 +249,8 @@ Ne jamais déduire un résultat QEMU d'un test unitaire. Ne jamais déduire un r
 - `docs/PLAN_PROCHAINE_ETAPE.md` — blob `499dcabcf880f022627aa561b03dd5469fd20530`
 
 Les SHA ci-dessus identifient les blobs consultés ; ils ne sont pas le SHA du commit de branche. Le commit exact de l'audit et son run CI doivent être ajoutés lors de la création de la PR.
+
+
+## Addendum — 1er janvier 2027
+
+Cet audit a été réalisé le 25 novembre 2026 sur `main` et reste un instantané historique de cette base. Le dépôt contient désormais un audit comparatif plus récent, `docs/AUDIT_SYSTEMES_VS_WINDOWS11_2027-01-01.md`, ajouté sur `main` au commit `0f8dfc72`. Ne pas utiliser les statuts et décomptes du présent document comme état courant. La branche de travail WP1.3b (`fix/wp1-3b-join-validation`, `83aeef2b`) n'est pas intégrée à `main` ; son état CI est 15/16 jobs, avec le timeout SYSFS2 Ring 3 décrit dans `docs/AUDIT_DOCUMENTATION_2027-01-01.md`. Les deux audits ont des bases et des périmètres distincts.

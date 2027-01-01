@@ -192,3 +192,8 @@ Branch: `p1-6b-per-cpu-architecture`
 - Subsequent runs are pending or in progress; their results must be checked against the exact current PR HEAD before any completion claim.
 
 **P1-6b is not complete. Do not merge PR #76.** The acceptance criteria for a functional multi-core scheduler and cross-CPU task migration remain unmet. No QEMU 1/2/4-CPU scheduler migration proof is available yet.
+
+
+## Addendum de cohérence — 1er janvier 2027
+
+Le snapshot décrit dans ce document est ancré sur `main` / `0eea6f4` au 27 novembre 2026 ; il ne doit pas être lu comme l'état actuel. La tête `main` observée le 1er janvier est `0f8dfc72c9ca7f19f232340c61e157c3ed3cedbf`. Une branche de travail distincte `fix/wp1-3b-join-validation` est à `83aeef2ba94636191736767b1b1cb4995b6a600b` et n'est pas fusionnée. Sur cette branche, WP1.3b-FIX reste PARTIAL ; le run CI 53127309901 a 15/16 jobs réussis et échoue sur le timeout SYSFS2 Ring 3 CREATE/WRITE (QEMU 124 au lieu de 33). La cause racine n'est pas établie. Les affirmations d'état de ce journal doivent être interprétées selon leur SHA historique ; `docs/AUDIT_DOCUMENTATION_2027-01-01.md` devient le registre de cohérence documentaire de la branche d'audit.

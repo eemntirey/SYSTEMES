@@ -216,3 +216,7 @@ Les tests unitaires (244/244 default, 284/284 fat32) confirment que l'implément
 ---
 
 *Rapport généré le 2026-12-31 pour WP1.3a — Threads utilisateur*
+
+## Addendum — état ultérieur au 1er janvier 2027
+
+Ce rapport couvre WP1.3a / `SYS_CLONE` et son état de validation au 31 décembre 2026. Le périmètre a ensuite été prolongé par WP1.3b (`SYS_JOIN`) puis WP1.3b-FIX. Le contrat `SYS_JOIN` est documenté dans `docs/SYSCALL_ABI.md` et le résultat de validation courant est suivi dans `docs/WP1_3B_FIX_REPORT.md`. Le statut WP1.3b-FIX reste PARTIAL : la validation SMP Ring 3 n'est pas acquise et le dernier CI 53127309901 échoue sur le test SYSFS2 Ring 3 CREATE/WRITE. Ce rapport WP1.3a ne doit pas être utilisé comme preuve de clôture du cycle de vie des threads.

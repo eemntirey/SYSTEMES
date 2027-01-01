@@ -144,3 +144,8 @@ L'exécution effective de `thread_test` sous QEMU SMP2/SMP4 nécessite l'image d
 ## 7. Git
 
 La branche `wp1-3a-uefi-packaging-fix` est prête pour une PR vers `main` (sans auto-merge).
+
+
+## Addendum — statut documentaire au 1er janvier 2027
+
+Le verdict PASS ci-dessus concerne uniquement la correction du packaging UEFI et les scénarios SMP1/2/4 de son SHA historique. Il ne valide pas la concurrence des threads Ring 3 sur plusieurs CPU, ni WP1.3b/SYS_JOIN, ni la persistance SYSFS2 sur le HEAD courant. La branche WP1.3b-FIX est `fix/wp1-3b-join-validation` / `83aeef2b` et le dernier run CI 53127309901 est 15/16, avec timeout du job SYSFS2 Ring 3 CREATE/WRITE. Conserver le verdict PASS dans son périmètre historique uniquement.
