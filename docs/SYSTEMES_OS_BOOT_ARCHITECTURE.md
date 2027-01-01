@@ -280,3 +280,7 @@ Degraded/Optional failures emit `SYSTEMES_DEGRADED: <reason>` or `SYSTEMES_WARNI
 - `build/uefi/systemes-os-1.0.iso` — El Torito UEFI ISO (63 MB)
 - `build/uefi/sysfs2.img` — SYSFS2 disk (58 KB) with 5 userland ELF64 programs
 - `build/userland/{hello,sysinfo,fs_test,proc_test,fork_test}.elf` — Ring 3 programs
+
+## Addendum — état vérifié au 1er janvier 2027
+
+Le boot courant initialise la console framebuffer GOP, le contrôleur PS/2 et l'IRQ1 ; le rootfs prend en charge SYSFS2 et un backend FAT32 en lecture seule (feature `fat32`). Le shell userland est lancé et pilotable par UART. Les mutations persistantes décrites concernent SYSFS2, pas FAT32. Le run CI [53127309901](https://github.com/eemntirey/SYSTEMES/actions/runs/53127309901) valide le boot de production et plusieurs scénarios SMP, mais son job de persistance SYSFS2 Ring 3 échoue par timeout après l'entrée dans le processus syscall. Les tâches Ring 3 restent CPU-affines dans les scénarios validés.

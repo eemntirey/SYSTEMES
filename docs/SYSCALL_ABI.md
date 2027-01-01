@@ -147,3 +147,7 @@ Le code de sortie *du processus* (tel que rapporté par le parent via `waitpid` 
 ### Descripteurs et isolation par processus
 
 Le dispatcher actuellement compilé doit être la référence pour l'état des descripteurs. Tant que les chemins `SYS_OPEN`, `SYS_READ`, `SYS_CLOSE` et `SYS_READDIR` n'utilisent pas explicitement la table appartenant au processus courant, ne pas annoncer une isolation complète des descripteurs entre processus sur la seule base du modèle `ProcessFileTable`. La table réellement consultée par chaque syscall doit être vérifiée dans `kernel/src/syscall.rs` et couverte par un test concurrent multi-processus.
+
+## Addendum de cohérence — 1er janvier 2027
+
+Le code de `kernel/src/process.rs` montre qu'un `Process` possède son propre `ProcessFileTable`; le dispatcher `kernel/src/syscall.rs` passe par `with_current_process_file_table` pour les opérations sur les descripteurs. La réserve historique ci-dessus (« tant que ... ») est donc dépassée pour l'architecture du code : la séparation par processus est implémentée. Limite de preuve conservée : le dernier run CI ne démontre pas encore un scénario E2E concurrent multi-processus réutilisant le même numéro de FD. Le contrat ABI comprend `SYS_CLONE` n°20 et `SYS_JOIN` n°21. L'implémentation de ces appels ne vaut pas preuve de concurrence Ring 3 SMP.

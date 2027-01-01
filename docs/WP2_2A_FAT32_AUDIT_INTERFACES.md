@@ -170,3 +170,8 @@ Les mutations persistantes ont des méthodes dédiées :
 - Aucun élément existant ne fournit de journal FAT32 ni d'atomicité multi-secteurs. La stratégie de cohérence doit rester fondée sur l'ordre des écritures et `flush()`.
 
 **Conclusion : WP2.2-A — corrections de contre-revue Révision 11 intégrées, validation finale requise.** La SPEC (Révisions 3 à 11) couvre désormais la résolution cohérente des noms LFN/8.3, la conservation de la casse mixte, les résultats indéterminés d'une écriture secteur non atomique, la mise à jour des horodatages d'écrasement et l'invalidation pré-commit du FSInfo advisory. Les cas normatifs 28 à 30 verrouillent ces comportements. WP2.2-B reste strictement en lecture seule et subordonnée à une revue complète sans finding non résolu et à une CI entièrement verte sur le HEAD final. Elle demeure dans une PR distincte, sans mutation FAT32, allocation, suppression ni intégration VFS.
+
+
+## Addendum de portée — 1er janvier 2027
+
+Ce rapport est un instantané historique de l'audit WP2.2-A effectué sur `feat/wp2-2-fat32` depuis `main` / `c0399263`. « Aucun code pilote n'est écrit dans WP2.2-A » décrit le périmètre de cette branche d'audit, pas l'état global ultérieur du dépôt. Un module FAT32 existe désormais derrière la feature Cargo `fat32`, et l'architecture de boot documente un montage FAT32 en lecture seule. Les résultats E2E FAT32 23/23 consignés dans le journal de campagne appartiennent à un arbre antérieur ; ils ne sont pas prouvés par le run CI 53127309901, qui n'a pas de job FAT32 dédié dans les résultats observés. Cette spécification d'interface reste une référence de conception, pas un état d'implémentation courant.

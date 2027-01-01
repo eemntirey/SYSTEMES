@@ -47,3 +47,8 @@ cargo rustc --manifest-path kernel/Cargo.toml --release --target x86_64-unknown-
 ```
 
 La chaîne reproductible de construction UEFI/ISO et les tests QEMU/OVMF sont définis dans `.github/workflows/kernel.yml`.
+
+
+## Addendum de cohérence — 1er janvier 2027
+
+Les paragraphes historiques T11–T14 et les descriptions indiquant « shell sans interpréteur », SYSFS exclusivement RO, `SYS_READ`/`SYS_WRITE` limités à l'UART et ABI limitée aux appels 0–8 ne décrivent plus le noyau actuel. Le code comprend un shell userland pilotable par UART, un VFS SYSFS1 RO / SYSFS2 RW, un chargeur ELF depuis VFS, une ABI documentée 0–21, un backend FAT32 RO sous feature, une console GOP initialisée et un pilote PS/2/IRQ1 initialisé dans les scénarios QEMU. Les tâches Ring 3 restent CPU-affines dans les preuves disponibles. Dernier CI observé : run [53127309901](https://github.com/eemntirey/SYSTEMES/actions/runs/53127309901), 15/16 jobs ; timeout du test SYSFS2 Ring 3 CREATE/WRITE. La cause racine n'est pas établie. Aucun test matériel physique n'est revendiqué.

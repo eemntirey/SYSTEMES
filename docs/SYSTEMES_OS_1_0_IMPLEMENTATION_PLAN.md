@@ -520,3 +520,7 @@ La mission est réussie **uniquement si** :
 
 **Pas d'attente de validation humaine** — continuer en autonomie selon la boucle :
 **INSPECTER → PLANIFIER → IMPLÉMENTER → COMPILER → TESTER → CORRIGER → COMMITTER → CONTINUER**
+
+## Addendum — état vérifié au 1er janvier 2027
+
+Ce plan a été écrit le 30 décembre sur `feat/phase-f-mem-proc` / `4d806639` et ses tableaux ne décrivent plus le HEAD actuel. Sur `fix/wp1-3b-join-validation` / `83aeef2ba94636191736767b1b1cb4995b6a600b`, l'ABI comprend les syscalls 0–21, dont `EXEC`, `MMAP`, `MUNMAP`, `BRK`, `FORK`, `WAITPID`, `CLONE`, `JOIN`; le chargeur ELF depuis VFS, le shell userland, la console framebuffer GOP et l'initialisation PS/2 sont présents. FAT32 existe sous la feature `fat32` et son backend est en lecture seule. La validation de persistance SYSFS2 Ring 3 n'est pas verte : le run CI [53127309901](https://github.com/eemntirey/SYSTEMES/actions/runs/53127309901) a 15/16 jobs réussis, avec timeout QEMU (124 au lieu de 33) au test Ring 3 CREATE/WRITE. WP1.3b-FIX est PARTIAL ; les threads Ring 3 SMP restent non prouvés. La priorité est le diagnostic/correctif du blocage SYSFS2, puis CI verte sur le SHA candidat et preuve SMP Ring 3. Ne pas utiliser les tableaux d'état historiques sans cet addendum.
