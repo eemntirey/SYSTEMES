@@ -2179,15 +2179,16 @@ mod tests {
             ProcessFileTable::new(),
         )
         .unwrap();
-        // A prepared process is not yet an exec target.
-        assert_eq!(exec_target_handle(pid), Err(ProcessError::InvalidState));
+        // A prepared process is not associated with this CPU's current PID yet.
+        // exec_target_handle checks CPU ownership before inspecting lifecycle state.
+        assert_eq!(exec_target_handle(pid), Err(ProcessError::WrongCpu));
         // An unknown pid is not a target of this CPU either.
         assert_eq!(exec_target_handle(pid + 999), Err(ProcessError::WrongCpu));
 
         let saved_rsp = scheduler::prepare_ring3_task(handle, noop_task).unwrap();
         publish_process_task(pid, saved_rsp).unwrap();
-        // Published but not yet running on this CPU: still not a target.
-        assert_eq!(exec_target_handle(pid), Err(ProcessError::InvalidState));
+        // Publication alone does not make the process this CPU's current target.
+        assert_eq!(exec_target_handle(pid), Err(ProcessError::WrongCpu));
 
         activate_process(0, pid).unwrap();
         assert_eq!(exec_target_handle(pid), Ok(handle));
