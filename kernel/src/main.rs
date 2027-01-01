@@ -494,6 +494,8 @@ pub extern "sysv64" fn _start(info: *const BootInfo) -> ! {
         feature = "qemu-smp-test",
         feature = "qemu-nx-execute-test",
         feature = "qemu-rx-write-test",
+        feature = "qemu-ist-nmi-test",
+        feature = "qemu-ist-machine-check-test",
         feature = "qemu-exception-test",
         feature = "qemu-user-shell-test",
         feature = "qemu-user-fs-test",
