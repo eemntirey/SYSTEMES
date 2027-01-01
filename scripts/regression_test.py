@@ -80,6 +80,14 @@ def test_boot_sequence(harness: QEMUTestHarness, label: str, iso: bool = False) 
     """Validate complete boot sequence with all required markers."""
     print(f"\n=== {label}: Boot Sequence Validation ===")
     result = harness.validate_boot()
+    if not result.passed:
+        print(f"  Missing boot markers: {result.markers_missing}")
+        if result.kernel_failures:
+            print(f"  Kernel failure markers: {result.kernel_failures}")
+        print("  Debug console tail:")
+        print("\\n".join(result.debug_log.splitlines()[-80:]))
+        print("  Serial console tail:")
+        print("\\n".join(result.serial_output.splitlines()[-80:]))
     require(result.passed, f"[{label}] All boot markers present")
     require("SYSTEMES_KERNEL_OK" in result.debug_log, f"[{label}] Kernel OK marker")
     require("SYSTEMES_KERNEL_FAIL" not in result.debug_log, f"[{label}] No kernel failure")
