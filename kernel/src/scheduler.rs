@@ -785,7 +785,17 @@ fn handle_matches_reservation(context_id: usize, handle: Ring3TaskHandle) -> boo
 
 /// Get the current CPU's scheduler index (APIC ID).
 pub fn current_cpu_index() -> usize {
-    crate::apic::current_apic_id().map(|id| id as usize).unwrap_or(0)
+    // Host contract tests initialize the process scheduler on CPU 0 and do not
+    // run with a kernel GS/APIC context. Keep that model deterministic instead
+    // of interpreting the host runner's physical APIC ID as a kernel CPU slot.
+    #[cfg(test)]
+    {
+        0
+    }
+    #[cfg(not(test))]
+    {
+        crate::apic::current_apic_id().map(|id| id as usize).unwrap_or(0)
+    }
 }
 
 /// Restore the scheduler's inert host-test state so later unit tests do not

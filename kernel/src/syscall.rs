@@ -16,6 +16,7 @@ use crate::{
         exec_replace_process, exec_target_handle, fork_current, ForkResume,
         join_thread, pin_current_ring3_process, prepare_process_thread, publish_process_thread,
         reserve_process_thread, waitpid, with_current_address_space, ProcessError,
+        FORK_TRAMPOLINE_VA,
     },
     rootfs,
     scheduler::{cancel_ring3_reservation, current_cpu_index, current_ring3_task_handle, MAX_CPUS, SchedulerError},
@@ -439,6 +440,9 @@ fn find_user_range(mappings: &[MmapEntry], mut hint: u64, length: u64) -> Option
         .iter()
         .map(|mapping| (mapping.start, mapping.end))
         .collect();
+    // Reserve the final user page for the per-child fork trampoline. Treat it
+    // as occupied so anonymous mmap cannot allocate it to application memory.
+    intervals.push((FORK_TRAMPOLINE_VA, FORK_TRAMPOLINE_VA + PAGE_SIZE));
     intervals.sort_by_key(|(start, _)| *start);
     let mut cursor = hint;
     for (start, end) in intervals {
@@ -518,6 +522,11 @@ fn mmap_user(
                 }
                 let end = addr.checked_add(length).ok_or(ERROR_INVALID_ARGUMENT)?;
                 if end > USER_LIMIT {
+                    return Err(ERROR_INVALID_ARGUMENT);
+                }
+                // Explicit-address mappings must not overlap the reserved
+                // trampoline page either.
+                if addr < FORK_TRAMPOLINE_VA + PAGE_SIZE && end > FORK_TRAMPOLINE_VA {
                     return Err(ERROR_INVALID_ARGUMENT);
                 }
                 if !space.range_is_free(addr, length) {
@@ -1565,11 +1574,16 @@ mod tests {
             find_user_range(&mappings, USER_BASE, USER_LIMIT - USER_BASE),
             None
         );
-        // No room between the hint and a mapping at the very top of the window.
-        let top = vec![entry(USER_BASE, 4), entry(USER_LIMIT - page, 1)];
+        // The final user page is reserved for fork's child trampoline.
+        assert_eq!(FORK_TRAMPOLINE_VA, USER_LIMIT - page);
+        assert_eq!(find_user_range(&[], FORK_TRAMPOLINE_VA, page), None);
         assert_eq!(
-            find_user_range(&top, USER_LIMIT - 2 * page, 2 * page),
+            find_user_range(&[], FORK_TRAMPOLINE_VA - page, 2 * page),
             None
+        );
+        assert_eq!(
+            find_user_range(&[], FORK_TRAMPOLINE_VA - page, page),
+            Some(FORK_TRAMPOLINE_VA - page)
         );
     }
 

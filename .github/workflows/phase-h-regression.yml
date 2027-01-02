@@ -23,7 +23,10 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-unknown-none
+          # Match rust-toolchain.toml: targets must be installed for the
+          # pinned compiler actually selected by Cargo, not for floating stable.
+          toolchain: 1.98.1
+          targets: x86_64-unknown-none,x86_64-unknown-uefi
 
       - name: Install system dependencies
         run: |
