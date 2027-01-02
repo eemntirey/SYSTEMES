@@ -217,8 +217,15 @@ def test_userland_programs(harness: QEMUTestHarness, label: str) -> None:
     print(f"\n=== {label}: Userland ELF Programs ===")
 
     for prog in USERLAND_PROGRAMS:
-        output = harness.send_command(f"run /bin/{fat32_program_filename(prog)}.elf")
-        require("[run] exited with status 0" in output, f"[run {prog}.elf] Returns status 0")
+        command = f"run /bin/{fat32_program_filename(prog)}.elf"
+        output = harness.send_command(command)
+        if "[run] exited with status 0" not in output:
+            print(f"DIAGNOSTIC: {command} did not exit successfully; captured serial output:", file=sys.stderr)
+            print(output[-12000:] if output else "<no serial output captured>", file=sys.stderr)
+            debug_tail = harness.get_debug_log()[-6000:]
+            print("DIAGNOSTIC: QEMU debug log tail:", file=sys.stderr)
+            print(debug_tail if debug_tail else "<no debug output captured>", file=sys.stderr)
+            fail(f"[run {prog}.elf] Returns status 0")
         
         # Program-specific output verification
         if prog == "hello":
