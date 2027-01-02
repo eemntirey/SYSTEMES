@@ -623,7 +623,7 @@ fn brk_user(addr: u64) -> u64 {
 fn fork_user(frame: &mut SyscallFrame) -> u64 {
     let result = with_frame_allocator(|alloc| -> Result<u64, u64> {
         let (pid, _pin) = pin_current_ring3_process().ok_or(ERROR_BAD_FD)?;
-        let kernel_root = unsafe { read_cr3() };
+        let kernel_root = unsafe { cr3_root(read_cr3()) };
         let resume = crate::process::ForkResume {
             rip: frame.rcx,
             rsp: frame.user_rsp,
