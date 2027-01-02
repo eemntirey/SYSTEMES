@@ -527,24 +527,21 @@ fn cmd_echo(args: &[&str]) -> Result<(), ShellError> {
     Ok(())
 }
 
-fn drain_process_resources(_ctx: &mut ShellContext) -> Result<(), ShellError> {
-    let mut reaped = 0usize;
+fn drain_process_resources(_ctx: &mut ShellContext, pid: u32) -> Result<(), ShellError> {
     for _ in 0..64 {
-        match crate::memory::with_frame_allocator(|alloc| {
+        let reaped = crate::memory::with_frame_allocator(|alloc| {
             process::drain_reaper(scheduler::current_cpu_index(), alloc)
-        }) {
-            Ok(count) => reaped += count,
-            Err(_) => return Err(ShellError::IoError),
-        }
-        if reaped != 0 {
-            break;
+        })
+        .map_err(|_| ShellError::IoError)?;
+        if reaped != 0 || process::process_state(pid).is_none() {
+            // The asynchronous reaper may win the race after the observer
+            // releases its pin. A missing process slot means cleanup already
+            // completed; it is not a failed synchronous reap.
+            return Ok(());
         }
         scheduler::yield_now();
     }
-    if reaped == 0 {
-        return Err(ShellError::IoError);
-    }
-    Ok(())
+    Err(ShellError::IoError)
 }
 
 fn cmd_run(args: &[&str], ctx: &mut ShellContext) -> Result<(), ShellError> {
@@ -636,10 +633,15 @@ fn launch_user_program(args: &[&str], ctx: &mut ShellContext, tag: &str) -> Resu
         let _ = process::cancel_process_task(pid);
         ShellError::OutOfResources
     })?;
+    // Pin the process before publication: once Ring 3 can run, its exit path
+    // may enqueue it for asynchronous reaping before this shell observer reads
+    // the exit status. The pin keeps the process record and exit code alive.
+    let process_pin = process::pin_process(pid).ok_or(ShellError::LoadFailed)?;
     // Print the start message before the new task can be scheduled so the
     // Ring 3 output never interleaves with the shell announcement.
     terminal::write_line(&format!("{} started {} (pid {})", tag, path, pid));
     if process::publish_process_task(pid, saved_rsp).is_err() {
+        drop(process_pin);
         let _ = process::cancel_process_task(pid);
         return Err(ShellError::OutOfResources);
     }
@@ -647,11 +649,15 @@ fn launch_user_program(args: &[&str], ctx: &mut ShellContext, tag: &str) -> Resu
         match process::process_state(pid) {
             Some(ProcessState::Exited) | Some(ProcessState::Reaping) => break,
             Some(_) => scheduler::yield_now(),
-            None => return Err(ShellError::LoadFailed),
+            None => {
+                drop(process_pin);
+                return Err(ShellError::LoadFailed);
+            }
         }
     }
     let status = process::process_exit_code(pid).unwrap_or(1);
-    drain_process_resources(ctx)?;
+    drop(process_pin);
+    drain_process_resources(ctx, pid)?;
     terminal::write_line(&format!("{} exited with status {}", tag, status));
     Ok(())
 }
