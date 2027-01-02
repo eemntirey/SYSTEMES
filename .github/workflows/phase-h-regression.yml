@@ -21,10 +21,10 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.98.1
         with:
-          # The artifact build compiles both the freestanding kernel and the
-          # Rust UEFI loader. Install both targets before invoking build-uefi.py.
+          # Match rust-toolchain.toml: targets must be installed for the
+          # pinned compiler actually selected by Cargo, not for floating stable.
           targets: x86_64-unknown-none,x86_64-unknown-uefi
 
       - name: Install system dependencies
