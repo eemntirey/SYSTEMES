@@ -1926,6 +1926,12 @@ mod tests {
 
     fn prepare_scheduler() {
         scheduler::initialize_for_process_test();
+        // Process tests share static CPU ownership slots. Clear them alongside
+        // the scheduler and process table so a previous test cannot make the
+        // next test observe a stale running PID.
+        for cpu_index in 0..scheduler::MAX_CPUS {
+            CURRENT_PID[cpu_index].store(0, Ordering::Release);
+        }
         NEXT_CONTEXT_ID.store(1, Ordering::Release);
         PROCESS_TABLE.lock().reset_for_test();
         reset_reaper_for_test();
