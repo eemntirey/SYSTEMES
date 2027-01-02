@@ -332,7 +332,7 @@ def run_regression_suite(skip_build: bool = False, disk_path: Optional[Path] = N
     print("\n[3/6] Test 1: Fresh boot from FAT32 (read-only validation)")
     harness1 = QEMUTestHarness()
     try:
-        harness1.start(disk=fat32_disk, label="fat32-boot1")
+        harness1.start(disk=fat32_disk, iso=True, label="fat32-boot1")
         test_boot_sequence(harness1, "fat32-boot1")
         test_shell_commands(harness1, "fat32-boot1")
         test_filesystem_read_operations(harness1, "fat32-boot1")
@@ -346,7 +346,7 @@ def run_regression_suite(skip_build: bool = False, disk_path: Optional[Path] = N
     print("\n[4/6] Test 2: Reboot FAT32 — ELF presence survives reboot (read-only)")
     harness2 = QEMUTestHarness()
     try:
-        harness2.start(disk=fat32_disk, label="fat32-boot2")
+        harness2.start(disk=fat32_disk, iso=True, label="fat32-boot2")
         test_boot_sequence(harness2, "fat32-boot2")
         test_persistence_fat32(harness2, "fat32-boot2")
         output = harness2.send_command("ls /bin")
@@ -364,7 +364,7 @@ def run_regression_suite(skip_build: bool = False, disk_path: Optional[Path] = N
     print("\n[5/6] Test 3: Fresh boot from SYSFS2 (writable validation)")
     harness3 = QEMUTestHarness()
     try:
-        harness3.start(disk=sysfs2_disk, label="sysfs2-boot1")
+        harness3.start(disk=sysfs2_disk, iso=True, label="sysfs2-boot1")
         test_boot_sequence(harness3, "sysfs2-boot1")
         test_filesystem_write_operations(harness3, "sysfs2-boot1")
         test_cleanup(harness3, "sysfs2-boot1")
@@ -378,7 +378,7 @@ def run_regression_suite(skip_build: bool = False, disk_path: Optional[Path] = N
     print("\n[6/6] Test 4: Reboot SYSFS2 — file content survives reboot (writable)")
     harness4 = QEMUTestHarness()
     try:
-        harness4.start(disk=sysfs2_disk, label="sysfs2-boot2")
+        harness4.start(disk=sysfs2_disk, iso=True, label="sysfs2-boot2")
         test_boot_sequence(harness4, "sysfs2-boot2")
         output = harness4.send_command("cat /persist/note.txt")
         require("persistence verified across reboot" in output,
