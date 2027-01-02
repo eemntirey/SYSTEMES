@@ -476,7 +476,7 @@ class QEMUTestHarness:
             ]
             kernel_failures = [
                 line.strip()
-                for line in debug.split("\\n")
+                for line in debug.split("\n")
                 if "SYSTEMES_KERNEL_FAIL" in line
             ]
             if not markers_missing or kernel_failures or time.monotonic() >= deadline:
