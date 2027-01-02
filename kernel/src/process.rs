@@ -276,7 +276,7 @@ pub fn create_process_with_task(
 /// maps this page read-only + executable in every freshly forked child; it
 /// sets `RAX = 0` (the child's `fork()` return value) and jumps to the exact
 /// instruction that follows the parent's `SYS_FORK` syscall.
-pub const FORK_TRAMPOLINE_VA: u64 = crate::address_space::USER_BASE + 0x2000;
+pub const FORK_TRAMPOLINE_VA: u64 = crate::address_space::USER_LIMIT - PAGE_SIZE;
 
 /// Sentinel `target_pid` meaning "wait for any child". PID 0 is never
 /// allocated and the monotonic allocator cannot reach `u32::MAX` in practice.
