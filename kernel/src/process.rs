@@ -498,22 +498,39 @@ fn take_thread_join_status(pid: u32, tid: u32) -> Option<(u32, u32)> {
 /// page: `xor eax, eax; movabs rcx, resume_rip; jmp rcx`. The child enters
 /// user mode here and observes `fork() == 0` at the exact instruction that
 /// follows its parent's `SYS_FORK` syscall.
-fn write_fork_trampoline(page: *mut u8, resume_rip: u64) {
+fn write_fork_trampoline(page: *mut u8, resume: &ForkResume) {
     // SAFETY: The caller passes a fresh, identity-mapped, zeroed frame that
     // no CPU executes yet; the child task is published only afterwards.
+    // Restore every callee-saved register captured at SYS_FORK so the child
+    // resumes under the normal x86_64 SysV ABI with fork() == 0 in RAX.
     unsafe {
-        let mut bytes = [0u8; 14];
-        bytes[0] = 0x31; // xor eax, eax  (child sees fork() == 0)
+        let mut bytes = [0u8; 74];
+        bytes[0] = 0x31; // xor eax, eax
         bytes[1] = 0xC0;
-        bytes[2] = 0x48; // movabs rcx, imm64
-        bytes[3] = 0xB9;
-        bytes[4..12].copy_from_slice(&resume_rip.to_le_bytes());
-        bytes[12] = 0xFF; // jmp rcx
-        bytes[13] = 0xE1;
+        let mut cursor = 2usize;
+
+        let mut emit_movabs = |opcode: [u8; 2], value: u64| {
+            bytes[cursor..cursor + 2].copy_from_slice(&opcode);
+            cursor += 2;
+            bytes[cursor..cursor + 8].copy_from_slice(&value.to_le_bytes());
+            cursor += 8;
+        };
+
+        emit_movabs([0x48, 0xBB], resume.rbx); // movabs rbx, imm64
+        emit_movabs([0x48, 0xBD], resume.rbp); // movabs rbp, imm64
+        emit_movabs([0x49, 0xBC], resume.r12); // movabs r12, imm64
+        emit_movabs([0x49, 0xBD], resume.r13); // movabs r13, imm64
+        emit_movabs([0x49, 0xBE], resume.r14); // movabs r14, imm64
+        emit_movabs([0x49, 0xBF], resume.r15); // movabs r15, imm64
+        emit_movabs([0x48, 0xB9], resume.rip); // movabs rcx, resume RIP
+
+        bytes[cursor] = 0xFF; // jmp rcx
+        bytes[cursor + 1] = 0xE1;
+        cursor += 2;
+        debug_assert_eq!(cursor, bytes.len());
         core::ptr::copy_nonoverlapping(bytes.as_ptr(), page, bytes.len());
     }
 }
-
 /// Remove an unpublished (`Prepared`) process record and reclaim its frames.
 /// Used by `fork` when child publication fails after the record was inserted.
 /// The process must never have been published: its address space was never
@@ -653,7 +670,7 @@ pub unsafe fn fork_current(
         let trampoline = child_space
             .frame_for(FORK_TRAMPOLINE_VA)
             .ok_or(ProcessError::InvalidState)?;
-        write_fork_trampoline(trampoline as *mut u8, resume_rip);
+        write_fork_trampoline(trampoline as *mut u8, resume);
         child_space.set_heap_break(heap_break);
         Ok(())
     })();
