@@ -2181,7 +2181,7 @@ mod tests {
         .unwrap();
         // A prepared process is not yet an exec target.
         assert_eq!(exec_target_handle(pid), Err(ProcessError::InvalidState));
-        // An unknown pid cannot be owned by the current CPU.
+        // An unknown pid is not a target of this CPU either.
         assert_eq!(exec_target_handle(pid + 999), Err(ProcessError::WrongCpu));
 
         let saved_rsp = scheduler::prepare_ring3_task(handle, noop_task).unwrap();
