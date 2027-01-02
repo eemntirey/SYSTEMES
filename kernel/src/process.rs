@@ -910,7 +910,7 @@ pub fn exec_target_handle(pid: u32) -> Result<Ring3TaskHandle, ProcessError> {
         return Err(ProcessError::WrongCpu);
     }
     let table = PROCESS_TABLE.lock();
-    let process = table.get(pid).ok_or(ProcessError::WrongCpu)?;
+    let process = table.get(pid).ok_or(ProcessError::NotFound)?;
     if process.state != ProcessState::Running
         || process.thread_count() != 1
         || process.closing.load(Ordering::Acquire)
