@@ -176,6 +176,13 @@ impl Fat32Root {
         if entry.is_directory {
             return Err(VfsError::IsDirectory);
         }
+        if entry.size == 0 {
+            return if entry.first_cluster == 0 {
+                Ok(0)
+            } else {
+                Err(VfsError::IoError)
+            };
+        }
         if entry.first_cluster < 2 {
             return Err(VfsError::IoError);
         }
@@ -259,9 +266,7 @@ impl Fat32Root {
         let mut cluster_buf = vec![0u8; self.cluster_size as usize];
         loop {
             if steps >= max_steps {
-                // A directory chain longer than the volume is corrupt; treat it
-                // as ended rather than looping on hostile metadata.
-                break;
+                return Err(VfsError::IoError);
             }
             steps += 1;
             self.read_cluster(cluster, &mut cluster_buf)?;
@@ -670,6 +675,34 @@ mod tests {
     }
 
     #[test]
+    fn vfs_reads_empty_file_as_eof_and_rejects_bad_empty_cluster() {
+        let _series = TEST_SERIES.lock();
+        let mut sectors = build_test_volume();
+        let root_offset = (RESERVED as usize + 2) * BS;
+        write_dir_entry(
+            &mut sectors,
+            root_offset + 4 * DirEntry::SIZE,
+            &file_entry(b"EMPTY   TXT", 0, 0),
+        );
+        write_dir_entry(
+            &mut sectors,
+            root_offset + 5 * DirEntry::SIZE,
+            &file_entry(b"BADZERO TXT", 1, 0),
+        );
+        let root = install_test_volume(sectors);
+        let mut vfs = Vfs::new();
+        vfs.mount_fat32(root).expect("FAT32 mounts into the VFS");
+
+        let empty = vfs.open("/EMPTY.TXT").expect("empty file opens");
+        let mut buf = [0u8; 8];
+        assert_eq!(vfs.read(empty, &mut buf), Ok(0));
+        vfs.close(empty).unwrap();
+
+        let malformed = vfs.open("/BADZERO.TXT").expect("malformed file opens");
+        assert_eq!(vfs.read(malformed, &mut buf), Err(VfsError::IoError));
+    }
+
+    #[test]
     fn lists_directory_names_without_dot_entries() {
         let _series = TEST_SERIES.lock();
         let root = install_test_volume(build_test_volume());
@@ -683,6 +716,23 @@ mod tests {
         // A file is not a directory.
         let hello = root.resolve("/HELLO.ELF").unwrap();
         assert!(root.list_dir_names(&hello).is_err());
+    }
+
+    #[test]
+    fn rejects_a_cyclic_directory_cluster_chain() {
+        let _series = TEST_SERIES.lock();
+        let mut sectors = build_test_volume();
+        let root_offset = (RESERVED as usize + 2) * BS;
+        for slot in 0..(BS / DirEntry::SIZE) {
+            sectors[root_offset + slot * DirEntry::SIZE] = 0xE5;
+        }
+        write_fat(&mut sectors, RESERVED as usize, 2, 2);
+        let root = install_test_volume(sectors);
+
+        assert_eq!(
+            root.list_dir_names(&root.root_entry()),
+            Err(VfsError::IoError)
+        );
     }
 
     #[test]
