@@ -69,8 +69,9 @@ def build_sysfs2_test_disk(path: Path) -> None:
     _make_sysfs2 = importlib.util.module_from_spec(_spec)
     _spec.loader.exec_module(_make_sysfs2)
     make_image = _make_sysfs2.make_image
-    # Empty writable SYSFS2 image: 32 inodes, 16 data blocks (~8.5 KiB, under 64 KiB budget).
-    image = make_image(32, 16, [("bin/fs_test.elf", USERLAND_DIR / "fs_test.elf")])
+    # Writable SYSFS2 image: 32 inodes and 40 data blocks. The bundled fs_test.elf
+    # currently needs 35 blocks; keep five blocks of headroom under the 64 KiB budget.
+    image = make_image(32, 40, [("bin/fs_test.elf", USERLAND_DIR / "fs_test.elf")])
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(image)
     print(f"SYSFS2 test disk created: {path} ({len(image)} bytes)")
