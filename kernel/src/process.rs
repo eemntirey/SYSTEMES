@@ -743,11 +743,16 @@ pub fn waitpid(pid: i64) -> Result<(u32, u32), ProcessError> {
     if cpu_index >= scheduler::MAX_CPUS {
         return Err(ProcessError::WrongCpu);
     }
-    let current_pid = CURRENT_PID[cpu_index].load(Ordering::Acquire);
+    // Resolve identity from the scheduler's current CPU-qualified handle.
+    // CURRENT_PID is only an activation hint: when a child exits it is cleared,
+    // and resuming an already-started parent does not rerun process_thread_entry
+    // to repopulate it. Using that CPU-global cache here incorrectly reports
+    // ECHILD for a live parent immediately after its child exits.
     let handle = scheduler::current_ring3_task_handle().ok_or(ProcessError::NotFound)?;
-    if current_pid == 0 {
-        return Err(ProcessError::NotFound);
+    if handle.cpu_index() != cpu_index {
+        return Err(ProcessError::WrongCpu);
     }
+    let current_pid = process_for_task_handle(handle).ok_or(ProcessError::NotFound)?;
 
     loop {
         // 1) A terminated child whose status is still retained.
