@@ -463,7 +463,7 @@ class QEMUTestHarness:
                 "paging_active", "cr0_wp", "wx_verified",
                 "smep_smap", "kernel_heap", "apic_timer",
                 "scheduler", "serial_uart", "kernel_ok",
-                "shell_ready",
+                "shell_starting",
             ]
 
         deadline = time.monotonic() + max(0.0, timeout)
