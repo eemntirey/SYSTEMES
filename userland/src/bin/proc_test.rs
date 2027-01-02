@@ -80,6 +80,13 @@ pub extern "C" fn _start() -> ! {
     } else if pid > 0 {
         let mut status = 0u64;
         let wpid = waitpid(pid as u64, &mut status, 0);
+        print("proc_test: waitpid_pid=");
+        print_u64(wpid as u64);
+        print(" status=");
+        print_u64(status);
+        print(" expected_pid=");
+        print_u64(pid as u64);
+        print(" expected_status=42\\r\\n");
         if wpid != pid || status != 42 {
             failures += 1;
             print("proc_test: FAIL waitpid_status\r\n");
