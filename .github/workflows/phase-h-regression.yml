@@ -127,8 +127,8 @@ jobs:
           cp build/uefi/KERNEL.BIN build/uefi/iso-root/EFI/BOOT/KERNEL.BIN
           cp build/uefi/esp.img build/uefi/iso-root/esp.img
           xorriso -as mkisofs -R -J -V SYSTEMES-REGRESSION \
-            -o build/uefi/systemes-regression.iso -e esp.img -no-emul-boot build/uefi/iso-root
-          test -s build/uefi/systemes-regression.iso
+            -o build/uefi/systemes-os-1.0.iso -e esp.img -no-emul-boot build/uefi/iso-root
+          test -s build/uefi/systemes-os-1.0.iso
 
       - name: Prepare FAT32 test disk with all 5 ELFs
         run: |
