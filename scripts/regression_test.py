@@ -38,7 +38,7 @@ SHELL_COMMANDS = [
     "truncate", "echo", "run", "exec", "reboot", "exit",
 ]
 
-USERLAND_PROGRAMS = ("hello", "sysinfo", "fs_test", "proc_test", "fork_test", "thread_test", "thread_join_test")
+USERLAND_PROGRAMS = ("hello", "sysinfo", "proc_test", "fork_test", "thread_test", "thread_join_test")
 
 
 def fail(message: str) -> None:
@@ -70,7 +70,7 @@ def build_sysfs2_test_disk(path: Path) -> None:
     _spec.loader.exec_module(_make_sysfs2)
     make_image = _make_sysfs2.make_image
     # Empty writable SYSFS2 image: 32 inodes, 16 data blocks (~8.5 KiB, under 64 KiB budget).
-    image = make_image(32, 16, [])
+    image = make_image(32, 16, [("bin/fs_test.elf", USERLAND_DIR / "fs_test.elf")])
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(image)
     print(f"SYSFS2 test disk created: {path} ({len(image)} bytes)")
@@ -243,6 +243,14 @@ def test_userland_programs(harness: QEMUTestHarness, label: str) -> None:
     require("Hello from userspace (Ring 3)!" in output, "[exec] Program output correct")
 
 
+def test_sysfs2_userland_fs_program(harness: QEMUTestHarness, label: str) -> None:
+    """Run fs_test only on writable SYSFS2; FAT32 is deliberately read-only."""
+    print(f"\\n=== {label}: Ring 3 filesystem syscall integration ===")
+    output = harness.send_command("run /bin/fs_test.elf")
+    require("[run] exited with status 0" in output, f"[{label}] fs_test exits with status 0")
+    require("fs_test: PASS" in output, f"[{label}] fs_test validates SYSFS2 file syscalls")
+
+
 def test_persistence_fat32(harness: QEMUTestHarness, label: str) -> None:
     """Read-only persistence on FAT32: ELF presence survives reboot (no writes).
 
@@ -368,6 +376,7 @@ def run_regression_suite(skip_build: bool = False, disk_path: Optional[Path] = N
         test_boot_sequence(harness3, "sysfs2-boot1")
         test_filesystem_write_operations(harness3, "sysfs2-boot1")
         test_cleanup(harness3, "sysfs2-boot1")
+        test_sysfs2_userland_fs_program(harness3, "sysfs2-boot1")
         test_persistence_sysfs2(harness3, "sysfs2-boot1")
     finally:
         harness3.cleanup()
