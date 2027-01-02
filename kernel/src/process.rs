@@ -906,13 +906,11 @@ pub fn join_thread(
 /// untouched.
 pub fn exec_target_handle(pid: u32) -> Result<Ring3TaskHandle, ProcessError> {
     let cpu_index = scheduler::current_cpu_index();
-    if cpu_index >= scheduler::MAX_CPUS
-        || CURRENT_PID[cpu_index].load(Ordering::Acquire) != pid
-    {
+    if cpu_index >= scheduler::MAX_CPUS {
         return Err(ProcessError::WrongCpu);
     }
     let table = PROCESS_TABLE.lock();
-    let process = table.get(pid).ok_or(ProcessError::NotFound)?;
+    let process = table.get(pid).ok_or(ProcessError::WrongCpu)?;
     if process.state != ProcessState::Running
         || process.thread_count() != 1
         || process.closing.load(Ordering::Acquire)
@@ -920,7 +918,7 @@ pub fn exec_target_handle(pid: u32) -> Result<Ring3TaskHandle, ProcessError> {
         return Err(ProcessError::InvalidState);
     }
     let handle = process.task.ok_or(ProcessError::TaskNotReserved)?;
-    if handle.cpu_index() != cpu_index {
+    if CURRENT_PID[cpu_index].load(Ordering::Acquire) != pid || handle.cpu_index() != cpu_index {
         return Err(ProcessError::WrongCpu);
     }
     Ok(handle)
