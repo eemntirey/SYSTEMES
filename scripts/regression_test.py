@@ -245,7 +245,7 @@ def test_userland_programs(harness: QEMUTestHarness, label: str) -> None:
 
 def test_sysfs2_userland_fs_program(harness: QEMUTestHarness, label: str) -> None:
     """Run fs_test only on writable SYSFS2; FAT32 is deliberately read-only."""
-    print(f"\\n=== {label}: Ring 3 filesystem syscall integration ===")
+    print(f"\n=== {label}: Ring 3 filesystem syscall integration ===")
     output = harness.send_command("run /bin/fs_test.elf")
     require("[run] exited with status 0" in output, f"[{label}] fs_test exits with status 0")
     require("fs_test: PASS" in output, f"[{label}] fs_test validates SYSFS2 file syscalls")
