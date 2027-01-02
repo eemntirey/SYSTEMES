@@ -80,7 +80,7 @@ jobs:
       - name: Install QEMU and dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y gnu-efi binutils dosfstools mtools xorriso qemu-system-x86 ovmf python3
+          sudo apt-get install -y gnu-efi binutils qemu-system-x86 ovmf python3
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -117,17 +117,22 @@ jobs:
 
       - name: Create UEFI ISO for regression test
         run: |
-          truncate -s 16M build/uefi/esp.img
-          mkfs.vfat build/uefi/esp.img
-          mmd -i build/uefi/esp.img ::/EFI ::/EFI/BOOT
-          mcopy -i build/uefi/esp.img build/uefi/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
-          mcopy -i build/uefi/esp.img build/uefi/KERNEL.BIN ::/EFI/BOOT/KERNEL.BIN
-          mkdir -p build/uefi/iso-root/EFI/BOOT
-          cp build/uefi/BOOTX64.EFI build/uefi/iso-root/EFI/BOOT/BOOTX64.EFI
-          cp build/uefi/KERNEL.BIN build/uefi/iso-root/EFI/BOOT/KERNEL.BIN
-          cp build/uefi/esp.img build/uefi/iso-root/esp.img
-          xorriso -as mkisofs -R -J -V SYSTEMES-REGRESSION \
-            -o build/uefi/systemes-os-1.0.iso -e esp.img -no-emul-boot build/uefi/iso-root
+          python3 -c "
+          import sys
+          sys.path.insert(0, 'scripts')
+          from make_esp import build_esp
+          from pathlib import Path
+          esp = build_esp({
+              '/EFI/BOOT/BOOTX64.EFI': Path('build/uefi/BOOTX64.EFI').read_bytes(),
+              '/EFI/BOOT/KERNEL.BIN': Path('build/uefi/KERNEL.BIN').read_bytes(),
+          })
+          Path('build/uefi/esp.img').write_bytes(esp)
+          "
+          python3 scripts/make-iso.py \
+            --esp build/uefi/esp.img \
+            --loader build/uefi/BOOTX64.EFI \
+            --kernel build/uefi/KERNEL.BIN \
+            --output build/uefi/systemes-os-1.0.iso
           test -s build/uefi/systemes-os-1.0.iso
 
       - name: Prepare FAT32 test disk with all 5 ELFs
