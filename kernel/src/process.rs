@@ -636,27 +636,43 @@ pub unsafe fn fork_current(
     };
     let build = (|| -> Result<(), ProcessError> {
         for mapping in &mappings {
-            if mapping.start == FORK_TRAMPOLINE_VA {
-                continue;
-            }
-            let length = mapping.end - mapping.start;
-            unsafe {
-                child_space.map_range(allocator, mapping.start, length, mapping.permissions)?;
-            }
-            let page_count = length / PAGE_SIZE;
-            for i in 0..page_count {
-                let vaddr = mapping.start + i * PAGE_SIZE;
-                let src_frame = mapping.frame_for(vaddr).ok_or(ProcessError::InvalidState)?;
-                let dst_frame = child_space.frame_for(vaddr).ok_or(ProcessError::InvalidState)?;
-                // SAFETY: Both frames are identity-mapped kernel-owned frames.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        src_frame as *const u8,
-                        dst_frame as *mut u8,
-                        PAGE_SIZE as usize,
-                    );
+            // The trampoline VA is reserved for a fresh child-specific page.
+            // A parent mapping may contain it in the middle of a larger range;
+            // skipping only mappings whose start equals the VA lets map_range
+            // clone that page and makes the final trampoline mapping collide.
+            let mut chunk_start = mapping.start;
+            let mut copy_chunk = |start: u64, end: u64, child_space: &mut AddressSpace,
+                                  allocator: &mut PhysicalFrameAllocator|
+             -> Result<(), ProcessError> {
+                if start >= end {
+                    return Ok(());
                 }
+                let length = end - start;
+                unsafe {
+                    child_space.map_range(allocator, start, length, mapping.permissions)?;
+                }
+                let page_count = length / PAGE_SIZE;
+                for i in 0..page_count {
+                    let vaddr = start + i * PAGE_SIZE;
+                    let src_frame = mapping.frame_for(vaddr).ok_or(ProcessError::InvalidState)?;
+                    let dst_frame = child_space.frame_for(vaddr).ok_or(ProcessError::InvalidState)?;
+                    // SAFETY: Both frames are identity-mapped kernel-owned frames.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            src_frame as *const u8,
+                            dst_frame as *mut u8,
+                            PAGE_SIZE as usize,
+                        );
+                    }
+                }
+                Ok(())
+            };
+
+            if mapping.start <= FORK_TRAMPOLINE_VA && FORK_TRAMPOLINE_VA < mapping.end {
+                copy_chunk(mapping.start, FORK_TRAMPOLINE_VA, &mut child_space, allocator)?;
+                chunk_start = FORK_TRAMPOLINE_VA + PAGE_SIZE;
             }
+            copy_chunk(chunk_start, mapping.end, &mut child_space, allocator)?;
         }
         // Map the child's fork trampoline page (read-only + executable).
         unsafe {
