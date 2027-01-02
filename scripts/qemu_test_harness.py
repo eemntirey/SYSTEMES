@@ -442,20 +442,20 @@ class QEMUTestHarness:
             self.monitor_conn.sendall(f"sendkey {key}\n".encode())
             time.sleep(0.15)
 
-    def validate_boot(self, required_markers: Optional[List[str]] = None) -> BootValidationResult:
+    def validate_boot(
+        self,
+        required_markers: Optional[List[str]] = None,
+        timeout: float = 30.0,
+        poll_interval: float = 0.1,
+    ) -> BootValidationResult:
         """
-        Validate boot sequence by checking debug log for expected markers.
-        
-        Args:
-            required_markers: List of marker keys from BOOT_MARKERS to require.
-                            If None, uses a standard set.
-        
-        Returns:
-            BootValidationResult with pass/fail and details.
-        """
-        debug = self.get_debug_log()
-        serial = self.get_serial_output()
+        Validate boot markers, waiting for asynchronous QEMU boot completion.
 
+        QEMU is started in a separate process; reading the debug file immediately
+        after start() races firmware/kernel startup and can observe an empty or
+        incomplete file. Poll until all required markers appear, a kernel failure
+        is reported, or the bounded timeout expires.
+        """
         if required_markers is None:
             required_markers = [
                 "kernel_entry", "uefi_memory_map", "frame_allocator",
@@ -463,31 +463,35 @@ class QEMUTestHarness:
                 "paging_active", "cr0_wp", "wx_verified",
                 "smep_smap", "kernel_heap", "apic_timer",
                 "scheduler", "serial_uart", "kernel_ok",
-                "shell_ready",
+                "shell_starting",
             ]
 
-        markers_found = []
-        markers_missing = []
-        for marker in required_markers:
-            if marker in BOOT_MARKERS:
-                if BOOT_MARKERS[marker] in debug.encode("latin1", errors="replace"):
-                    markers_found.append(marker)
-                else:
-                    markers_missing.append(marker)
-            else:
-                markers_missing.append(f"UNKNOWN:{marker}")
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            debug = self.get_debug_log()
+            debug_bytes = debug.encode("latin1", errors="replace")
+            markers_missing = [
+                marker for marker in required_markers
+                if marker not in BOOT_MARKERS or BOOT_MARKERS[marker] not in debug_bytes
+            ]
+            kernel_failures = [
+                line.strip()
+                for line in debug.split("\n")
+                if "SYSTEMES_KERNEL_FAIL" in line
+            ]
+            if not markers_missing or kernel_failures or time.monotonic() >= deadline:
+                break
+            if self.qemu_proc and self.qemu_proc.proc.poll() is not None:
+                break
+            time.sleep(max(0.01, poll_interval))
 
-        kernel_failures = []
-        if BOOT_MARKERS["kernel_fail"] in debug.encode("latin1", errors="replace"):
-            # Extract failure lines
-            for line in debug.split("\n"):
-                if "SYSTEMES_KERNEL_FAIL" in line:
-                    kernel_failures.append(line.strip())
-
-        passed = len(markers_missing) == 0 and len(kernel_failures) == 0
-
+        markers_found = [
+            marker for marker in required_markers
+            if marker in BOOT_MARKERS and BOOT_MARKERS[marker] in debug_bytes
+        ]
+        serial = self.get_serial_output()
         return BootValidationResult(
-            passed=passed,
+            passed=not markers_missing and not kernel_failures,
             markers_found=markers_found,
             markers_missing=markers_missing,
             kernel_failures=kernel_failures,

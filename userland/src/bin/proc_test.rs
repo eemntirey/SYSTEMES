@@ -3,13 +3,14 @@
 
 use core::panic::PanicInfo;
 
-use systemes_userland::{brk, exit, fork, mmap, munmap, print, print_u64, waitpid};
+use systemes_userland::{
+    brk, exit, fork, mmap, munmap, print, print_u64, waitpid, MAP_ANONYMOUS,
+    PROT_EXEC, PROT_READ, PROT_WRITE, USER_HEAP_BASE,
+};
 
 const PAGE_SIZE: u64 = 4096;
-const PROT_READ: u64 = 0x1;
-const PROT_WRITE: u64 = 0x2;
-const PROT_EXEC: u64 = 0x4;
-const MAP_ANONYMOUS: u64 = 0x20;
+const EINVAL: i64 = -22;
+const ECHILD: i64 = -10;
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
@@ -20,101 +21,106 @@ fn panic(_info: &PanicInfo) -> ! {
 #[unsafe(link_section = ".text._start")]
 pub extern "C" fn _start() -> ! {
     print("proc_test: start\r\n");
+    let mut failures = 0u64;
 
-    // --- Memory: brk query ---
+    // brk query and growth.
     let brk0 = brk(0);
-    print("proc_test: brk(0)=");
-    print_u64(brk0 as u64);
-    print("\r\n");
+    if brk0 != USER_HEAP_BASE as i64 {
+        failures += 1;
+        print("proc_test: FAIL brk_query\r\n");
+    }
+    let grown = brk(USER_HEAP_BASE + PAGE_SIZE);
+    if grown != (USER_HEAP_BASE + PAGE_SIZE) as i64 {
+        failures += 1;
+        print("proc_test: FAIL brk_grow\r\n");
+    }
 
-    // --- Memory: mmap + write + read ---
+    // mmap, user read/write, and W^X enforcement.
     let addr = mmap(0, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_ANONYMOUS, 0, 0);
-    print("proc_test: mmap=");
-    print_u64(addr as u64);
-    print("\r\n");
-    if addr > 0 {
+    if addr <= 0 {
+        failures += 1;
+        print("proc_test: FAIL mmap\r\n");
+    } else {
         unsafe { core::ptr::write_bytes(addr as *mut u8, 0xAA, PAGE_SIZE as usize) };
-        let read_back = unsafe { core::ptr::read_volatile(addr as *const u8) };
-        print("proc_test: memval=");
-        print_u64(read_back as u64);
-        print("\r\n");
-    }
-
-    // --- Memory: W^X rejection (PROT_WRITE | PROT_EXEC) ---
-    let wx = mmap(0, PAGE_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_ANONYMOUS, 0, 0);
-    print("proc_test: mmap_wx=");
-    print_u64(wx as u64);
-    print("\r\n");
-
-    // --- Memory: munmap ---
-    if addr > 0 {
-        let rc = munmap(addr as u64, PAGE_SIZE);
-        print("proc_test: munmap=");
-        print_u64(rc as u64);
-        print("\r\n");
-    }
-
-    // --- Memory: brk grow ---
-    let grown = brk(brk0 as u64 + PAGE_SIZE);
-    print("proc_test: brk_grow=");
-    print_u64(grown as u64);
-    print("\r\n");
-
-    // --- Process: fork ---
-    print("proc_test: fork\r\n");
-    let pid = fork();
-    print("proc_test: fork_ret=");
-    print_u64(pid as u64);
-    print("\r\n");
-
-    if pid == 0 {
-        // Child: inherits the parent's mapping, modifies its own private copy,
-        // then exits with status 42.
-        print("proc_test: child\r\n");
-        let caddr = mmap(0, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_ANONYMOUS, 0, 0);
-        if caddr > 0 {
-            let before = unsafe { core::ptr::read_volatile(caddr as *const u8) };
-            print("proc_test: child_inherited=");
-            print_u64(before as u64);
-            print("\r\n");
-            unsafe { core::ptr::write_bytes(caddr as *mut u8, 0xBB, PAGE_SIZE as usize) };
-            let after = unsafe { core::ptr::read_volatile(caddr as *const u8) };
-            print("proc_test: child_modified=");
-            print_u64(after as u64);
-            print("\r\n");
+        let value = unsafe { core::ptr::read_volatile(addr as *const u8) };
+        if value != 0xAA {
+            failures += 1;
+            print("proc_test: FAIL mmap_read_write\r\n");
         }
-        print("proc_test: child_exit\r\n");
+    }
+
+    let wx = mmap(
+        0,
+        PAGE_SIZE,
+        PROT_READ | PROT_WRITE | PROT_EXEC,
+        MAP_ANONYMOUS,
+        0,
+        0,
+    );
+    if wx != EINVAL {
+        failures += 1;
+        print("proc_test: FAIL mmap_wx_rejected\r\n");
+    }
+
+    // Fork must preserve the child's initial memory while isolating its writes.
+    let pid = fork();
+    if pid == 0 {
+        if addr <= 0 {
+            print("proc_test: child_no_mapping\r\n");
+            exit(43);
+        }
+        let inherited = unsafe { core::ptr::read_volatile(addr as *const u8) };
+        if inherited != 0xAA {
+            print("proc_test: child_inherit_failed\r\n");
+            exit(43);
+        }
+        unsafe { core::ptr::write_volatile(addr as *mut u8, 0xBB) };
+        print("proc_test: child\r\n");
         exit(42);
     } else if pid > 0 {
-        // Parent: wait for the child and collect its status.
-        let mut status: u64 = 0;
+        let mut status = 0u64;
         let wpid = waitpid(pid as u64, &mut status, 0);
-        print("proc_test: waitpid=");
+        print("proc_test: waitpid_pid=");
         print_u64(wpid as u64);
         print(" status=");
         print_u64(status);
-        print("\r\n");
-
-        // Parent's own mapping must be unchanged (data isolation).
-        let paddr = mmap(0, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_ANONYMOUS, 0, 0);
-        if paddr > 0 {
-            let pval = unsafe { core::ptr::read_volatile(paddr as *const u8) };
-            print("proc_test: parent_iso=");
-            print_u64(pval as u64);
-            print("\r\n");
-            let _ = munmap(paddr as u64, PAGE_SIZE);
+        print(" expected_pid=");
+        print_u64(pid as u64);
+        print(" expected_status=42\\r\\n");
+        if wpid != pid || status != 42 {
+            failures += 1;
+            print("proc_test: FAIL waitpid_status\r\n");
         }
 
-        // waitpid on an already-reaped / unknown child -> ECHILD.
-        let bad = waitpid(pid as u64, &mut status, 0);
-        print("proc_test: waitpid_again=");
-        print_u64(bad as u64);
-        print("\r\n");
+        if addr > 0 {
+            let parent_value = unsafe { core::ptr::read_volatile(addr as *const u8) };
+            if parent_value != 0xAA {
+                failures += 1;
+                print("proc_test: FAIL fork_memory_isolation\r\n");
+            }
+            if munmap(addr as u64, PAGE_SIZE) != 0 {
+                failures += 1;
+                print("proc_test: FAIL munmap\r\n");
+            }
+        }
 
-        print("proc_test: parent_done\r\n");
-        exit(0);
+        let again = waitpid(pid as u64, &mut status, 0);
+        if again != ECHILD {
+            failures += 1;
+            print("proc_test: FAIL waitpid_reaped_child\r\n");
+        }
     } else {
-        print("proc_test: fork_failed\r\n");
-        exit(1);
+        failures += 1;
+        print("proc_test: FAIL fork\r\n");
     }
+
+    print("proc_test: failures=");
+    print_u64(failures);
+    print("\r\n");
+    if failures == 0 {
+        print("proc_test: PASS\r\n");
+        exit(0);
+    }
+    print("proc_test: FAIL\r\n");
+    exit(1);
 }

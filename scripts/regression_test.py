@@ -29,7 +29,7 @@ SCRIPTS_DIR = ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 from qemu_test_harness import QEMUTestHarness, UEFI_DIR, USERLAND_DIR, ESP, ISO, ROOT
-from make_esp import build_fat32_test_disk
+from make_esp import build_fat32_test_disk, fat32_program_filename
 
 # Test configuration
 SHELL_COMMANDS = [
@@ -38,7 +38,7 @@ SHELL_COMMANDS = [
     "truncate", "echo", "run", "exec", "reboot", "exit",
 ]
 
-USERLAND_PROGRAMS = ("hello", "sysinfo", "fs_test", "proc_test", "fork_test", "thread_test", "thread_join_test")
+USERLAND_PROGRAMS = ("hello", "sysinfo", "proc_test", "fork_test", "thread_test", "thread_join_test")
 
 
 def fail(message: str) -> None:
@@ -69,8 +69,9 @@ def build_sysfs2_test_disk(path: Path) -> None:
     _make_sysfs2 = importlib.util.module_from_spec(_spec)
     _spec.loader.exec_module(_make_sysfs2)
     make_image = _make_sysfs2.make_image
-    # Empty writable SYSFS2 image: 32 inodes, 16 data blocks (~8.5 KiB, under 64 KiB budget).
-    image = make_image(32, 16, [])
+    # Writable SYSFS2 image: 32 inodes and 40 data blocks. The bundled fs_test.elf
+    # currently needs 35 blocks; keep five blocks of headroom under the 64 KiB budget.
+    image = make_image(32, 40, [("bin/fs_test.elf", USERLAND_DIR / "fs_test.elf")])
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(image)
     print(f"SYSFS2 test disk created: {path} ({len(image)} bytes)")
@@ -126,7 +127,7 @@ def test_filesystem_read_operations(harness: QEMUTestHarness, label: str) -> Non
     # List /bin: all five ELFs must be present (read-only directory listing on FAT32)
     output = harness.send_command("ls /bin")
     for prog in USERLAND_PROGRAMS:
-        require(f"{prog}.elf" in output, f"[{label}] ls /bin shows {prog}.elf")
+        require(f"{fat32_program_filename(prog)}.elf".lower() in output.lower(), f"[{label}] ls /bin shows {prog}.elf")
 
     # Read an ELF as a file (read-only open/read on FAT32)
     output = harness.send_command("cat /bin/hello.elf")
@@ -216,8 +217,15 @@ def test_userland_programs(harness: QEMUTestHarness, label: str) -> None:
     print(f"\n=== {label}: Userland ELF Programs ===")
 
     for prog in USERLAND_PROGRAMS:
-        output = harness.send_command(f"run /bin/{prog}.elf")
-        require("[run] exited with status 0" in output, f"[run {prog}.elf] Returns status 0")
+        command = f"run /bin/{fat32_program_filename(prog)}.elf"
+        output = harness.send_command(command)
+        if "[run] exited with status 0" not in output:
+            print(f"DIAGNOSTIC: {command} did not exit successfully; captured serial output:", file=sys.stderr)
+            print(output[-12000:] if output else "<no serial output captured>", file=sys.stderr)
+            debug_tail = harness.get_debug_log()[-6000:]
+            print("DIAGNOSTIC: QEMU debug log tail:", file=sys.stderr)
+            print(debug_tail if debug_tail else "<no debug output captured>", file=sys.stderr)
+            fail(f"[run {prog}.elf] Returns status 0")
         
         # Program-specific output verification
         if prog == "hello":
@@ -243,6 +251,14 @@ def test_userland_programs(harness: QEMUTestHarness, label: str) -> None:
     require("Hello from userspace (Ring 3)!" in output, "[exec] Program output correct")
 
 
+def test_sysfs2_userland_fs_program(harness: QEMUTestHarness, label: str) -> None:
+    """Run fs_test only on writable SYSFS2; FAT32 is deliberately read-only."""
+    print(f"\n=== {label}: Ring 3 filesystem syscall integration ===")
+    output = harness.send_command("run /bin/fs_test.elf")
+    require("[run] exited with status 0" in output, f"[{label}] fs_test exits with status 0")
+    require("fs_test: PASS" in output, f"[{label}] fs_test validates SYSFS2 file syscalls")
+
+
 def test_persistence_fat32(harness: QEMUTestHarness, label: str) -> None:
     """Read-only persistence on FAT32: ELF presence survives reboot (no writes).
 
@@ -255,7 +271,7 @@ def test_persistence_fat32(harness: QEMUTestHarness, label: str) -> None:
     # Verify ELFs are present before reboot
     output = harness.send_command("ls /bin")
     for prog in USERLAND_PROGRAMS:
-        require(f"{prog}.elf" in output, f"[{label}] pre-reboot: {prog}.elf present")
+        require(f"{fat32_program_filename(prog)}.elf".lower() in output.lower(), f"[{label}] pre-reboot: {prog}.elf present")
 
     # Reboot with the same disk
     print("  Rebooting (FAT32)...")
@@ -351,7 +367,7 @@ def run_regression_suite(skip_build: bool = False, disk_path: Optional[Path] = N
         test_persistence_fat32(harness2, "fat32-boot2")
         output = harness2.send_command("ls /bin")
         for prog in USERLAND_PROGRAMS:
-            require(f"{prog}.elf" in output, f"[fat32-boot2] {prog}.elf survives reboot")
+            require(f"{fat32_program_filename(prog)}.elf".lower() in output.lower(), f"[fat32-boot2] {prog}.elf survives reboot")
         output = harness2.send_command("run /bin/hello.elf")
         require("[run] exited with status 0" in output, "[fat32-boot2] hello.elf executes after reboot")
         require("Hello from userspace (Ring 3)!" in output, "[fat32-boot2] Program output correct")
@@ -368,6 +384,7 @@ def run_regression_suite(skip_build: bool = False, disk_path: Optional[Path] = N
         test_boot_sequence(harness3, "sysfs2-boot1")
         test_filesystem_write_operations(harness3, "sysfs2-boot1")
         test_cleanup(harness3, "sysfs2-boot1")
+        test_sysfs2_userland_fs_program(harness3, "sysfs2-boot1")
         test_persistence_sysfs2(harness3, "sysfs2-boot1")
     finally:
         harness3.cleanup()

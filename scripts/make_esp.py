@@ -188,6 +188,25 @@ def build_esp(files: dict[str, bytes], total_sectors: int = 81920) -> bytes:
     return builder.finalize()
 
 
+# FAT directory entries are generated in the 8.3 format (no VFAT LFN entries).
+# Keep executable names within the eight-character basename limit while
+# preserving the original ELF contents and program identity.
+FAT32_PROGRAM_ALIASES = {
+    "proc_test": "proctest",
+    "fork_test": "forktest",
+    "thread_test": "thread",
+    "thread_join_test": "thrdjoin",
+}
+
+
+def fat32_program_filename(program: str) -> str:
+    """Return the on-disk 8.3-compatible basename for a userland program."""
+    filename = FAT32_PROGRAM_ALIASES.get(program, program)
+    if len(filename) > 8 or not filename.isascii() or not filename.replace("_", "").isalnum():
+        raise ValueError(f"program name is not a valid FAT 8.3 basename: {program}")
+    return filename
+
+
 def build_fat32_test_disk(path: Path, program_names: tuple[str, ...] = ("hello", "sysinfo", "fs_test", "proc_test", "fork_test")) -> None:
     """Build a FAT32 test disk with specified userland programs."""
     USERLAND_DIR = Path(__file__).resolve().parent.parent / "build" / "userland"
@@ -196,7 +215,7 @@ def build_fat32_test_disk(path: Path, program_names: tuple[str, ...] = ("hello",
         source = USERLAND_DIR / f"{name}.elf"
         if not source.exists():
             raise FileNotFoundError(f"missing userland ELF: {source} (run scripts/build-userland.py)")
-        files[f"bin/{name}.elf"] = source.read_bytes()
+        files[f"bin/{fat32_program_filename(name)}.elf"] = source.read_bytes()
     image = build_esp(files, total_sectors=81920)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(image)

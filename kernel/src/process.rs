@@ -498,22 +498,39 @@ fn take_thread_join_status(pid: u32, tid: u32) -> Option<(u32, u32)> {
 /// page: `xor eax, eax; movabs rcx, resume_rip; jmp rcx`. The child enters
 /// user mode here and observes `fork() == 0` at the exact instruction that
 /// follows its parent's `SYS_FORK` syscall.
-fn write_fork_trampoline(page: *mut u8, resume_rip: u64) {
+fn write_fork_trampoline(page: *mut u8, resume: &ForkResume) {
     // SAFETY: The caller passes a fresh, identity-mapped, zeroed frame that
     // no CPU executes yet; the child task is published only afterwards.
+    // Restore every callee-saved register captured at SYS_FORK so the child
+    // resumes under the normal x86_64 SysV ABI with fork() == 0 in RAX.
     unsafe {
-        let mut bytes = [0u8; 14];
-        bytes[0] = 0x31; // xor eax, eax  (child sees fork() == 0)
+        let mut bytes = [0u8; 74];
+        bytes[0] = 0x31; // xor eax, eax
         bytes[1] = 0xC0;
-        bytes[2] = 0x48; // movabs rcx, imm64
-        bytes[3] = 0xB9;
-        bytes[4..12].copy_from_slice(&resume_rip.to_le_bytes());
-        bytes[12] = 0xFF; // jmp rcx
-        bytes[13] = 0xE1;
+        let mut cursor = 2usize;
+
+        let mut emit_movabs = |opcode: [u8; 2], value: u64| {
+            bytes[cursor..cursor + 2].copy_from_slice(&opcode);
+            cursor += 2;
+            bytes[cursor..cursor + 8].copy_from_slice(&value.to_le_bytes());
+            cursor += 8;
+        };
+
+        emit_movabs([0x48, 0xBB], resume.rbx); // movabs rbx, imm64
+        emit_movabs([0x48, 0xBD], resume.rbp); // movabs rbp, imm64
+        emit_movabs([0x49, 0xBC], resume.r12); // movabs r12, imm64
+        emit_movabs([0x49, 0xBD], resume.r13); // movabs r13, imm64
+        emit_movabs([0x49, 0xBE], resume.r14); // movabs r14, imm64
+        emit_movabs([0x49, 0xBF], resume.r15); // movabs r15, imm64
+        emit_movabs([0x48, 0xB9], resume.rip); // movabs rcx, resume RIP
+
+        bytes[cursor] = 0xFF; // jmp rcx
+        bytes[cursor + 1] = 0xE1;
+        cursor += 2;
+        debug_assert_eq!(cursor, bytes.len());
         core::ptr::copy_nonoverlapping(bytes.as_ptr(), page, bytes.len());
     }
 }
-
 /// Remove an unpublished (`Prepared`) process record and reclaim its frames.
 /// Used by `fork` when child publication fails after the record was inserted.
 /// The process must never have been published: its address space was never
@@ -619,27 +636,43 @@ pub unsafe fn fork_current(
     };
     let build = (|| -> Result<(), ProcessError> {
         for mapping in &mappings {
-            if mapping.start == FORK_TRAMPOLINE_VA {
-                continue;
-            }
-            let length = mapping.end - mapping.start;
-            unsafe {
-                child_space.map_range(allocator, mapping.start, length, mapping.permissions)?;
-            }
-            let page_count = length / PAGE_SIZE;
-            for i in 0..page_count {
-                let vaddr = mapping.start + i * PAGE_SIZE;
-                let src_frame = mapping.frame_for(vaddr).ok_or(ProcessError::InvalidState)?;
-                let dst_frame = child_space.frame_for(vaddr).ok_or(ProcessError::InvalidState)?;
-                // SAFETY: Both frames are identity-mapped kernel-owned frames.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        src_frame as *const u8,
-                        dst_frame as *mut u8,
-                        PAGE_SIZE as usize,
-                    );
+            // The trampoline VA is reserved for a fresh child-specific page.
+            // A parent mapping may contain it in the middle of a larger range;
+            // skipping only mappings whose start equals the VA lets map_range
+            // clone that page and makes the final trampoline mapping collide.
+            let mut chunk_start = mapping.start;
+            let mut copy_chunk = |start: u64, end: u64, child_space: &mut AddressSpace,
+                                  allocator: &mut PhysicalFrameAllocator|
+             -> Result<(), ProcessError> {
+                if start >= end {
+                    return Ok(());
                 }
+                let length = end - start;
+                unsafe {
+                    child_space.map_range(allocator, start, length, mapping.permissions)?;
+                }
+                let page_count = length / PAGE_SIZE;
+                for i in 0..page_count {
+                    let vaddr = start + i * PAGE_SIZE;
+                    let src_frame = mapping.frame_for(vaddr).ok_or(ProcessError::InvalidState)?;
+                    let dst_frame = child_space.frame_for(vaddr).ok_or(ProcessError::InvalidState)?;
+                    // SAFETY: Both frames are identity-mapped kernel-owned frames.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            src_frame as *const u8,
+                            dst_frame as *mut u8,
+                            PAGE_SIZE as usize,
+                        );
+                    }
+                }
+                Ok(())
+            };
+
+            if mapping.start <= FORK_TRAMPOLINE_VA && FORK_TRAMPOLINE_VA < mapping.end {
+                copy_chunk(mapping.start, FORK_TRAMPOLINE_VA, &mut child_space, allocator)?;
+                chunk_start = FORK_TRAMPOLINE_VA + PAGE_SIZE;
             }
+            copy_chunk(chunk_start, mapping.end, &mut child_space, allocator)?;
         }
         // Map the child's fork trampoline page (read-only + executable).
         unsafe {
@@ -653,7 +686,7 @@ pub unsafe fn fork_current(
         let trampoline = child_space
             .frame_for(FORK_TRAMPOLINE_VA)
             .ok_or(ProcessError::InvalidState)?;
-        write_fork_trampoline(trampoline as *mut u8, resume_rip);
+        write_fork_trampoline(trampoline as *mut u8, resume);
         child_space.set_heap_break(heap_break);
         Ok(())
     })();
@@ -726,11 +759,16 @@ pub fn waitpid(pid: i64) -> Result<(u32, u32), ProcessError> {
     if cpu_index >= scheduler::MAX_CPUS {
         return Err(ProcessError::WrongCpu);
     }
-    let current_pid = CURRENT_PID[cpu_index].load(Ordering::Acquire);
+    // Resolve identity from the scheduler's current CPU-qualified handle.
+    // CURRENT_PID is only an activation hint: when a child exits it is cleared,
+    // and resuming an already-started parent does not rerun process_thread_entry
+    // to repopulate it. Using that CPU-global cache here incorrectly reports
+    // ECHILD for a live parent immediately after its child exits.
     let handle = scheduler::current_ring3_task_handle().ok_or(ProcessError::NotFound)?;
-    if current_pid == 0 {
-        return Err(ProcessError::NotFound);
+    if handle.cpu_index() != cpu_index {
+        return Err(ProcessError::WrongCpu);
     }
+    let current_pid = process_for_task_handle(handle).ok_or(ProcessError::NotFound)?;
 
     loop {
         // 1) A terminated child whose status is still retained.
@@ -906,9 +944,7 @@ pub fn join_thread(
 /// untouched.
 pub fn exec_target_handle(pid: u32) -> Result<Ring3TaskHandle, ProcessError> {
     let cpu_index = scheduler::current_cpu_index();
-    if cpu_index >= scheduler::MAX_CPUS
-        || CURRENT_PID[cpu_index].load(Ordering::Acquire) != pid
-    {
+    if cpu_index >= scheduler::MAX_CPUS {
         return Err(ProcessError::WrongCpu);
     }
     let table = PROCESS_TABLE.lock();
@@ -920,7 +956,7 @@ pub fn exec_target_handle(pid: u32) -> Result<Ring3TaskHandle, ProcessError> {
         return Err(ProcessError::InvalidState);
     }
     let handle = process.task.ok_or(ProcessError::TaskNotReserved)?;
-    if handle.cpu_index() != cpu_index {
+    if CURRENT_PID[cpu_index].load(Ordering::Acquire) != pid || handle.cpu_index() != cpu_index {
         return Err(ProcessError::WrongCpu);
     }
     Ok(handle)
@@ -2182,7 +2218,7 @@ mod tests {
         // A prepared process is not yet an exec target.
         assert_eq!(exec_target_handle(pid), Err(ProcessError::InvalidState));
         // An unknown pid is not a target of this CPU either.
-        assert_eq!(exec_target_handle(pid + 999), Err(ProcessError::WrongCpu));
+        assert_eq!(exec_target_handle(pid + 999), Err(ProcessError::NotFound));
 
         let saved_rsp = scheduler::prepare_ring3_task(handle, noop_task).unwrap();
         publish_process_task(pid, saved_rsp).unwrap();

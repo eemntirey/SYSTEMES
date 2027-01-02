@@ -40,10 +40,19 @@ impl Bpb {
     
     /// Calculate total cluster count
     pub fn cluster_count(&self) -> u32 {
-        let data_sectors = self.tot_sec32
+        let Some(fat_sectors) = (self.num_fats as u32).checked_mul(self.fat_sz32) else {
+            return 0;
+        };
+        let Some(data_sectors) = self
+            .tot_sec32
             .checked_sub(self.rsvd_sec_cnt as u32)
-            .and_then(|v| v.checked_sub(self.num_fats as u32 * self.fat_sz32))
-            .unwrap_or(0);
+            .and_then(|sectors| sectors.checked_sub(fat_sectors))
+        else {
+            return 0;
+        };
+        if self.sec_per_clus == 0 {
+            return 0;
+        }
         data_sectors / self.sec_per_clus as u32
     }
     
@@ -162,13 +171,22 @@ pub fn read_and_validate_bpb<D: SectorDevice>(
     }
     
     let bk_boot_sec = u16::from_le_bytes([primary[50], primary[51]]);
+    let bk_boot_sec_next = bk_boot_sec
+        .checked_add(1)
+        .ok_or(Fat32Error::UnsupportedGeometry)?;
+    let bk_boot_sec_after_next = bk_boot_sec
+        .checked_add(2)
+        .ok_or(Fat32Error::UnsupportedGeometry)?;
+    let backup_region_end = (bk_boot_sec as u32)
+        .checked_add(2)
+        .ok_or(Fat32Error::UnsupportedGeometry)?;
     if bk_boot_sec == 0 {
         return Err(Fat32Error::UnsupportedGeometry);
     }
-    if bk_boot_sec as u16 + 2 >= rsvd_sec_cnt {
+    if backup_region_end >= rsvd_sec_cnt as u32 {
         return Err(Fat32Error::UnsupportedGeometry);
     }
-    if fs_info == bk_boot_sec || fs_info == bk_boot_sec + 1 || fs_info == bk_boot_sec + 2 {
+    if fs_info == bk_boot_sec || fs_info == bk_boot_sec_next || fs_info == bk_boot_sec_after_next {
         return Err(Fat32Error::UnsupportedGeometry);
     }
     
@@ -215,19 +233,32 @@ pub fn read_and_validate_bpb<D: SectorDevice>(
         return Err(Fat32Error::UnsupportedGeometry);
     }
     
+    let volume_end = start_lba
+        .checked_add(bpb.tot_sec32 as u64)
+        .ok_or(Fat32Error::VolumeTooLarge)?;
+    if volume_end > device.capacity_sectors() {
+        return Err(Fat32Error::VolumeTooLarge);
+    }
+
     // Validate root_clus
     let cluster_count = bpb.cluster_count();
-    if root_clus < 2 || root_clus >= cluster_count + 2 {
+    let last_cluster = bpb.last_cluster().ok_or(Fat32Error::InvalidGeometry)?;
+    if cluster_count == 0 || root_clus < 2 || root_clus > last_cluster {
         return Err(Fat32Error::InvalidBootSector);
     }
     
     // Validate FAT capacity
-    if bpb.fat_sz32 * 128 < cluster_count + 2 {
+    let fat_entry_capacity = (bpb.fat_sz32 as u64)
+        .checked_mul((SECTOR_SIZE / 4) as u64)
+        .ok_or(Fat32Error::InvalidGeometry)?;
+    let required_fat_entries = (cluster_count as u64)
+        .checked_add(2)
+        .ok_or(Fat32Error::InvalidGeometry)?;
+    if fat_entry_capacity < required_fat_entries {
         return Err(Fat32Error::InvalidBootSector);
     }
     
     // Validate last_cluster <= 0x0FFFFFEF
-    let last_cluster = bpb.last_cluster().ok_or(Fat32Error::InvalidBootSector)?;
     if last_cluster > 0x0FFFFFEF {
         return Err(Fat32Error::InvalidBootSector);
     }
@@ -239,21 +270,34 @@ pub fn read_and_validate_bpb<D: SectorDevice>(
     if bpb.fs_info >= bpb.rsvd_sec_cnt {
         return Err(Fat32Error::UnsupportedGeometry);
     }
-    if bpb.bk_boot_sec + 2 >= bpb.rsvd_sec_cnt {
+    if backup_region_end >= bpb.rsvd_sec_cnt as u32 {
         return Err(Fat32Error::UnsupportedGeometry);
     }
-    if bpb.fs_info == bpb.bk_boot_sec || bpb.fs_info == bpb.bk_boot_sec + 1 || bpb.fs_info == bpb.bk_boot_sec + 2 {
+    if bpb.fs_info == bpb.bk_boot_sec
+        || bpb.fs_info == bk_boot_sec_next
+        || bpb.fs_info == bk_boot_sec_after_next
+    {
         return Err(Fat32Error::UnsupportedGeometry);
     }
     
     // Validate region boundaries
-    if bpb.rsvd_sec_cnt as u32 + bpb.num_fats as u32 * bpb.fat_sz32 >= bpb.tot_sec32 {
+    let fat_sectors = (bpb.num_fats as u32)
+        .checked_mul(bpb.fat_sz32)
+        .ok_or(Fat32Error::InvalidGeometry)?;
+    let data_start = (bpb.rsvd_sec_cnt as u32)
+        .checked_add(fat_sectors)
+        .ok_or(Fat32Error::InvalidGeometry)?;
+    if data_start >= bpb.tot_sec32 {
         return Err(Fat32Error::InvalidBootSector);
     }
-    
-    let data_start = bpb.rsvd_sec_cnt as u32 + bpb.num_fats as u32 * bpb.fat_sz32;
-    let end_lba = bpb.tot_sec32;
-    if data_start + cluster_count * bpb.sec_per_clus as u32 > end_lba {
+
+    let data_sectors = cluster_count
+        .checked_mul(bpb.sec_per_clus as u32)
+        .ok_or(Fat32Error::InvalidGeometry)?;
+    let data_end = data_start
+        .checked_add(data_sectors)
+        .ok_or(Fat32Error::InvalidGeometry)?;
+    if data_end > bpb.tot_sec32 {
         return Err(Fat32Error::InvalidBootSector);
     }
     
@@ -273,7 +317,9 @@ fn validate_backup_boot_sector<D: SectorDevice>(
     bpb: &Bpb,
     primary: &[u8; SECTOR_SIZE],
 ) -> Result<(), Fat32Error> {
-    let bk_lba = start_lba + bpb.bk_boot_sec as u64;
+    let bk_lba = start_lba
+        .checked_add(bpb.bk_boot_sec as u64)
+        .ok_or(Fat32Error::InvalidGeometry)?;
     let mut backup = [0u8; SECTOR_SIZE];
     device.read_sector(bk_lba, &mut backup).map_err(Fat32Error::Block)?;
     
@@ -419,6 +465,56 @@ mod tests {
         assert_eq!(bpb.sec_per_clus, 1);
         assert_eq!(bpb.cluster_count(), (1024 - 32 - 2 * 8) / 1);
         assert_eq!(bpb.root_clus, 2);
+    }
+
+    #[test]
+    fn rejects_volume_larger_than_device_capacity() {
+        let mut disk = create_valid_disk();
+        let mut sector = [0u8; SECTOR_SIZE];
+        disk.read_sector(0, &mut sector).unwrap();
+        sector[32..36].copy_from_slice(&1025u32.to_le_bytes());
+        disk.write_sector(0, &sector).unwrap();
+
+        assert!(matches!(
+            read_and_validate_bpb(&mut disk, 0),
+            Err(Fat32Error::VolumeTooLarge)
+        ));
+    }
+
+    #[test]
+    fn volume_capacity_check_includes_start_lba() {
+        let mut disk = create_valid_disk();
+        let mut boot = [0u8; SECTOR_SIZE];
+        disk.read_sector(0, &mut boot).unwrap();
+        disk.write_sector(1, &boot).unwrap();
+
+        assert!(matches!(
+            read_and_validate_bpb(&mut disk, 1),
+            Err(Fat32Error::VolumeTooLarge)
+        ));
+    }
+
+    #[test]
+    fn cluster_count_rejects_overflowing_fat_geometry() {
+        let mut disk = create_valid_disk();
+        let mut bpb = read_and_validate_bpb(&mut disk, 0).unwrap();
+        bpb.fat_sz32 = u32::MAX;
+
+        assert_eq!(bpb.cluster_count(), 0);
+    }
+
+    #[test]
+    fn rejects_overflowing_backup_sector_index() {
+        let mut disk = create_valid_disk();
+        let mut sector = [0u8; SECTOR_SIZE];
+        disk.read_sector(0, &mut sector).unwrap();
+        sector[50..52].copy_from_slice(&u16::MAX.to_le_bytes());
+        disk.write_sector(0, &sector).unwrap();
+
+        assert!(matches!(
+            read_and_validate_bpb(&mut disk, 0),
+            Err(Fat32Error::UnsupportedGeometry)
+        ));
     }
     
     #[test]

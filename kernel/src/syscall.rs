@@ -623,7 +623,7 @@ fn brk_user(addr: u64) -> u64 {
 fn fork_user(frame: &mut SyscallFrame) -> u64 {
     let result = with_frame_allocator(|alloc| -> Result<u64, u64> {
         let (pid, _pin) = pin_current_ring3_process().ok_or(ERROR_BAD_FD)?;
-        let kernel_root = unsafe { read_cr3() };
+        let kernel_root = unsafe { cr3_root(read_cr3()) };
         let resume = crate::process::ForkResume {
             rip: frame.rcx,
             rsp: frame.user_rsp,
@@ -636,13 +636,45 @@ fn fork_user(frame: &mut SyscallFrame) -> u64 {
         };
         match unsafe { fork_current(alloc, kernel_root, pid, &resume) } {
             Ok(child_pid) => Ok(child_pid as u64),
-            Err(error) => Err(match error {
-                ProcessError::TableFull | ProcessError::PidExhausted => ERROR_RESOURCE,
-                ProcessError::AddressSpace(
-                    AddressSpaceError::OutOfFrames | AddressSpaceError::OutOfMemory,
-                ) => ERROR_NO_MEMORY,
-                _ => ERROR_INVALID_ARGUMENT,
-            }),
+            Err(error) => {
+                #[cfg(not(test))]
+                unsafe {
+                    if let ProcessError::AddressSpace(address_error) = &error {
+                        let diagnostic = alloc::format!(
+                            "SYSTEMES_FORK_FAIL: address-space={:?}\\r\\n",
+                            address_error
+                        );
+                        debug_write(diagnostic.as_bytes());
+                    }
+                    let message: &[u8] = match error {
+                        ProcessError::TableFull => b"SYSTEMES_FORK_FAIL: process-table-full\\r\\n",
+                        ProcessError::PidExhausted => b"SYSTEMES_FORK_FAIL: pid-exhausted\\r\\n",
+                        ProcessError::ThreadIdExhausted => b"SYSTEMES_FORK_FAIL: thread-id-exhausted\\r\\n",
+                        ProcessError::NotFound => b"SYSTEMES_FORK_FAIL: parent-not-found\\r\\n",
+                        ProcessError::InvalidState => b"SYSTEMES_FORK_FAIL: invalid-state\\r\\n",
+                        ProcessError::TaskAlreadyReserved => b"SYSTEMES_FORK_FAIL: task-already-reserved\\r\\n",
+                        ProcessError::TaskNotReserved => b"SYSTEMES_FORK_FAIL: task-not-reserved\\r\\n",
+                        ProcessError::WrongCpu => b"SYSTEMES_FORK_FAIL: wrong-cpu\\r\\n",
+                        ProcessError::AlreadyExited => b"SYSTEMES_FORK_FAIL: already-exited\\r\\n",
+                        ProcessError::Deadlock => b"SYSTEMES_FORK_FAIL: deadlock\\r\\n",
+                        ProcessError::ActiveAddressSpace => b"SYSTEMES_FORK_FAIL: active-address-space\\r\\n",
+                        ProcessError::Scheduler(SchedulerError::NoFreeTaskSlot) => b"SYSTEMES_FORK_FAIL: scheduler-no-free-task-slot\\r\\n",
+                        ProcessError::Scheduler(_) => b"SYSTEMES_FORK_FAIL: scheduler-other\\r\\n",
+                        ProcessError::AddressSpace(AddressSpaceError::OutOfFrames) => b"SYSTEMES_FORK_FAIL: address-space-out-of-frames\\r\\n",
+                        ProcessError::AddressSpace(AddressSpaceError::OutOfMemory) => b"SYSTEMES_FORK_FAIL: address-space-out-of-memory\\r\\n",
+                        ProcessError::AddressSpace(_) => b"SYSTEMES_FORK_FAIL: address-space-other\\r\\n",
+                    };
+                    debug_write(message);
+                }
+                Err(match error {
+                    ProcessError::TableFull | ProcessError::PidExhausted => ERROR_RESOURCE,
+                    ProcessError::AddressSpace(
+                        AddressSpaceError::OutOfFrames | AddressSpaceError::OutOfMemory,
+                    ) => ERROR_NO_MEMORY,
+                    ProcessError::Scheduler(SchedulerError::NoFreeTaskSlot) => ERROR_RESOURCE,
+                    _ => ERROR_INVALID_ARGUMENT,
+                })
+            },
         }
     });
     match result {
