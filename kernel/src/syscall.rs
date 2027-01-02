@@ -639,6 +639,13 @@ fn fork_user(frame: &mut SyscallFrame) -> u64 {
             Err(error) => {
                 #[cfg(not(test))]
                 unsafe {
+                    if let ProcessError::AddressSpace(address_error) = &error {
+                        let diagnostic = alloc::format!(
+                            "SYSTEMES_FORK_FAIL: address-space={:?}\\r\\n",
+                            address_error
+                        );
+                        debug_write(diagnostic.as_bytes());
+                    }
                     let message: &[u8] = match error {
                         ProcessError::TableFull => b"SYSTEMES_FORK_FAIL: process-table-full\\r\\n",
                         ProcessError::PidExhausted => b"SYSTEMES_FORK_FAIL: pid-exhausted\\r\\n",
