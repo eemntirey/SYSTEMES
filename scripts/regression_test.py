@@ -29,7 +29,7 @@ SCRIPTS_DIR = ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 from qemu_test_harness import QEMUTestHarness, UEFI_DIR, USERLAND_DIR, ESP, ISO, ROOT
-from make_esp import build_fat32_test_disk
+from make_esp import build_fat32_test_disk, fat32_program_filename
 
 # Test configuration
 SHELL_COMMANDS = [
@@ -126,7 +126,7 @@ def test_filesystem_read_operations(harness: QEMUTestHarness, label: str) -> Non
     # List /bin: all five ELFs must be present (read-only directory listing on FAT32)
     output = harness.send_command("ls /bin")
     for prog in USERLAND_PROGRAMS:
-        require(f"{prog}.elf".lower() in output.lower(), f"[{label}] ls /bin shows {prog}.elf")
+        require(f"{fat32_program_filename(prog)}.elf".lower() in output.lower(), f"[{label}] ls /bin shows {prog}.elf")
 
     # Read an ELF as a file (read-only open/read on FAT32)
     output = harness.send_command("cat /bin/hello.elf")
@@ -216,7 +216,7 @@ def test_userland_programs(harness: QEMUTestHarness, label: str) -> None:
     print(f"\n=== {label}: Userland ELF Programs ===")
 
     for prog in USERLAND_PROGRAMS:
-        output = harness.send_command(f"run /bin/{prog}.elf")
+        output = harness.send_command(f"run /bin/{fat32_program_filename(prog)}.elf")
         require("[run] exited with status 0" in output, f"[run {prog}.elf] Returns status 0")
         
         # Program-specific output verification
@@ -255,7 +255,7 @@ def test_persistence_fat32(harness: QEMUTestHarness, label: str) -> None:
     # Verify ELFs are present before reboot
     output = harness.send_command("ls /bin")
     for prog in USERLAND_PROGRAMS:
-        require(f"{prog}.elf".lower() in output.lower(), f"[{label}] pre-reboot: {prog}.elf present")
+        require(f"{fat32_program_filename(prog)}.elf".lower() in output.lower(), f"[{label}] pre-reboot: {prog}.elf present")
 
     # Reboot with the same disk
     print("  Rebooting (FAT32)...")
@@ -351,7 +351,7 @@ def run_regression_suite(skip_build: bool = False, disk_path: Optional[Path] = N
         test_persistence_fat32(harness2, "fat32-boot2")
         output = harness2.send_command("ls /bin")
         for prog in USERLAND_PROGRAMS:
-            require(f"{prog}.elf".lower() in output.lower(), f"[fat32-boot2] {prog}.elf survives reboot")
+            require(f"{fat32_program_filename(prog)}.elf".lower() in output.lower(), f"[fat32-boot2] {prog}.elf survives reboot")
         output = harness2.send_command("run /bin/hello.elf")
         require("[run] exited with status 0" in output, "[fat32-boot2] hello.elf executes after reboot")
         require("Hello from userspace (Ring 3)!" in output, "[fat32-boot2] Program output correct")
